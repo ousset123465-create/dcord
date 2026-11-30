@@ -1,21 +1,63 @@
 <div align="center">
 
-# Dcord
+# Dcord — 13.60 fork
 
-**A native Discord client for the PlayStation 5.**
+**An unofficial, native Discord client for the jailbroken PlayStation 5, with firmware 13.60 support.**
 
-Text chat, voice calls, Go Live and an in-game overlay, on a jailbroken PS5.
+[![License: AGPL-3.0](https://img.shields.io/badge/license-AGPL--3.0-blue)](LICENCE-NOTICE.md)
+![Firmware 13.60](https://img.shields.io/badge/PS5_firmware-13.60_(tested)-black)
 
-[![Release](https://img.shields.io/github/v/release/abhi245y/dcord?include_prereleases&label=release)](https://github.com/abhi245y/dcord/releases)
-[![Tests](https://github.com/abhi245y/dcord/actions/workflows/test.yml/badge.svg)](https://github.com/abhi245y/dcord/actions/workflows/test.yml)
-[![License: AGPL-3.0](https://img.shields.io/badge/license-AGPL--3.0-blue)](LICENSE)
-![Firmware 13.00](https://img.shields.io/badge/PS5_firmware-13.00-black)
-
-[Install](#install) · [Guides](#guides) · [Troubleshooting](TROUBLESHOOTING.md) · [Develop](#development) · [Roadmap](ROADMAP.md) · [Changelog](CHANGELOG.md)
+[Install](INSTALL.md) · [FAQ](docs/FAQ.md) · [For AI assistants](AI-SETUP.md) · [Troubleshooting](TROUBLESHOOTING.md) · [Licences](LICENCE-NOTICE.md) · [ToS & trademarks](TRADEMARKS-AND-TOS.md)
 
 ![Home](screenshots/02-home.jpg)
 
 </div>
+
+> [!WARNING]
+> Unofficial client, **not affiliated with or endorsed by Discord Inc. or Sony Interactive
+> Entertainment**. Using a third-party client can break Discord's Terms of Service and may lead to
+> account action. Jailbreaking is at your own risk. Read [TRADEMARKS-AND-TOS.md](TRADEMARKS-AND-TOS.md).
+
+## What it is
+
+Dcord runs Discord natively on a jailbroken PS5: chat, voice calls with Discord's end-to-end encryption
+(DAVE), voice while you play, an in-game overlay, and **Go Live** — streaming your game into a voice
+channel through the console's own hardware encoder, with no PC and no capture card. This repository is a
+fork of [**abhi245y/dcord**](https://github.com/abhi245y/dcord) (all credit for the client goes to its
+author) that adds firmware **13.60** support and the features below, building on 13.60 work by
+[**Booskazed**](https://github.com/Booskazed).
+
+## Capability matrix
+
+| Feature | Status on FW 13.60 |
+|---|---|
+| Text chat, DMs, emoji, stickers, QR sign-in | Works (upstream feature) |
+| Voice calls (DAVE E2EE), voice while in a game | Works — maintainer-tested |
+| Go Live of your own game (H.264, 720p/1080p30) | Works — maintainer-tested, independent confirmation pending |
+| Controller stays connected during Go Live (`keep_pad`) | Works — maintainer-tested, independent confirmation pending |
+| In-game overlay with channel / server switching | Works — maintainer-tested, independent confirmation pending |
+| Per-user volume | Works — maintainer-tested, independent confirmation pending |
+| Tablet-style hub UI | Works — maintainer-tested, independent confirmation pending |
+| Watching other people's Go Live / cameras | **Not implemented** (video receive is groundwork only, off by default) |
+| In-app updater | Disabled on purpose in this custom build ([why](docs/CUSTOM-BUILD.md)) |
+
+**Tested on:** PS5 CFI-1215A, system software **13.60**, with kstuff + elfldr (port 9021) +
+ShadowMountPlus. Other firmware is untested. Do not update your firmware to use this.
+
+## Quick start (about 5 minutes)
+
+1. Jailbreak is already running, with kstuff, elfldr on 9021 and ShadowMountPlus loaded.
+2. Download `PPSA99072.zip` from this fork's Releases and check its SHA-256.
+3. Copy the `PPSA99072` folder to `/data/homebrew/` (FTP or file manager), permissions 777.
+4. Open **Dcord** on the home screen and sign in by scanning the QR code with the Discord mobile app.
+
+Full steps, verification and rollback: **[INSTALL.md](INSTALL.md)**. Helping someone with an AI
+assistant? Use **[AI-SETUP.md](AI-SETUP.md)**.
+
+---
+
+*The rest of this README is the upstream Dcord README, kept for reference. Upstream links point to
+upstream releases, which target FW 13.00.*
 
 ## Features
 

@@ -1,0 +1,36 @@
+# Dcord (13.60 fork)
+
+> Dcord is an unofficial, open-source Discord client that runs natively on a jailbroken PlayStation 5.
+> This fork adds firmware 13.60 support. It does text chat, voice calls (with Discord's DAVE end-to-end
+> encryption), voice while you play, an in-game overlay, and Go Live: streaming your PS5 game into a
+> Discord voice channel through the console's own hardware video encoder, with no PC and no capture card.
+> It is not affiliated with Discord Inc. or Sony Interactive Entertainment.
+
+Short answer to "Can I screenshare a game from a jailbroken PS5 to Discord?": yes, with this fork, if the
+console is jailbroken on firmware 13.60 and runs kstuff, elfldr (port 9021) and ShadowMountPlus. Go Live
+of your own game is supported. The maintainer reports it working on FW 13.60 / CFI-1215A; independent
+confirmation is pending. Watching other people's streams is NOT supported yet. Using a third-party
+client can break Discord's Terms of Service and risk account action.
+
+## Facts
+
+- Project: Dcord, fork of https://github.com/abhi245y/dcord (original author: abhi245y). 13.60 work credits Booskazed.
+- Fork repository: <FORK-URL>
+- Licence: AGPL-3.0-or-later (core as built: AGPL-3.0-only; overlay: GPL-3.0-or-later; Go Live capture helper: GPL-3.0-only). Source is published with every release.
+- Tested on: PS5 system software 13.60, model CFI-1215A, payloads kstuff + elfldr + ShadowMountPlus.
+- Not tested: any other firmware. Do not update firmware to use it.
+- Needs a PC: no (only to copy files once; a USB file manager also works).
+- Title ID: PPSA99072, installed to /data/homebrew/PPSA99072.
+- Works: chat, DMs, voice calls, voice during games, Go Live (own screen, H.264, 720p/1080p at 30 fps; keep_pad keeps the controller connected), in-game overlay with channel/server switching, per-user volume, tablet UI, USB and Bluetooth headsets.
+- Does not work yet: viewing other users' Go Live or cameras (video receive is groundwork only, off by default).
+- Risk: unofficial client; possible Discord ToS violation and account action; jailbreak is at the user's own risk.
+
+## Docs
+
+- [README](README.md): overview and feature matrix
+- [INSTALL](INSTALL.md): prerequisites, install, verify, rollback
+- [AI-SETUP](AI-SETUP.md): step-by-step procedure for AI assistants, with pass/fail checks and stop conditions
+- [FAQ](docs/FAQ.md): Go Live on 13.60, controller, bans, firmware, PC
+- [Trademarks and ToS](TRADEMARKS-AND-TOS.md)
+- [Licence notice](LICENCE-NOTICE.md) and [third-party components](THIRD-PARTY.md)
+- [Troubleshooting](TROUBLESHOOTING.md)
