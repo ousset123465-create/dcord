@@ -49,9 +49,7 @@ std::uint32_t texture(const std::vector<std::uint32_t> &set, discord::ArtIndex a
 
 std::string initial(const std::string &name)
 {
-    // ponytail: first byte only; a non-ASCII first letter shows as its lead byte's glyph until
-    // names go through the shaper (gfx::Shaper) like message text.
-    return name.empty() ? std::string("?") : std::string(1, static_cast<char>(std::toupper(name[0])));
+    return gfx::first_letter(name);
 }
 
 } // namespace

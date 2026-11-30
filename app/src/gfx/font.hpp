@@ -134,9 +134,15 @@ class Font
     float walk(std::string_view text, float x, float y, float size, float tracking,
                std::vector<GlyphQuad> *quads) const;
     float kern(std::uint32_t first, std::uint32_t second) const;
-    // The glyph for *codepoint here or in a fallback; a face that has none
-    // draws '?' (and *codepoint becomes '?'). glyph is null when even that is
-    // missing.
+    // True when every visible code point of the cluster is in a baked face.
+    bool baked_cluster(std::string_view cluster) const;
+    // The first shaper face with every visible code point of cluster, or -1.
+    int shaper_face(std::string_view cluster) const;
+    bool shaper_covers(int face, std::string_view cluster) const;
+    // The glyph for *codepoint here or in a baked fallback; one none has
+    // becomes '?' (walk() only asks for code points it knows are baked, and
+    // draws a tofu box for the ones no face has). glyph is null when even '?'
+    // is missing.
     Resolved resolve(std::uint32_t *codepoint) const;
 
     font_format::Header header_{};
@@ -149,10 +155,20 @@ class Font
 };
 
 // Decodes the next UTF-8 codepoint from text at *index (advancing it);
-// invalid bytes decode as U+FFFD.
+// ill-formed bytes decode as U+FFFD (gfx/utf8.hpp, strict).
 std::uint32_t next_codepoint(std::string_view text, std::size_t *index);
 // Advances *index past the next code point and any that join it (marks,
-// conjuncts): a place where text may be cut without breaking a letter.
+// conjuncts, variation selectors, zero-width joiners, skin tones, the second
+// half of a flag): a place where text may be cut without breaking a letter.
 void next_cluster(std::string_view text, std::size_t *index);
+
+// Called with each code point no face can draw (it is drawn as a box). The
+// app logs them once each, so a missing script shows up in the log.
+void set_missing_glyph_hook(void (*hook)(std::uint32_t codepoint));
+// Code points drawn as a box since start (host tests).
+std::size_t missing_glyph_count();
+// The first letter of a name as a whole cluster ("Émile" gives "É", a name in
+// kana its first kana), ASCII upper-cased; "?" for a name with no letter.
+std::string first_letter(std::string_view name);
 
 } // namespace hui::gfx

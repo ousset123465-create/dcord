@@ -266,7 +266,7 @@ int main()
     }
     gfx::Shaper shaper;
     app::attach_text_engine(shaper, renderer, std::string(kAssets) + "/fonts",
-                            {&regular, &semibold, &display_font, &mono});
+                            {&regular, &semibold, &display_font, &mono, &pixel, &hand});
     app::ArtSet art = app::load_art(renderer, std::string(kAssets) + "/art");
     // The account comes from the core payload over loopback (discord::Client);
     // a sample account stands in only for the scripted tour run.
