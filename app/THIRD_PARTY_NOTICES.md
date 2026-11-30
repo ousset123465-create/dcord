@@ -95,7 +95,8 @@ The PS5 build statically links the
 [ps5-opengl](https://github.com/blackbearreloaded/ps5-opengl) SDK
 (GPL-3.0-or-later), which contains Mesa (MIT) and OpenGNM PSBC components under
 their own licenses. The SDK is fetched or selected at build time and is not
-stored in this repository; its license texts ship inside the SDK archive.
+stored in this repository. The SDK archive does not include licence texts or
+source code; see `THIRD-PARTY.md` (section 3) for the open item.
 
 ## Native build dependencies
 
@@ -111,8 +112,9 @@ this repository. No Sony SDK file is included.
 
 Target C++ compilation uses the LLVM libc++ headers distributed by the public
 SDK. Those headers retain the Apache-2.0 WITH LLVM-exception license recorded
-upstream. The application does not redistribute or dynamically load the
-complete libc++ or libc++abi archives.
+upstream. The app (`eboot.bin`) does not redistribute or dynamically load the
+complete libc++ or libc++abi archives. The core payload (`dcord.elf`) does link
+libc++, libc++abi and libunwind statically; the LLVM exception covers that.
 
 The PS5 ELF converter and FSELF writer in `tooling/native/` are derived from
 [SharpProspero](https://github.com/SvenGDK/SharpProspero), Copyright (C) 2026
@@ -176,4 +178,7 @@ tools only and are not part of the app.
 
 `assets/fonts/NotoSansMalayalam-Regular.ttf` and `NotoSans{Devanagari,Tamil,Kannada,Telugu,Bengali}-VF.ttf`
 are Noto fonts by Google (SIL Open Font License 1.1, `NotoSansIndic-LICENSE.txt`). Japanese, Chinese,
-Korean, Arabic and Thai text uses the console's own system fonts at run time; none are shipped.
+Korean text uses Noto Sans CJK SC (`NotoSansCJKsc-Regular.otf`, SIL Open Font License 1.1,
+`NotoSansCJK-LICENSE.txt`), which is shipped in `assets/fonts/`; `tools/fetch-cjk-font.sh` downloads the
+pinned file before packaging. Arabic and Thai use the shipped Noto Sans Arabic and Noto Sans Thai
+(`NotoSansExtra-LICENSE.txt`).
