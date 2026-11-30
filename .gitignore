@@ -39,3 +39,6 @@ compile_flags.txt
 # release files (make release)
 /dist/
 control.key
+
+# fetched by app/tools/fetch-cjk-font.sh (16 MB, SIL OFL 1.1)
+app/assets/fonts/NotoSansCJKsc-Regular.otf

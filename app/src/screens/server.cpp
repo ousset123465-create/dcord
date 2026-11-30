@@ -48,11 +48,7 @@ constexpr float kChannelH = 120.0f;
 
 std::string initial_of(const std::string &name)
 {
-    if (name.empty())
-        return "?";
-    const unsigned char c = static_cast<unsigned char>(name[0]);
-    const std::size_t n = c < 0x80 ? 1 : c < 0xE0 ? 2 : c < 0xF0 ? 3 : 4;
-    return name.substr(0, n);
+    return hui::gfx::first_letter(name);
 }
 
 } // namespace

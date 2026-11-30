@@ -5,6 +5,7 @@
 #include "gfx/font.hpp"
 
 #include "gfx/shaper.hpp"
+#include "gfx/utf8.hpp"
 
 #include <algorithm>
 #include <cstring>
@@ -14,61 +15,57 @@ namespace hui::gfx
 
 namespace ff = font_format;
 
+namespace
+{
+
+void (*g_missing_hook)(std::uint32_t) = nullptr;
+std::size_t g_missing_count = 0;
+
+// White square: drawn where no face has a glyph (a "tofu" box, as browsers
+// draw), so a missing letter is visible as missing rather than as text.
+constexpr std::uint32_t kTofu = 0x25a1;
+
+void report_missing(std::uint32_t codepoint)
+{
+    ++g_missing_count;
+    if (g_missing_hook != nullptr)
+        g_missing_hook(codepoint);
+}
+
+} // namespace
+
+void set_missing_glyph_hook(void (*hook)(std::uint32_t codepoint))
+{
+    g_missing_hook = hook;
+}
+
+std::size_t missing_glyph_count()
+{
+    return g_missing_count;
+}
+
 std::uint32_t next_codepoint(std::string_view text, std::size_t *index)
 {
-    const auto byte = [&](std::size_t at) { return static_cast<unsigned char>(text[at]); };
-    const std::size_t i = *index;
-    const unsigned char lead = byte(i);
-    int length = 1;
-    std::uint32_t value = lead;
-    if (lead >= 0xf0 && lead < 0xf8)
-    {
-        length = 4;
-        value = lead & 0x07u;
-    }
-    else if (lead >= 0xe0)
-    {
-        length = 3;
-        value = lead & 0x0fu;
-    }
-    else if (lead >= 0xc0)
-    {
-        length = 2;
-        value = lead & 0x1fu;
-    }
-    else if (lead >= 0x80)
-    {
-        *index = i + 1;
-        return 0xfffd;
-    }
-    if (i + static_cast<std::size_t>(length) > text.size())
-    {
-        *index = text.size();
-        return 0xfffd;
-    }
-    for (int k = 1; k < length; ++k)
-    {
-        const unsigned char continuation = byte(i + static_cast<std::size_t>(k));
-        if ((continuation & 0xc0u) != 0x80u)
-        {
-            *index = i + 1;
-            return 0xfffd;
-        }
-        value = (value << 6) | (continuation & 0x3fu);
-    }
-    *index = i + static_cast<std::size_t>(length);
-    return value;
+    return utf8::decode(text, index);
 }
 
 void next_cluster(std::string_view text, std::size_t *index)
 {
     std::uint32_t previous = next_codepoint(text, index);
+    int regional = utf8::is_regional_indicator(previous) ? 1 : 0;
     while (*index < text.size())
     {
+        // ASCII never extends a cluster: skip the Unicode tables for it.
+        if (static_cast<unsigned char>(text[*index]) < 0x80)
+            break;
         std::size_t probe = *index;
         const std::uint32_t next = next_codepoint(text, &probe);
-        if (!Shaper::joins(previous, next))
+        // Two regional indicators make one flag; a third starts the next.
+        const bool flag = regional == 1 && utf8::is_regional_indicator(next);
+        if (!flag && !utf8::is_emoji_extender(next) && !utf8::is_default_ignorable(next) &&
+            !Shaper::joins(previous, next))
             break;
+        regional = flag ? 2 : 0;
         *index = probe;
         previous = next;
     }
@@ -163,7 +160,8 @@ std::string Font::fit(std::string_view text, float size, float max_width, float 
 
 bool Font::has_glyph(std::uint32_t codepoint) const
 {
-    return has_baked(codepoint) || (shaper_ != nullptr && shaper_->face_for(codepoint) >= 0);
+    return has_baked(codepoint) || utf8::is_default_ignorable(codepoint) ||
+           (shaper_ != nullptr && shaper_->face_for(codepoint) >= 0);
 }
 
 bool Font::has_baked(std::uint32_t codepoint) const
@@ -191,6 +189,45 @@ Font::Resolved Font::resolve(std::uint32_t *codepoint) const
     return {this, find('?'), 0};
 }
 
+bool Font::baked_cluster(std::string_view cluster) const
+{
+    for (std::size_t i = 0; i < cluster.size();)
+    {
+        const std::uint32_t cp = next_codepoint(cluster, &i);
+        if (!has_baked(cp) && !utf8::is_default_ignorable(cp))
+            return false;
+    }
+    return true;
+}
+
+int Font::shaper_face(std::string_view cluster) const
+{
+    if (shaper_ == nullptr)
+        return -1;
+    // The first face with every visible code point of the cluster: a letter
+    // and its accents, or an emoji and its joined parts, come from one face so
+    // the marks sit on their base.
+    for (int face = 0; face < shaper_->face_count(); ++face)
+        if (shaper_covers(face, cluster))
+            return face;
+    return -1;
+}
+
+bool Font::shaper_covers(int face, std::string_view cluster) const
+{
+    bool any = false;
+    for (std::size_t i = 0; i < cluster.size();)
+    {
+        const std::uint32_t cp = next_codepoint(cluster, &i);
+        if (utf8::is_default_ignorable(cp))
+            continue;
+        if (!shaper_->covers(face, cp))
+            return false;
+        any = true;
+    }
+    return any;
+}
+
 float Font::walk(std::string_view text, float x, float y, float size, float tracking,
                  std::vector<GlyphQuad> *quads) const
 {
@@ -198,33 +235,14 @@ float Font::walk(std::string_view text, float x, float y, float size, float trac
     std::uint32_t previous = 0;
     const Font *previous_face = nullptr;
     int glyphs = 0;
-    for (std::size_t index = 0; index < text.size();)
+
+    // One code point from the baked faces (this one or a baked fallback).
+    const auto baked = [&](std::uint32_t codepoint)
     {
-        const std::size_t start = index;
-        std::uint32_t codepoint = next_codepoint(text, &index);
-        // A run the baked faces lack goes to the shaper whole: its letters
-        // join and reorder, so they are laid out together.
-        const int shaped = shaper_ != nullptr && !has_baked(codepoint) ? shaper_->face_for(codepoint) : -1;
-        if (shaped >= 0)
-        {
-            for (std::size_t probe = index; probe < text.size();)
-            {
-                const std::uint32_t next = next_codepoint(text, &probe);
-                if (has_baked(next) || !shaper_->covers(shaped, next))
-                    break;
-                index = probe;
-            }
-            if (glyphs++ > 0)
-                pen += tracking;
-            pen += shaper_->shape(shaped, text.substr(start, index - start), pen, y, size, quads);
-            previous = 0;
-            previous_face = nullptr;
-            continue;
-        }
         const Resolved resolved = resolve(&codepoint);
         const ff::Glyph *glyph = resolved.glyph;
         if (glyph == nullptr)
-            continue;
+            return;
         if (glyphs++ > 0)
             pen += tracking;
         const ff::Header &face = resolved.face->header_;
@@ -252,6 +270,80 @@ float Font::walk(std::string_view text, float x, float y, float size, float trac
         pen += glyph->advance * scale;
         previous = codepoint;
         previous_face = resolved.face;
+    };
+    // A run of text all in one shaper face.
+    const auto shaped = [&](int face, std::string_view run)
+    {
+        if (glyphs++ > 0)
+            pen += tracking;
+        pen += shaper_->shape(face, run, pen, y, size, quads);
+        previous = 0;
+        previous_face = nullptr;
+    };
+    // Where nothing has the code point: a tofu box, and a report of what was
+    // missing (the log names it, so a font can be added for it).
+    const auto missing = [&](std::uint32_t codepoint)
+    {
+        report_missing(codepoint);
+        if (has_baked(kTofu))
+            baked(kTofu);
+        else if (const int face = shaper_ != nullptr ? shaper_->face_for(kTofu) : -1; face >= 0)
+            shaped(face, "\xE2\x96\xA1");
+        else
+            baked('?');
+    };
+
+    for (std::size_t index = 0; index < text.size();)
+    {
+        const std::size_t start = index;
+        // ASCII followed by ASCII (most text) is a cluster of one: no tables.
+        const auto byte = [&](std::size_t at) { return static_cast<unsigned char>(text[at]); };
+        if (byte(index) < 0x80 && (index + 1 >= text.size() || byte(index + 1) < 0x80))
+            ++index;
+        else
+            next_cluster(text, &index);
+        const std::string_view cluster = text.substr(start, index - start);
+
+        if (baked_cluster(cluster))
+        {
+            for (std::size_t i = 0; i < cluster.size();)
+            {
+                const std::uint32_t cp = next_codepoint(cluster, &i);
+                if (has_baked(cp))
+                    baked(cp); // default-ignorables the face lacks draw as nothing
+            }
+            continue;
+        }
+        // A run the baked faces lack goes to the shaper whole: its letters
+        // join and reorder, so they are laid out together.
+        if (const int face = shaper_face(cluster); face >= 0)
+        {
+            while (index < text.size())
+            {
+                if (byte(index) < 0x80 && has_baked(byte(index)))
+                    break; // a baked space or letter ends the run
+                std::size_t probe = index;
+                next_cluster(text, &probe);
+                const std::string_view next = text.substr(index, probe - index);
+                if (baked_cluster(next) || !shaper_covers(face, next))
+                    break;
+                index = probe;
+            }
+            shaped(face, text.substr(start, index - start));
+            continue;
+        }
+        // No one face has the whole cluster: each code point on its own.
+        for (std::size_t i = 0; i < cluster.size();)
+        {
+            const std::size_t at = i;
+            const std::uint32_t cp = next_codepoint(cluster, &i);
+            if (has_baked(cp))
+                baked(cp);
+            else if (const int face = shaper_ != nullptr ? shaper_->face_for(cp) : -1; face >= 0)
+                shaped(face, cluster.substr(at, i - at));
+            else if (!utf8::is_default_ignorable(cp))
+                missing(cp);
+        }
     }
     return pen - x;
 }
@@ -341,6 +433,31 @@ std::vector<std::string> Font::wrap_uncached(std::string_view text, float size, 
         index = newline + 1;
     }
     return lines;
+}
+
+} // namespace hui::gfx
+
+namespace hui::gfx
+{
+
+std::string first_letter(std::string_view name)
+{
+    // Skip spaces and invisible padding (Hangul fillers, zero-width marks)
+    // that some names start with; the letter keeps its accents or joined parts.
+    for (std::size_t index = 0; index < name.size();)
+    {
+        const std::size_t start = index;
+        std::size_t probe = index;
+        const std::uint32_t cp = next_codepoint(name, &probe);
+        next_cluster(name, &index);
+        if (cp == ' ' || utf8::is_default_ignorable(cp) || cp == utf8::kReplacement)
+            continue;
+        std::string out(name.substr(start, index - start));
+        if (out.size() == 1 && out[0] >= 'a' && out[0] <= 'z')
+            out[0] = static_cast<char>(out[0] - 'a' + 'A');
+        return out;
+    }
+    return "?";
 }
 
 } // namespace hui::gfx

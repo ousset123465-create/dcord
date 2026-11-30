@@ -4,6 +4,7 @@
 // The SDK ships the libSceImeDialog stub but no header; the parameter block
 // follows the console's (PS4-era) layout, as homebrew SDKs document it.
 
+#include "gfx/utf8.hpp"
 #include "platform/ps5/ime.hpp"
 
 #include <cstddef>
@@ -114,14 +115,8 @@ std::size_t to_utf16(const std::string &in, char16_t *out, std::size_t cap)
     std::size_t n = 0;
     for (std::size_t i = 0; i < in.size() && n + 2 < cap;)
     {
-        const unsigned char c = static_cast<unsigned char>(in[i]);
-        std::uint32_t cp = c;
-        int extra = c >= 0xf0 ? 3 : c >= 0xe0 ? 2 : c >= 0xc0 ? 1 : 0;
-        if (extra)
-            cp = c & (0x3f >> extra);
-        ++i;
-        for (; extra > 0 && i < in.size(); --extra, ++i)
-            cp = (cp << 6) | (static_cast<unsigned char>(in[i]) & 0x3f);
+        // Strict decoding: ill-formed bytes become U+FFFD instead of garbage units.
+        std::uint32_t cp = hui::gfx::utf8::decode(in, &i);
         if (cp >= 0x10000)
         {
             cp -= 0x10000;
@@ -143,26 +138,7 @@ std::string to_utf8(const char16_t *in)
         std::uint32_t cp = in[i];
         if (cp >= 0xd800 && cp < 0xdc00 && in[i + 1] >= 0xdc00 && in[i + 1] < 0xe000)
             cp = 0x10000 + ((cp - 0xd800) << 10) + (in[++i] - 0xdc00);
-        if (cp < 0x80)
-            out += static_cast<char>(cp);
-        else if (cp < 0x800)
-        {
-            out += static_cast<char>(0xc0 | (cp >> 6));
-            out += static_cast<char>(0x80 | (cp & 0x3f));
-        }
-        else if (cp < 0x10000)
-        {
-            out += static_cast<char>(0xe0 | (cp >> 12));
-            out += static_cast<char>(0x80 | ((cp >> 6) & 0x3f));
-            out += static_cast<char>(0x80 | (cp & 0x3f));
-        }
-        else
-        {
-            out += static_cast<char>(0xf0 | (cp >> 18));
-            out += static_cast<char>(0x80 | ((cp >> 12) & 0x3f));
-            out += static_cast<char>(0x80 | ((cp >> 6) & 0x3f));
-            out += static_cast<char>(0x80 | (cp & 0x3f));
-        }
+        hui::gfx::utf8::encode(cp, &out); // a lone surrogate becomes U+FFFD
     }
     return out;
 }

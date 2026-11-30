@@ -1,10 +1,8 @@
 // spot5 - Text in scripts the baked fonts lack, shaped with HarfBuzz and drawn
-// from glyphs rasterised at runtime.
+// from glyphs rasterised at runtime into a bounded cache of atlas pages.
 // SPDX-License-Identifier: AGPL-3.0-or-later
 
 #include "gfx/shaper.hpp"
-
-#include "gfx/gl_batch.hpp"
 
 #include <hb.h>
 
@@ -13,6 +11,7 @@
 #include <algorithm>
 #include <cmath>
 #include <cstring>
+#include <iterator>
 
 namespace hui::gfx
 {
@@ -21,7 +20,6 @@ namespace
 {
 
 // Glyphs are rasterised as the baked fonts are: 56 px em, 8 px distance spread.
-constexpr int kAtlas = 2048;
 constexpr float kPixels = 56.0f;
 constexpr int kRange = 8;
 
@@ -89,7 +87,7 @@ struct Shaper::Face
     }
 };
 
-Shaper::Shaper() : atlas_(static_cast<std::size_t>(kAtlas * kAtlas), 0) {}
+Shaper::Shaper() = default;
 
 Shaper::~Shaper() = default;
 
@@ -99,7 +97,8 @@ bool Shaper::add_face(std::string data, float scale)
     face->data = std::move(data);
     face->scale = scale;
     const auto *bytes = reinterpret_cast<const unsigned char *>(face->data.data());
-    if (!stbtt_InitFont(&face->info, bytes, stbtt_GetFontOffsetForIndex(bytes, 0)))
+    const int offset = stbtt_GetFontOffsetForIndex(bytes, 0);
+    if (offset < 0 || !stbtt_InitFont(&face->info, bytes, offset))
         return false;
     face->raster_scale = stbtt_ScaleForMappingEmToPixels(&face->info, kPixels);
     hb_blob_t *blob = hb_blob_create(face->data.data(), static_cast<unsigned>(face->data.size()),
@@ -113,19 +112,45 @@ bool Shaper::add_face(std::string data, float scale)
     return true;
 }
 
-void Shaper::attach(GlBatch &batch)
+void Shaper::set_cache(int page_size, int max_pages)
 {
-    texture_ = batch.create_font_texture(kAtlas, kAtlas, atlas_.data());
+    page_size_ = std::clamp(page_size, 256, 4096);
+    max_pages_ = std::clamp(max_pages, 1, 64);
 }
 
-void Shaper::upload(GlBatch &batch)
+void Shaper::attach(AtlasBackend backend)
 {
+    backend_ = std::move(backend);
+}
+
+void Shaper::upload()
+{
+    for (Page &page : pages_)
+    {
+        if (page.texture == 0 && backend_.create)
+        {
+            page.texture = backend_.create(page_size_, page.pixels.data());
+            page.dirty_top = page.dirty_bottom = 0;
+        }
+        if (page.texture != 0 && page.dirty_bottom > page.dirty_top && backend_.update)
+            backend_.update(page.texture, page.dirty_top, page.dirty_bottom - page.dirty_top, page_size_,
+                            &page.pixels[static_cast<std::size_t>(page.dirty_top) * page_size_]);
+        page.dirty_top = page.dirty_bottom = 0;
+    }
     rasterised_ = 0;
-    if (texture_ == 0 || dirty_bottom_ <= dirty_top_)
-        return;
-    batch.update_font_texture(texture_, dirty_top_, dirty_bottom_ - dirty_top_, kAtlas,
-                              &atlas_[static_cast<std::size_t>(dirty_top_ * kAtlas)]);
-    dirty_top_ = dirty_bottom_ = 0;
+    deferred_ = 0;
+    ++frame_;
+}
+
+const std::vector<std::uint8_t> *Shaper::page_pixels(std::uint32_t texture, int *size) const
+{
+    for (const Page &page : pages_)
+        if (page.texture == texture && texture != 0)
+        {
+            *size = page_size_;
+            return &page.pixels;
+        }
+    return nullptr;
 }
 
 int Shaper::face_for(std::uint32_t codepoint) const
@@ -191,14 +216,99 @@ const Shaper::Shaped &Shaper::shaped(int face, std::string_view text)
     return shaped_.emplace(std::move(key), std::move(result)).first->second;
 }
 
+int Shaper::place(int w, int h, int *x, int *y)
+{
+    if (w + 2 > page_size_ || h + 2 > page_size_)
+        return -1;
+    const auto fits = [&](Page &page) {
+        if (page.pen_x + w + 1 > page_size_)
+        {
+            page.pen_x = 1;
+            page.pen_y += page.shelf + 1;
+            page.shelf = 0;
+        }
+        return page.pen_y + h + 1 <= page_size_;
+    };
+    // Shelf packing into the newest page; a full one stays as it is (its
+    // glyphs are still good) and the next opens, up to max_pages_.
+    if (!pages_.empty() && fits(pages_.back()))
+    {
+        const int index = static_cast<int>(pages_.size()) - 1;
+        *x = pages_.back().pen_x;
+        *y = pages_.back().pen_y;
+        return index;
+    }
+    int index = -1;
+    if (static_cast<int>(pages_.size()) < max_pages_)
+    {
+        Page page;
+        page.pixels.assign(static_cast<std::size_t>(page_size_) * page_size_, 0);
+        pages_.push_back(std::move(page));
+        index = static_cast<int>(pages_.size()) - 1;
+    }
+    else
+    {
+        // Every page is full: empty the least recently drawn one. A page drawn
+        // this frame is never taken (its quads are already out), so the glyph
+        // waits instead; the cache cannot grow past max_pages_.
+        std::uint64_t oldest = frame_;
+        for (std::size_t i = 0; i < pages_.size(); ++i)
+            if (pages_[i].used < oldest)
+            {
+                oldest = pages_[i].used;
+                index = static_cast<int>(i);
+            }
+        if (index < 0)
+            return -1;
+        for (auto it = slots_.begin(); it != slots_.end();)
+            it = it->second.page == index ? slots_.erase(it) : std::next(it);
+        Page &page = pages_[static_cast<std::size_t>(index)];
+        std::fill(page.pixels.begin(), page.pixels.end(), 0);
+        page.pen_x = page.pen_y = 1;
+        page.shelf = 0;
+        page.dirty_top = 0;
+        page.dirty_bottom = page_size_;
+        ++evictions_;
+        // Keep packing into this page from now on: move it to the back.
+        if (index != static_cast<int>(pages_.size()) - 1)
+        {
+            std::swap(pages_[static_cast<std::size_t>(index)], pages_.back());
+            const int last = static_cast<int>(pages_.size()) - 1;
+            for (auto &entry : slots_)
+                if (entry.second.page == last)
+                    entry.second.page = static_cast<std::uint16_t>(index);
+            index = last;
+        }
+    }
+    Page &page = pages_[static_cast<std::size_t>(index)];
+    if (!fits(page))
+        return -1;
+    *x = page.pen_x;
+    *y = page.pen_y;
+    return index;
+}
+
 const Shaper::Slot *Shaper::slot(int face, std::uint32_t glyph)
 {
     const std::uint64_t key = (static_cast<std::uint64_t>(face) << 32) | glyph;
     if (const auto it = slots_.find(key); it != slots_.end())
+    {
+        if (it->second.w == 0)
+            return &it->second; // a space: nothing to draw
+        Page &page = pages_[it->second.page];
+        if (page.texture == 0)
+        {
+            ++deferred_; // the page's texture is made by the next upload
+            return nullptr;
+        }
+        page.used = frame_;
         return &it->second;
+    }
     if (rasterised_ >= per_frame)
+    {
+        ++deferred_;
         return nullptr;
-    ++rasterised_;
+    }
 
     // TinySDF's method: an anti-aliased coverage bitmap, then exact distance
     // transforms inside and out. ~30x faster than stb_truetype's own SDF.
@@ -208,25 +318,18 @@ const Shaper::Slot *Shaper::slot(int face, std::uint32_t glyph)
     stbtt_GetGlyphBitmapBox(&f.info, index, f.raster_scale, f.raster_scale, &x0, &y0, &x1, &y1);
     Slot result;
     if (x1 <= x0 || y1 <= y0)
-        return &slots_.emplace(key, result).first->second; // a space: nothing to draw
+        return &slots_.emplace(key, result).first->second;
     const int w = x1 - x0 + 2 * kRange;
     const int h = y1 - y0 + 2 * kRange;
-    if (pen_x_ + w + 1 > kAtlas)
+    int px = 0, py = 0;
+    const int page_index = place(w, h, &px, &py);
+    if (page_index < 0)
     {
-        pen_x_ = 1;
-        pen_y_ += shelf_ + 1;
-        shelf_ = 0;
+        ++deferred_;
+        return nullptr;
     }
-    if (pen_y_ + h + 1 > kAtlas)
-    {
-        // Full: start over. Glyphs still on screen come back over the next frames.
-        slots_.clear();
-        std::fill(atlas_.begin(), atlas_.end(), 0);
-        pen_x_ = pen_y_ = 1;
-        shelf_ = 0;
-        dirty_top_ = 0;
-        dirty_bottom_ = kAtlas;
-    }
+    ++rasterised_;
+    Page &page = pages_[static_cast<std::size_t>(page_index)];
     std::vector<std::uint8_t> coverage(static_cast<std::size_t>(w * h), 0);
     stbtt_MakeGlyphBitmap(&f.info, &coverage[static_cast<std::size_t>(kRange * w + kRange)], x1 - x0,
                           y1 - y0, w, f.raster_scale, f.raster_scale, index);
@@ -247,23 +350,31 @@ const Shaper::Slot *Shaper::slot(int face, std::uint32_t glyph)
             const std::size_t i = static_cast<std::size_t>(y * w + x);
             const float value =
                 128.0f - (std::sqrt(outside[i]) - std::sqrt(inside[i])) * (128.0f / kRange);
-            atlas_[static_cast<std::size_t>((pen_y_ + y) * kAtlas + pen_x_ + x)] =
+            page.pixels[static_cast<std::size_t>((py + y) * page_size_ + px + x)] =
                 static_cast<std::uint8_t>(std::clamp(value, 0.0f, 255.0f));
         }
     }
-    result.x = static_cast<std::uint16_t>(pen_x_);
-    result.y = static_cast<std::uint16_t>(pen_y_);
+    result.x = static_cast<std::uint16_t>(px);
+    result.y = static_cast<std::uint16_t>(py);
     result.w = static_cast<std::uint16_t>(w);
     result.h = static_cast<std::uint16_t>(h);
     result.offset_x = static_cast<float>(x0 - kRange);
     result.offset_y = static_cast<float>(y0 - kRange);
-    if (dirty_bottom_ <= dirty_top_)
-        dirty_top_ = dirty_bottom_ = pen_y_;
-    dirty_top_ = std::min(dirty_top_, pen_y_);
-    dirty_bottom_ = std::max(dirty_bottom_, pen_y_ + h);
-    pen_x_ += w + 1;
-    shelf_ = std::max(shelf_, h);
-    return &slots_.emplace(key, result).first->second;
+    result.page = static_cast<std::uint16_t>(page_index);
+    if (page.dirty_bottom <= page.dirty_top)
+        page.dirty_top = page.dirty_bottom = py;
+    page.dirty_top = std::min(page.dirty_top, py);
+    page.dirty_bottom = std::max(page.dirty_bottom, py + h);
+    page.pen_x += w + 1;
+    page.shelf = std::max(page.shelf, h);
+    page.used = frame_;
+    const Slot *stored = &slots_.emplace(key, result).first->second;
+    if (page.texture == 0)
+    {
+        ++deferred_;
+        return nullptr; // drawn once the next upload has made the page
+    }
+    return stored;
 }
 
 float Shaper::shape(int face, std::string_view text, float x, float y, float size,
@@ -275,6 +386,7 @@ float Shaper::shape(int face, std::string_view text, float x, float y, float siz
     const float pixels = size * f.scale / kPixels; // atlas pixels to output pixels
     if (quads == nullptr)
         return run.advance * units;
+    const float inverse = 1.0f / static_cast<float>(page_size_);
     float pen = x;
     for (const Placed &placed : run.glyphs)
     {
@@ -286,12 +398,11 @@ float Shaper::shape(int face, std::string_view text, float x, float y, float siz
             quad.y0 = y - placed.offset_y * units + s->offset_y * pixels;
             quad.x1 = quad.x0 + static_cast<float>(s->w) * pixels;
             quad.y1 = quad.y0 + static_cast<float>(s->h) * pixels;
-            constexpr float inverse = 1.0f / static_cast<float>(kAtlas);
             quad.u0 = static_cast<float>(s->x) * inverse;
             quad.v0 = static_cast<float>(s->y) * inverse;
             quad.u1 = static_cast<float>(s->x + s->w) * inverse;
             quad.v1 = static_cast<float>(s->y + s->h) * inverse;
-            quad.texture = texture_;
+            quad.texture = pages_[s->page].texture;
             quad.range = static_cast<float>(kRange) * pixels;
             quads->push_back(quad);
         }
