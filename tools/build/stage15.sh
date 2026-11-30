@@ -13,8 +13,10 @@ cd $D && find . -type f ! -name '*.build' | sed 's#^\./##' | LC_ALL=C sort | xar
 # guard 1: one version string (app version.txt is inside the bundled core)
 v=$(cat PPSA99072/version.txt); grep -aq "$v" dcord.elf || { echo "version mismatch: app $v not in core" >&2; exit 1; }
 case $v in *-ovl15) ;; *) echo "version is not ovl15: $v" >&2; exit 1;; esac
-# guard 2: byte-identical capture helper; asset copies equal the loose ELFs
-[ "$(sha256sum < PPSA99072/assets/dcord-capture.elf | cut -c1-64)" = f73b598d4a1a76b66ceb15e17c8dbcd009cbc129d59ac5a85cfe1a9a9e895db5 ] || { echo "capture helper changed" >&2; exit 1; }
+# guard 2: capture helper pinned to the path-free build (-ffile-prefix-map, sha256 420ef40f...212670; the old
+# pin carried the owner's build path and is retired); it must hold no /home/ string; asset copies equal the loose ELFs
+grep -a -q '/home/' PPSA99072/assets/dcord-capture.elf && { echo "capture helper contains a /home/ build path" >&2; exit 1; }
+[ "$(sha256sum < PPSA99072/assets/dcord-capture.elf | cut -c1-64)" = 420ef40f718044c05ca73def9c1aa2dce9c7471ce48d8394ce8b37020e212670 ] || { echo "capture helper changed" >&2; exit 1; }
 cmp dcord.elf PPSA99072/assets/dcord.elf && cmp dcord.elf PPSA99072/assets/ps5-discord.elf && cmp dcord-overlay-service.elf PPSA99072/assets/dcord-overlay.elf
 cmp dcord-overlay-restart.elf PPSA99072/assets/dcord-overlay-restart.elf && cmp controller-audio.elf PPSA99072/assets/controller-audio.elf
 echo "staged $(find PPSA99072 -type f | wc -l) app files, version $v"
@@ -33,12 +35,12 @@ n1=$(find . -iname '*.h264' -o -iname '*.idx' -o -iname 'dave_video*' -o -iname 
 n2=$(unzip -Z1 PPSA99072.zip | grep -Eic '\.h264$|\.idx$|dave_video|video-320x180|tests/' || true)
 echo "test-asset check: install-set matches=$n1, zip matches=$n2"
 [ "$n1" = 0 ] && [ "$n2" = 0 ] || { echo "test assets found in the package" >&2; exit 1; }
-# guard 6: no shipped binary names the build machine (capture helper is pinned byte-identical: reported only)
+# guard 6: no shipped binary names the build machine (capture helper included)
 bad=0
 for f in dcord.elf eboot.bin dcord-overlay-*.elf controller-audio.elf PPSA99072/assets/dcord-capture.elf; do
   n=$(grep -a -c '/home/' $f || true); p=$(grep -a -c -e "$HOME" -e "/home/$(id -un)" $f || true); c=$(grep -a -c -i -e 'C:/Users' -e 'C:\\Users' -e '/mnt/c/' $f || true)
   echo "path check $f: /home/ lines=$n personal=$p windows=$c"
-  case $f in PPSA99072/assets/dcord-capture.elf) ;; *) [ "$p" = 0 ] && [ "$c" = 0 ] || bad=1;; esac
+  [ "$p" = 0 ] && [ "$c" = 0 ] || bad=1
 done
 [ $bad = 0 ] || { echo "build paths found in a shipped binary" >&2; exit 1; }
 echo "STAGE OK"

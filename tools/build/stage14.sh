@@ -12,8 +12,10 @@ cd $D && find . -type f ! -name '*.build' | sed 's#^\./##' | LC_ALL=C sort | xar
 # guard 1: one version string (app version.txt is inside the bundled core)
 v=$(cat PPSA99072/version.txt); grep -aq "$v" dcord.elf || { echo "version mismatch: app $v not in core" >&2; exit 1; }
 case $v in *-ovl14) ;; *) echo "version is not ovl14: $v" >&2; exit 1;; esac
-# guard 2: byte-identical capture helper; asset copies equal the loose ELFs
-[ "$(sha256sum < PPSA99072/assets/dcord-capture.elf | cut -c1-64)" = f73b598d4a1a76b66ceb15e17c8dbcd009cbc129d59ac5a85cfe1a9a9e895db5 ] || { echo "capture helper changed" >&2; exit 1; }
+# guard 2: capture helper pinned to the path-free build (-ffile-prefix-map, sha256 420ef40f...212670; the old
+# pin carried the owner's build path and is retired); it must hold no /home/ string; asset copies equal the loose ELFs
+grep -a -q '/home/' PPSA99072/assets/dcord-capture.elf && { echo "capture helper contains a /home/ build path" >&2; exit 1; }
+[ "$(sha256sum < PPSA99072/assets/dcord-capture.elf | cut -c1-64)" = 420ef40f718044c05ca73def9c1aa2dce9c7471ce48d8394ce8b37020e212670 ] || { echo "capture helper changed" >&2; exit 1; }
 cmp dcord.elf PPSA99072/assets/dcord.elf && cmp dcord.elf PPSA99072/assets/ps5-discord.elf && cmp dcord-overlay-service.elf PPSA99072/assets/dcord-overlay.elf
 cmp dcord-overlay-restart.elf PPSA99072/assets/dcord-overlay-restart.elf && cmp controller-audio.elf PPSA99072/assets/controller-audio.elf
 echo "staged $(find PPSA99072 -type f | wc -l) app files, version $v"

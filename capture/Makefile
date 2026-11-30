@@ -11,6 +11,9 @@ HOST_BUILD = build/host$(HOST_SAN_SUFFIX)
 ifeq ($(HOST_SAN),)
 HOST_BUILD = build
 endif
+# No build-machine paths in the shipped helper: __FILE__ and debug info name the repository
+# root /build (covers ../.deps/ps5-payload-sdk too).
+PREFIX_MAP := -ffile-prefix-map=$(abspath ..)=/build
 CFLAGS := -std=gnu11 -Wall -Wextra -Werror -I../src -Isrc
 
 .PHONY: all test clean
@@ -18,7 +21,7 @@ all: build/dcord-capture.elf
 
 build/dcord-capture.elf: src/helper.c src/inject.c src/inject_broker.c src/inject_broker.h src/h264_timing.c src/h264_timing.h src/inject.h src/inject_broker.h ../src/capture_proto.h
 	@mkdir -p build
-	$(CC_PS5) $(CFLAGS) -O2 -g -DSL_PS5 -o $@ src/helper.c src/inject.c src/inject_broker.c src/h264_timing.c
+	$(CC_PS5) $(CFLAGS) $(PREFIX_MAP) -O2 -g -DSL_PS5 -o $@ src/helper.c src/inject.c src/inject_broker.c src/h264_timing.c
 
 $(HOST_BUILD)/helper-test: tests/helper_test.c src/helper.c src/inject_broker.c src/h264_timing.c src/h264_timing.h src/inject.h src/inject_broker.h ../src/capture_proto.h
 	@mkdir -p $(@D)

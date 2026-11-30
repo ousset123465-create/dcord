@@ -66,6 +66,13 @@ assert strings and debug info carry no build-machine path:
   configured for `/build/dave/<target>` and installed through `DESTDIR` into the real install directory.
 
 Not rebuilt here: the prebuilt ps5-opengl SDK archive linked into `eboot.bin` carries its own CI paths
-(`/home/runner/work/ps5-opengl/...`, upstream's GitHub Actions runner, not this machine), and the capture helper
-`dcord-capture.elf` keeps its pinned build, with the debug-info paths it was built with, until its pin is renewed
-with a prefix-mapped build.
+(`/home/runner/work/ps5-opengl/...`, upstream's GitHub Actions runner, not this machine).
+
+## Capture helper pin (from ovl16)
+
+`capture/Makefile` applies the same map (`-ffile-prefix-map=$(abspath ..)=/build`), and `make capture` (run by
+`app/tools/build.sh` and by the `capture` step of `build16.sh`) produces `dcord-capture.elf` with sha256
+`420ef40f718044c05ca73def9c1aa2dce9c7471ce48d8394ce8b37020e212670` (288936 bytes, no `/home/` string).
+The stage scripts check this hash and fail if the helper holds any `/home/` string. The earlier pin
+(shipped up to ovl15) carried two of the owner's build paths in its debug info
+and is retired.
