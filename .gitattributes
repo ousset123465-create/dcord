@@ -1,0 +1,2 @@
+# Test fixtures are byte-exact (fido-update.txt is covered by fido-update.sig): never convert line endings.
+tests/data/** -text
