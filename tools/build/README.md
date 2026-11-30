@@ -6,6 +6,9 @@ compilation and installation. Personal paths were replaced by environment variab
 
 | File | Purpose |
 |---|---|
+| `build16.sh` | ovl16 release build: as `build15.sh`, plus a `capture` step that rebuilds `dcord-capture.elf` from source with the prefix map and fails unless it matches the path-free pin and holds no `/home/` string; `pathcheck` now fails on the capture helper too. `GIT_COMMIT=<short HEAD>-ovl16` comes from the caller; the `dave` step is optional (ovl15 libraries reused). |
+| `stage16.sh` | As `stage15.sh` for ovl16; also stages the loose `dcord-capture.elf`, checks the capture pin and `/home/` absence, and path-checks the helper like every other binary. |
+| `console/install16.py`, `console/readback16.py` | As the ovl15 pair; backup goes to `/data/PPSA99072.bak-pre-ovl16`; read-back also compares the installed capture helper with its pin. |
 | `build15.sh` | ovl15 release build (from `0818400`): as `build14.sh`, plus a `dave` step that rebuilds OpenSSL, mlspp and libdave for the PS5 with the prefix maps, a full `overlay/build` and core object clean, and a `pathcheck` step that fails if a shipped binary names the build machine. `GIT_COMMIT=0818400-ovl15`. |
 | `stage15.sh` | As `stage14.sh` for ovl15, plus guards for the 42 files in `licences/` (folder and zip), `tests/` exclusion and build-path strings. |
 | `console/install15.py`, `console/readback15.py` | As the ovl14 pair; backup goes to `/data/PPSA99072.bak-pre-ovl15`. |

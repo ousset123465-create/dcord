@@ -2,7 +2,7 @@
 # Proof that the console (Prospero) core object carries the video decrypt/dump code: the exact
 # compile command for voice_audio.o, its dependency list, its symbols, and a -Werror recompile of it alone.
 L="${DCORD_MIRROR:-$HOME/dcord-build/dcord-develop}"; cd $L
-export PATH="$HOME/dcord-build/shim:$PATH"; export GIT_COMMIT="${GIT_COMMIT:?set GIT_COMMIT to the build stamp (build15.sh exports it)}"
+export PATH="$HOME/dcord-build/shim:$PATH"; export GIT_COMMIT="${GIT_COMMIT:?set GIT_COMMIT to the build stamp (the buildNN.sh script exports it)}"
 export PS5_PAYLOAD_SDK=$L/.deps/ps5-payload-sdk
 SDK=$PS5_PAYLOAD_SDK/bin
 echo "== compile command make would use for build/ps5/src/voice_audio.o (-W makes it look stale, -n only prints)"
