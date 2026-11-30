@@ -6,6 +6,8 @@ compilation and installation. Personal paths were replaced by environment variab
 
 | File | Purpose |
 |---|---|
+| `build17.sh`, `stage17.sh` | ovl17 release build and staging: the ovl16 pair with the build id moved to `ovl17` (`GIT_COMMIT=<short HEAD>-ovl17`); same steps, guards and capture pin. ovl17 is the first build whose docs name the fork URL. |
+| `console/install17.py`, `console/readback17.py` | As the ovl16 pair; backup goes to `/data/PPSA99072.bak-pre-ovl17`. |
 | `build16.sh` | ovl16 release build: as `build15.sh`, plus a `capture` step that rebuilds `dcord-capture.elf` from source with the prefix map and fails unless it matches the path-free pin and holds no `/home/` string; `pathcheck` now fails on the capture helper too. `GIT_COMMIT=<short HEAD>-ovl16` comes from the caller; the `dave` step is optional (ovl15 libraries reused). |
 | `stage16.sh` | As `stage15.sh` for ovl16; also stages the loose `dcord-capture.elf`, checks the capture pin and `/home/` absence, and path-checks the helper like every other binary. |
 | `console/install16.py`, `console/readback16.py` | As the ovl15 pair; backup goes to `/data/PPSA99072.bak-pre-ovl16`; read-back also compares the installed capture helper with its pin. |
