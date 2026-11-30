@@ -1,6 +1,6 @@
 #!/bin/bash
 # Runs every line of the Makefile's `test` recipe individually (make stops at the first failure).
-L="${DCORD_MIRROR:-$HOME/dcord-build/dcord-develop}"; cd $L; export PATH="$HOME/dcord-build/shim:$PATH"; export GIT_COMMIT=e1a211c-ovl14
+L="${DCORD_MIRROR:-$HOME/dcord-build/dcord-develop}"; cd $L; export PATH="$HOME/dcord-build/shim:$PATH"; export GIT_COMMIT="${GIT_COMMIT:?set GIT_COMMIT to the build stamp (build15.sh exports it)}"
 bins=$(awk '/^test:/{t=1;next} t&&/^[^\t]/{exit} t&&/^\t\.\//{sub(/^\t/,"");print}' Makefile | sed 's#\$(HOST_BUILD)#build/host#')
 pass=0; fail=0
 for b in $bins; do

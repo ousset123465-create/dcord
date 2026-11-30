@@ -2,7 +2,7 @@
 # Builds and runs ovl14_bytes.c against the WSL mirror's host core objects (same link as core-data-test),
 # without touching the repo: the test source goes into the mirror only, the rule comes from extra.mk.
 set -e
-export PATH="$HOME/dcord-build/shim:$PATH"; export GIT_COMMIT=e1a211c-ovl14
+export PATH="$HOME/dcord-build/shim:$PATH"; export GIT_COMMIT="${GIT_COMMIT:?set GIT_COMMIT to the build stamp (build15.sh exports it)}"
 R="$(cd "$(dirname "$0")" && pwd)"
 L="${DCORD_MIRROR:-$HOME/dcord-build/dcord-develop}"; cd $L
 cp $R/ovl14_bytes.c tests/ovl14_bytes.c

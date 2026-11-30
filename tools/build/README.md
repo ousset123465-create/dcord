@@ -6,6 +6,9 @@ compilation and installation. Personal paths were replaced by environment variab
 
 | File | Purpose |
 |---|---|
+| `build15.sh` | ovl15 release build (from `0818400`): as `build14.sh`, plus a `dave` step that rebuilds OpenSSL, mlspp and libdave for the PS5 with the prefix maps, a full `overlay/build` and core object clean, and a `pathcheck` step that fails if a shipped binary names the build machine. `GIT_COMMIT=0818400-ovl15`. |
+| `stage15.sh` | As `stage14.sh` for ovl15, plus guards for the 42 files in `licences/` (folder and zip), `tests/` exclusion and build-path strings. |
+| `console/install15.py`, `console/readback15.py` | As the ovl14 pair; backup goes to `/data/PPSA99072.bak-pre-ovl15`. |
 | `build14.sh` | Syncs this checkout into a Linux-side mirror, then builds overlay, core, controller worker and app, and runs the host tests. One `GIT_COMMIT` for every part. |
 | `stage14.sh` | Copies the built artefacts into `$DCORD_OUT/install-set/`, writes `SHA256SUMS-install-set.txt`, and checks version, capture-helper hash, `BUILD-ID` and that no test assets were packaged. |
 | `run-host-tests.sh` | Runs each line of the Makefile `test` recipe on its own. |
