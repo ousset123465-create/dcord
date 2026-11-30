@@ -10,13 +10,16 @@ HOST_FUNCTION_SAN = $(if $(filter thread,$(HOST_SAN)),,-fno-sanitize=function)
 SDK := $(abspath $(PS5_PAYLOAD_SDK))
 CXX_PS5 := $(SDK)/bin/prospero-clang++
 CC_PS5 := $(SDK)/bin/prospero-clang
+# No build-machine paths in shipped ELFs: debug info (comp_dir, file names) and __FILE__ name
+# the repository root /build (covers ../.deps/ps5-payload-sdk too).
+PREFIX_MAP := -ffile-prefix-map=$(abspath ..)=/build
 export LLVM_CONFIG
 HASH_SOURCES := src/core/hook_diagnostics.hpp src/core/worker.cpp src/core/relay_worker.inc src/core/relay_audio.hpp ../src/voice_relay.h src/core/protocol.hpp src/core/hook.hpp src/core/parent.cpp src/core/log_rotation.hpp \
              src/app/overlay_ui.hpp src/app/overlay_buttons.hpp ../src/settings_help.h ../src/settings_help_lookup.h src/app/overlay_app.cpp src/app/discord_app.inc src/app/live_pill.hpp vendor/shellui-loader/prologue.hpp
 LAB_SOURCES := $(filter-out src/app/discord_app.inc,$(HASH_SOURCES)) src/app/pill_lab.inc src/app/pill_lab_model.hpp
 LAB_BUILD_ID := $(shell cat $(LAB_SOURCES) | sha256sum | cut -c1-16)
 BUILD_ID := $(shell cat $(HASH_SOURCES) | sha256sum | cut -c1-16)
-FLAGS := -O2 -g -march=znver2 -fPIC -std=c++20 -fno-exceptions -fno-rtti -fno-threadsafe-statics -Wall -Wextra -Werror -fno-omit-frame-pointer -DOVERLAY_BUILD=0x$(BUILD_ID)ULL -Isrc -Isrc/core -Isrc/app -Ivendor/shellui-loader
+FLAGS := -O2 -g -march=znver2 -fPIC -std=c++20 -fno-exceptions -fno-rtti -fno-threadsafe-statics -Wall -Wextra -Werror -fno-omit-frame-pointer $(PREFIX_MAP) -DOVERLAY_BUILD=0x$(BUILD_ID)ULL -Isrc -Isrc/core -Isrc/app -Ivendor/shellui-loader
 LAB_FLAGS := $(filter-out -DOVERLAY_BUILD=%,$(FLAGS)) -DOVERLAY_BUILD=0x$(LAB_BUILD_ID)ULL -DOVERLAY_APP_LAB
 VENDOR := vendor/shellui-loader
 OBJECTS := build/pt.o build/loader.o build/injector.o build/remote-call.o build/blob.o
@@ -30,13 +33,13 @@ build/dcord-overlay-worker.elf: $(HASH_SOURCES) Makefile
 build/blob.c: build/dcord-overlay-worker.elf tools/embed.py
 	python3 tools/embed.py $< $@
 build/blob.o: build/blob.c
-	$(CC_PS5) -O2 -fPIC -c $< -o $@
+	$(CC_PS5) -O2 -fPIC $(PREFIX_MAP) -c $< -o $@
 build/pt.o: $(VENDOR)/pt.c $(VENDOR)/pt.h
 	@mkdir -p build
-	$(CC_PS5) -O2 -g -fPIC -Wall -Wextra -Werror -I$(VENDOR) -c $< -o $@
+	$(CC_PS5) -O2 -g -fPIC -Wall -Wextra -Werror $(PREFIX_MAP) -I$(VENDOR) -c $< -o $@
 build/loader.o: $(VENDOR)/stable_elfldr_bridge.c $(VENDOR)/elfldr.c
 	@mkdir -p build
-	$(CC_PS5) -O2 -g -fPIC -I$(VENDOR) -c $< -o $@
+	$(CC_PS5) -O2 -g -fPIC $(PREFIX_MAP) -I$(VENDOR) -c $< -o $@
 build/injector.o: $(VENDOR)/stable_shellui_injector.cpp
 	@mkdir -p build
 	$(CXX_PS5) $(FLAGS) -c $< -o $@
@@ -90,7 +93,7 @@ build/pill-lab-worker.elf: $(LAB_SOURCES) Makefile
 build/pill-lab-blob.c: build/pill-lab-worker.elf tools/embed.py
 	python3 tools/embed.py $< $@
 build/pill-lab-blob.o: build/pill-lab-blob.c
-	$(CC_PS5) -O2 -fPIC -c $< -o $@
+	$(CC_PS5) -O2 -fPIC $(PREFIX_MAP) -c $< -o $@
 build/parent-lab.o: $(LAB_SOURCES) Makefile
 	@mkdir -p build
 	$(CXX_PS5) $(LAB_FLAGS) -DOVERLAY_MODE=5 -c src/core/parent.cpp -o $@

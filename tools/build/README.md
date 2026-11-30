@@ -46,3 +46,23 @@ Recorded on the build host on 2026-11-30:
 Note: the ovl14 binaries were built from commit `e1a211c` plus the then-uncommitted changes that
 are now committed on this branch. A release must be rebuilt from a clean commit with `GIT_COMMIT`
 set to that commit.
+
+## Build paths (from ovl15)
+
+Every compile that produces a shipped binary maps the checkout to `/build`, so `__FILE__`,
+assert strings and debug info carry no build-machine path:
+
+- `Makefile`: `PREFIX_MAP := -ffile-prefix-map=$(CURDIR)=/build` in `PS5_CFLAGS` and `PS5_CXXFLAGS` (core).
+- `overlay/Makefile`: `-ffile-prefix-map=$(abspath ..)=/build` in `FLAGS` and in the `pt.o`, `loader.o`,
+  `blob.o` rules (overlay ELFs and the embedded worker; they carry DWARF).
+- `tools/vpad-probe/Makefile`: the same map in every PS5 compile (controller-audio.elf).
+- `app/tools/build.sh` (app sources, `app_crt`, `app_cpp_runtime`) and `app/tools/build-deps.sh` (HarfBuzz, libwebp).
+- `tools/dave/build.sh`: `-ffile-prefix-map=<out>=/build/dave` and `<sdk>=/build/ps5-payload-sdk` in
+  `CMAKE_C_FLAGS`/`CMAKE_CXX_FLAGS` (libdave, mlspp) and OpenSSL's Configure. OpenSSL's built-in
+  `OPENSSLDIR`, `ENGINESDIR` and `MODULESDIR` come from `--prefix`, which a prefix map cannot change, so OpenSSL is
+  configured for `/build/dave/<target>` and installed through `DESTDIR` into the real install directory.
+
+Not rebuilt here: the prebuilt ps5-opengl SDK archive linked into `eboot.bin` carries its own CI paths
+(`/home/runner/work/ps5-opengl/...`, upstream's GitHub Actions runner, not this machine), and the capture helper
+`dcord-capture.elf` keeps its pinned build, with the debug-info paths it was built with, until its pin is renewed
+with a prefix-mapped build.

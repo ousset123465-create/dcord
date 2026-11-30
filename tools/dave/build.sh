@@ -21,6 +21,11 @@ SDK=$(realpath -- "${1:?usage: build.sh <sdk dir> <output dir> [ps5|host|all]}")
 OUT=$(realpath -m -- "${2:?usage: build.sh <sdk dir> <output dir> [ps5|host|all]}")
 WHAT=${3:-all}
 JOBS=$(nproc)
+# No build-machine paths in the libraries: __FILE__ (libdave's log lines) and debug info name
+# the output directory /build/dave and the SDK /build/ps5-payload-sdk. OpenSSL's compiled-in
+# directories (OPENSSLDIR, ENGINESDIR, MODULESDIR) come from --prefix, so OpenSSL is configured
+# for the neutral prefix /build/dave/<target> and installed through DESTDIR (see build_openssl).
+PREFIX_MAP=(-ffile-prefix-map="$OUT"=/build/dave -ffile-prefix-map="$SDK"=/build/ps5-payload-sdk)
 
 OSSL_VER=3.6.5
 OSSL_URL=https://github.com/openssl/openssl/releases/download/openssl-$OSSL_VER/openssl-$OSSL_VER.tar.gz
@@ -116,14 +121,22 @@ build_openssl() { # ps5|host
     rm -rf "$bld"; mkdir -p "$(dirname "$bld")"
     cp -a "$OUT/src/openssl-$OSSL_VER" "$bld"   # OpenSSL builds in-tree; keep src pristine
     cd "$bld"
-    local common=(no-shared no-tests no-apps no-docs no-ui-console no-dso --prefix="$inst" --libdir=lib)
+    local neutral=/build/dave/$t stage=$OUT/build/$t/openssl-stage
+    local common=(no-shared no-tests no-apps no-docs no-ui-console no-dso --prefix="$neutral"
+                  --openssldir="$neutral/ssl" --libdir=lib "${PREFIX_MAP[@]}")
     if [[ $t == ps5 ]]; then
         ./Configure BSD-x86_64 "${common[@]}" -fPIC
     else
         ./Configure linux-x86_64 "${common[@]}"
     fi
     make -j"$JOBS" build_libs
-    make install_dev
+    rm -rf "$stage"
+    make install_dev DESTDIR="$stage"
+    mkdir -p "$inst"
+    cp -a "$stage$neutral"/. "$inst"/
+    # pkg-config files carry the configured prefix; point them at the real install directory.
+    sed -i "s#^prefix=.*#prefix=$inst#" "$inst"/lib/pkgconfig/*.pc
+    rm -rf "$stage"
 }
 
 # ---- cmake packages ------------------------------------------------------
@@ -131,6 +144,7 @@ cmake_common=()
 cmake_setup() { # ps5|host
     local t=$1 inst=$OUT/install/$1
     cmake_common=(-G Ninja -DCMAKE_BUILD_TYPE=Release -DBUILD_SHARED_LIBS=OFF
+                  -DCMAKE_C_FLAGS="${PREFIX_MAP[*]}" -DCMAKE_CXX_FLAGS="${PREFIX_MAP[*]}"
                   -DCMAKE_INSTALL_LIBDIR=lib
                   -DCMAKE_POSITION_INDEPENDENT_CODE=ON
                   -DCMAKE_INSTALL_PREFIX="$inst"

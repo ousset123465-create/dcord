@@ -103,7 +103,11 @@ export LLVM_CONFIG ?= $(or $(shell command -v llvm-config),$(abspath tools/llvm-
 # Hardening: the SDK's libkernel has __stack_chk_fail; its libc has no _chk functions, so
 # no _FORTIFY_SOURCE.
 HARDEN := -fstack-protector-strong -Wformat=2 -Wformat-security
-PS5_CFLAGS := -std=gnu11 -O2 -Wall -Wextra $(HARDEN) $(INCLUDES) $(OPUS_FLAGS) $(PS5_DAVE_INC) -D__unix__ $(CHIAKI_FLAGS) \
+# No build-machine paths in shipped binaries: __FILE__, assert strings and debug info name
+# this checkout /build (covers .deps/ and the SDK headers under it too).
+PREFIX_MAP := -ffile-prefix-map=$(CURDIR)=/build
+PS5_CXXFLAGS += $(PREFIX_MAP)
+PS5_CFLAGS := -std=gnu11 -O2 -Wall -Wextra $(HARDEN) $(PREFIX_MAP) $(INCLUDES) $(OPUS_FLAGS) $(PS5_DAVE_INC) -D__unix__ $(CHIAKI_FLAGS) \
 	'-DMBEDTLS_USER_CONFIG_FILE="platform/mbedtls_config_ps5.h"' $(SQLITE_FLAGS)
 HOST_CFLAGS := -std=gnu11 -O1 -g -Wall -Wextra $(HARDEN) $(INCLUDES) $(OPUS_FLAGS) $(HOST_DAVE_INC) $(SQLITE_FLAGS) \
 	'-DMBEDTLS_USER_CONFIG_FILE="platform/mbedtls_config_core.h"'

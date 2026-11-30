@@ -92,6 +92,9 @@ sdk_root="$root/.deps/native/ps5-payload-sdk"
 build="$root/build"
 dist="$root/dist"
 native="$root/tooling/native"
+# No build-machine paths in eboot.bin: __FILE__ (assert strings in vendored headers) and any
+# debug info name the repository root /build.
+prefix_map="-ffile-prefix-map=$(cd -- "$root/.." && pwd)=/build"
 tool="$build/host/ps5-native-tool"
 mkdir -p "$build/host" "$build/obj" "$dist"
 bash "$root/tools/build-host-tools.sh"
@@ -164,7 +167,7 @@ for source in "${sources[@]}"; do
     if [[ $source == *.c ]]; then standard=-std=c11; else standard=-std=c++20; fi
     # Hardening as the core's (Makefile HARDEN): the SDK's libkernel has __stack_chk_fail.
     args=("$standard" -O2 -Wall -Wextra -fstack-protector-strong -Wformat=2 -Wformat-security
-          -ffunction-sections -fdata-sections)
+          -ffunction-sections -fdata-sections "$prefix_map")
     # spot5: C++ is built with exceptions and RTTI (bell and cspot throw;
     # the exception probe proved unwinding works on the console).
     [[ $source == *.c ]] || args+=(-fexceptions -frtti)
@@ -197,7 +200,7 @@ for name in app_crt app_cpp_runtime; do
     ninja_edge CXX "$object" env PS5_PAYLOAD_SDK="$sdk_root" \
         PS5_CLANG="$target_compiler" USE_CCACHE="${USE_CCACHE:-1}" \
         sh "$root/tooling/prospero-clang18" \
-        -std=c++20 -O2 -Wall -Wextra -fno-exceptions -fno-rtti \
+        -std=c++20 -O2 -Wall -Wextra -fno-exceptions -fno-rtti "$prefix_map" \
         -ffunction-sections -fdata-sections -MD -MF "$object.d" \
         -c "$native/$name.cpp" -o "$object"
 done

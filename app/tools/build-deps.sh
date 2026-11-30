@@ -34,6 +34,9 @@ json_sha256=9bea4c8066ef4a1c206b2be5a36302f8926f7fdc6087af5d20b417d0cf103ea6
 json="$root/.deps/src/nlohmann/json.hpp"
 
 mkdir -p "$root/.deps/src" "$out" "$(dirname "$json")"
+# No build-machine paths in the archives (HarfBuzz assert strings use __FILE__): the
+# repository root is /build.
+prefix_map="-ffile-prefix-map=$(cd -- "$root/.." && pwd)=/build"
 
 fetch() { # url sha256 file
     [[ -f $3 ]] || curl -fsSL -o "$3" "$1"
@@ -74,11 +77,11 @@ fetch "https://github.com/nlohmann/json/releases/download/v$json_version/json.hp
 
 # Everything under dec/dsp/utils compiles; the archive only lends the linker
 # what WebPDecodeRGBA needs.
-webp_flags=(-std=c11 -O2 -w -ffunction-sections -fdata-sections -I"$webp")
+webp_flags=(-std=c11 -O2 -w -ffunction-sections -fdata-sections "$prefix_map" -I"$webp")
 compile "$out/webp" webp_flags "$webp"/src/dec/*.c "$webp"/src/dsp/*.c "$webp"/src/utils/*.c
 rm -f "$out/libwebpdec.a" && llvm-ar rcs "$out/libwebpdec.a" "$out"/webp/*.o
 
-hb_flags=(-std=c++17 -O2 -w -fno-exceptions -fno-rtti -ffunction-sections -fdata-sections -DHB_NO_MT)
+hb_flags=(-std=c++17 -O2 -w -fno-exceptions -fno-rtti -ffunction-sections -fdata-sections "$prefix_map" -DHB_NO_MT)
 compile "$out/harfbuzz" hb_flags "$hb/src/harfbuzz.cc"
 rm -f "$out/libharfbuzz.a" && llvm-ar rcs "$out/libharfbuzz.a" "$out"/harfbuzz/*.o
 
