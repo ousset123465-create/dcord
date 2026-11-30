@@ -15,8 +15,14 @@ discord-ps5-lounge/
 .deps/
 token
 
-# local notes and agent files, never committed
-docs/
+# local notes and agent files, never committed (docs/ holds working notes; the
+# user-facing docs listed below are the exceptions that ship)
+docs/*
+!docs/FAQ.md
+!docs/CUSTOM-BUILD.md
+!docs/UI-FONTS.md
+!docs/OVERLAY-CHANNELS.md
+!docs/OVERLAY-VIDEO-STATUS.md
 AGENTS.md
 CLAUDE.md
 OTHER_AGENTS.md
