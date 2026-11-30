@@ -5,7 +5,7 @@
 **An unofficial, native Discord client for the jailbroken PlayStation 5, with firmware 13.60 support.**
 
 [![License: AGPL-3.0](https://img.shields.io/badge/license-AGPL--3.0-blue)](LICENCE-NOTICE.md)
-![Firmware 13.60](https://img.shields.io/badge/PS5_firmware-13.60_(tested)-black)
+![Firmware 13.60](https://img.shields.io/badge/PS5_firmware-13.60_(hardware_test_pending)-black)
 
 [Install](INSTALL.md) · [FAQ](docs/FAQ.md) · [For AI assistants](AI-SETUP.md) · [Troubleshooting](TROUBLESHOOTING.md) · [Licences](LICENCE-NOTICE.md) · [ToS & trademarks](TRADEMARKS-AND-TOS.md)
 
@@ -32,17 +32,18 @@ author) that adds firmware **13.60** support and the features below, building on
 | Feature | Status on FW 13.60 |
 |---|---|
 | Text chat, DMs, emoji, stickers, QR sign-in | Works (upstream feature) |
-| Voice calls (DAVE E2EE), voice while in a game | Works — maintainer-tested |
-| Go Live of your own game (H.264, 720p/1080p30) | Works — maintainer-tested, independent confirmation pending |
-| Controller stays connected during Go Live (`keep_pad`) | Works — maintainer-tested, independent confirmation pending |
-| In-game overlay with channel / server switching | Works — maintainer-tested, independent confirmation pending |
-| Per-user volume | Works — maintainer-tested, independent confirmation pending |
-| Tablet-style hub UI | Works — maintainer-tested, independent confirmation pending |
+| Voice calls (DAVE E2EE), voice while in a game | **Unverified on hardware** for this build. An earlier 13.60 build's maintainer log shows the in-game voice relay loading inside the system UI; a live call (talk and hear) is not on record |
+| Go Live of your own game (H.264, 720p/1080p30) | Implemented. **Unverified on hardware** (no console log on record for this build); the newest console log on record is an earlier failed run |
+| Controller stays connected during Go Live (`keep_pad`) | Implemented. **Unverified on hardware** (no console log on record for this build) |
+| In-game overlay with channel / server switching | Implemented and host-tested. **Unverified on hardware** (no console log on record for this build). The overlay loading on 13.60 was maintainer-tested with an earlier build |
+| Per-user volume | Implemented and host-tested. **Unverified on hardware** (no console log on record for this build) |
+| Tablet-style hub UI | Implemented and host-tested. **Unverified on hardware** (no console log on record for this build) |
 | Watching other people's Go Live / cameras | **Not implemented** (video receive is groundwork only, off by default) |
 | In-app updater | Disabled on purpose in this custom build ([why](docs/CUSTOM-BUILD.md)) |
 
-**Tested on:** PS5 CFI-1215A, system software **13.60**, with kstuff + elfldr (port 9021) +
-ShadowMountPlus. Other firmware is untested. Do not update your firmware to use this.
+**Target:** PS5 CFI-1215A, system software **13.60**, with kstuff + elfldr (port 9021) +
+ShadowMountPlus. The build installs and reads back on that console (maintainer install log); the
+features above are unverified on hardware until the maintainer's test run is recorded. Other firmware is untested. Do not update your firmware to use this.
 
 ## Quick start (about 5 minutes)
 
