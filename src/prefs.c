@@ -18,6 +18,9 @@ static pref prefs[] = {
     {"golive_quality", 0, 3, 0, 0}, // broadcast.h bc_profile: 720p30, 720p60, 1080p30, 1080p60
     {"golive_method", 0, 1, 0, 0}, // parked: effective_value forces 0; restore it and broadcast.c to enable Remote Play
     {"golive_bitrate", 0, 19, 0, 0}, // broadcast.c bitrate_for: 0 recommended, n: n + 1 Mbit/s (wireless)
+    {"golive_keep_pad", 0, 1, 0, 0}, // broadcast.c: Go Live leaves the USB controller on the console (no pad takeover)
+    {"golive_codec", 0, 2, 0, 0},    // Go Live video codec: 0 AVC/H.264 (Discord-decodable), 1 AVC forced, 2 HEVC (HDR, NOT Discord-decodable)
+    {"golive_hdr", 0, 1, 0, 0},      // request HDR dynamic range: 0 SDR tone-mapped (console HDR may stay on), 1 HDR (HEVC only)
     {"mic_gain", 0, 10, 5, 5},      // 5 = as captured, 10 = twice
     {"mic_sensitivity", 0, 10, 5, 5}, // 5 = RMS 150, 2 dB more sensitive per step
     {"mic_agc", 0, 1, 1, 1},        // automatic mic level (mic_agc.h)

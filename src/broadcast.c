@@ -18,9 +18,12 @@
 #include "broadcast.h"
 
 #include <pthread.h>
+#include <stdarg.h>
+#include <stdint.h>
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
+#include <sys/stat.h>
 #include <time.h>
 
 #include "capture_bc.h"
@@ -71,6 +74,44 @@ const char *bc_error(void)
 void bc_set_sink(const bc_sink *s)
 {
     sink = s;
+}
+
+// ---- Go Live diagnostics (/data/ps5-discord/broadcast.log) --------------------------------------
+// Backend-agnostic: records what Go Live asked for and what actually flowed, so a black picture can
+// be told apart from a stalled capture. Luma is approximated by the first keyframe's byte size: an
+// all-black 720p IDR compresses to a few hundred bytes, a real picture to tens of KB. True per-pixel
+// luma would need a decoder (the app vendors ffmpeg); the byte-size proxy is logged and labelled.
+#define BC_DIAG_DIR "/data/ps5-discord"
+#define BC_DIAG_FILE BC_DIAG_DIR "/broadcast.log"
+// The capture video callback is single-threaded, so plain counters are enough here.
+static unsigned wl_frames, wl_keyframes, wl_first_idr_bytes;
+static int wl_last_nal = -1;
+
+static void bc_diag(const char *fmt, ...)
+{
+    (void)mkdir(BC_DIAG_DIR, 0755);
+    FILE *f = fopen(BC_DIAG_FILE, "a");
+    if (!f)
+        return;
+    struct timespec ts;
+    clock_gettime(CLOCK_REALTIME, &ts);
+    char line[512];
+    va_list ap;
+    va_start(ap, fmt);
+    vsnprintf(line, sizeof line, fmt, ap);
+    va_end(ap);
+    fprintf(f, "[%lld.%03ld] %s\n", (long long)ts.tv_sec, ts.tv_nsec / 1000000, line);
+    fclose(f);
+}
+
+// Last Annex-B NAL type in an access unit (H.264: byte after 00 00 01, low 5 bits).
+static int au_last_nal_type(const uint8_t *b, size_t n)
+{
+    int t = -1;
+    for (size_t i = 0; i + 3 < n; i++)
+        if (b[i] == 0 && b[i + 1] == 0 && b[i + 2] == 1)
+            t = b[i + 3] & 0x1f;
+    return t;
 }
 
 // The prefs' golive_quality picks one; a broadcast keeps the one it started with.
@@ -171,6 +212,17 @@ static int wireless_wanted(void)
 
 static void wireless_video(const uint8_t *au, size_t n, int key)
 {
+    unsigned fr = ++wl_frames;
+    if (key) {
+        ++wl_keyframes;
+        if (!wl_first_idr_bytes) {
+            wl_first_idr_bytes = (unsigned)n;
+            bc_diag("first keyframe: %zu bytes (black-screen IDRs are tiny; a real 720p picture is tens of KB)", n);
+        }
+    }
+    wl_last_nal = au_last_nal_type(au, n);
+    if (fr % 150 == 0)
+        bc_diag("progress: frames=%u keyframes=%u last_nal=%d", fr, (unsigned)wl_keyframes, (int)wl_last_nal);
     const bc_sink *s = sink;
     if (s && s->video)
         s->video(au, n, key);
@@ -199,7 +251,21 @@ static const char *run_wireless(void)
                               .audio = wireless_audio,
                               .live = wireless_live};
     LOG("broadcast: wireless capture, %dx%d at %d fps, %d bit/s", p.width, p.height, p.fps, p.bitrate);
+    wl_frames = wl_keyframes = wl_first_idr_bytes = 0;
+    wl_last_nal = -1;
+    {
+        const int codec = prefs_get("golive_codec");
+        const int hdr = prefs_get("golive_hdr");
+        bc_diag("=== Go Live start: backend=wireless %dx%d@%dfps %d bit/s codec=%s dynamic_range=%s keep_pad=%d ===",
+                p.width, p.height, p.fps, p.bitrate,
+                codec == 2 ? "HEVC/H.265(HDR-capable, NOT Discord-decodable)" : "AVC/H.264(Discord-decodable)",
+                hdr ? "HDR-requested(HEVC only)" : "SDR(tone-mapped; console HDR can stay on)",
+                prefs_get("golive_keep_pad"));
+    }
     const char *why = capture_run(&p);
+    bc_diag("=== Go Live end: frames=%u keyframes=%u first_idr_bytes=%u last_nal=%d why=%s ===",
+            (unsigned)wl_frames, (unsigned)wl_keyframes, (unsigned)wl_first_idr_bytes, (int)wl_last_nal,
+            why ? why : "ended cleanly");
     if (!why && want && !voice_wanted())
         return NULL; // the call ended: Go Live with it
     return why;
@@ -497,7 +563,10 @@ static const char *run(void)
     pthread_t usb;
     int usb_running = 0;
     if (!why && connected) {
-        if (mine && want) { // not when Go Live was stopped (or the core quit) meanwhile
+        if (mine && want && prefs_get("golive_keep_pad")) {
+            // Owner asked to keep playing on the console: do not take the USB DualSense.
+            LOG("broadcast: Remote Play connected; golive_keep_pad is on, the controller stays on the console");
+        } else if (mine && want) { // not when Go Live was stopped (or the core quit) meanwhile
             LOG("broadcast: Remote Play connected, taking the controller");
             usb_running = pthread_create(&usb, NULL, usb_main, NULL) == 0;
             if (!usb_running)
