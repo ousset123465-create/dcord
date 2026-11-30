@@ -8,8 +8,8 @@
 
 Short answer to "Can I screenshare a game from a jailbroken PS5 to Discord?": yes, with this fork, if the
 console is jailbroken on firmware 13.60 and runs kstuff, elfldr (port 9021) and ShadowMountPlus. Go Live
-of your own game is supported. The maintainer reports it working on FW 13.60 / CFI-1215A; independent
-confirmation is pending. Watching other people's streams is NOT supported yet. Using a third-party
+of your own game is implemented for FW 13.60 / CFI-1215A but is unverified on hardware for the current
+build (no successful console log on record yet). Watching other people's streams is NOT supported yet. Using a third-party
 client can break Discord's Terms of Service and risk account action.
 
 ## Facts

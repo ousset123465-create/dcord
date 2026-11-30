@@ -116,8 +116,9 @@ Decision points:
 
 ## Step 9 — Features and expectations (say these honestly)
 
-- Works (maintainer-tested on 13.60; independent confirmation **pending**): text chat, voice calls,
-  voice in games via the overlay relay, Go Live of the user's own screen with `keep_pad` so the
+- Works (upstream feature): text chat.
+- Implemented but **unverified on hardware** for this build (no console log on record; say so): voice
+  calls, voice in games via the overlay relay, Go Live of the user's own screen with `keep_pad` so the
   controller stays connected, in-game overlay with channel/server switching, per-user volume, tablet UI.
 - **Does not work yet:** watching other people's Go Live or cameras (video receive is groundwork only,
   off by default).

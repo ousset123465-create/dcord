@@ -8,9 +8,8 @@ No PC or capture card is needed.
 
 ### Does Go Live work on firmware 13.60?
 
-Yes. This fork adds the 13.60 encoder fixes. The maintainer reports it working on FW 13.60, model
-CFI-1215A (build `20261130-ovl14`). <!-- UNVERIFIED: replace with "tested" once the owner's hardware
-check is logged --> Independent confirmation is pending. Use H.264 (the default) at 720p30 or 1080p30.
+It is implemented: this fork adds the 13.60 encoder fixes. It is **unverified on hardware** for build
+`20261130-ovl14`: no successful 13.60 Go Live log is on record yet (target: FW 13.60, model CFI-1215A). Use H.264 (the default) at 720p30 or 1080p30.
 HEVC is not a codec Discord accepts for Go Live. If Go Live fails, send
 `/data/dcord/logs/capture.log` and the broadcast log from `/data/dcord/logs/`.
 
@@ -18,7 +17,7 @@ HEVC is not a codec Discord accepts for Go Live. If Go Live fails, send
 
 Not with `keep_pad` on, which is the default in this fork. The active Go Live path reads the hardware
 encoder directly and does not take the controller. Wireless (Bluetooth) controllers keep working.
-(Maintainer-tested; **unverified** independently.)
+(**Unverified on hardware**: no console log on record for this build.)
 
 ### Can I watch other people's streams or cameras?
 
