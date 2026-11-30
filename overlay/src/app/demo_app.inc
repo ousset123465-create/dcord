@@ -28,6 +28,7 @@ bool build(Builder& b){
 }
 
 void on_gesture(Gesture gesture,Builder& b){
+    if(gesture==Gesture::Mute)return;
     shown=gesture==Gesture::ForcedClose?false:!shown;
     if(gesture==Gesture::ForcedClose)b.set_capture(false);
     b.set_visible(nullptr,shown);
@@ -40,6 +41,8 @@ void on_text(const char* line,Builder& b){
 }
 
 void on_chat(const char*,Builder&){}
+
+void on_lists(const char*,Builder&){}
 
 void on_tick(std::uint64_t,Builder&){}
 

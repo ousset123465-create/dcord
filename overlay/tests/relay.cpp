@@ -85,7 +85,7 @@ static void ports(){
         assert(personal_opens==0&&main_opens==1);
         assert(r.out==(test==4?-1:18));
         if(test!=4){
-            assert(logs.back().find("MAIN")!=std::string::npos);
+            {bool main_logged=false;for(const auto& l:logs)main_logged|=l.find("port=MAIN")!=std::string::npos;assert(main_logged);} // audio-target note precedes the rc line
             assert(r.update_audio()); // An open port is retained.
             assert(personal_opens==0&&main_opens==1);
             r.close_audio();assert(r.out==-1&&closes==1);

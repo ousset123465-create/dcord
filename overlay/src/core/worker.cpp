@@ -1,6 +1,7 @@
 // SPDX-License-Identifier: GPL-3.0-or-later
 #include "protocol.hpp"
 #include "log_rotation.hpp"
+#include "overlay_log.hpp"
 #include "hook.hpp"
 #include "hook_diagnostics.hpp"
 #include "../app/overlay_ui.hpp"
@@ -58,6 +59,23 @@ std::atomic<int> game_found{0},root_found{0},widgets_created{0},widget_removed{0
 std::atomic<bool> gesture_requested{false},options_fired{false},recording_buttons{false},gesture_release{false};
 std::atomic<std::uint32_t> opening_buttons{bit_options};
 std::atomic<std::uint64_t> options_since{0};
+// The mute chord, while the panel is closed: all of mute_buttons held together for mute_hold_ms
+// toggles the mic (the app sends cmd.bin "mute"), once per hold. It only watches: pad_hook returns
+// the pad data unchanged, so the game and ShellUI still get every one of these presses. Set by the
+// app from the core's overlay_mute_chord preference (Builder::set_mute_chord); 0 or a single
+// button is off, and so is the opening gesture's own mask (it would never open again).
+// While the whole mute chord is held, the opening gesture does not count (Options + Square must
+// not also open the panel after the hold time); it counts again once the chord is let go.
+constexpr std::uint64_t mute_hold_ms=400;
+std::atomic<std::uint32_t> mute_buttons{0};
+std::atomic<std::uint64_t> mute_since[8]{};
+std::atomic<bool> mute_fired[8]{},open_blocked[8]{};
+std::atomic<bool> mute_requested{false};
+std::atomic<unsigned> mute_chords{0};
+// The opening mask, or 0 when the mute chord is off (empty, one button, or the opening mask).
+std::uint32_t mute_mask(std::uint32_t open){
+    const auto m=mute_buttons.load(std::memory_order_relaxed);
+    return m&&(m&(m-1))&&m!=open?m:0;}
 // Capture (the app's panel is open): pad_hook ORs newly pressed buttons in and keeps the
 // left stick; the UI thread hands them to app::on_pad.
 std::atomic<bool> capture{false};
@@ -88,11 +106,13 @@ std::uint32_t app_handle=0,root_scene_handle=0,scene_handle=0,scene_root_handle=
 bool removal_requested=false,cleanup_retry_used=false;
 constexpr std::size_t text_limit=2048;      // text.bin, bytes
 constexpr std::size_t chat_limit=16384;     // chat.bin, bytes
+constexpr std::size_t lists_limit=12288;    // lists.bin, bytes (src/overlay_lists.h OVL_LISTS_MAX)
 char last_text[text_limit]{};                // UI thread only
 char last_chat[chat_limit]{};                // UI thread only
+char last_lists[lists_limit]{};              // UI thread only
 float ui_screen_w=1920,ui_screen_h=1080;     // UI thread only
 struct WidgetSlot{std::uint32_t handle=0,asset=0;bool label=false;char path[160]{};};
-// Bounded pool: Discord UI uses 209 widgets including the button recorder.
+// Bounded pool: Discord UI uses 213 widgets including the button recorder, the status strip and the Voice tab.
 // 224 slots cost about 38 KB plus at most 448 pinned handles.
 constexpr std::uint32_t widget_limit=224;
 WidgetSlot widget_slots[widget_limit];       // UI thread only, app-facing ids
@@ -101,6 +121,23 @@ static_assert(std::atomic<Update>::is_always_lock_free&&std::atomic<PadCall>::is
 static_assert(sizeof(PadData)==36&&offsetof(PadData,buttons)==4&&offsetof(PadData,down)==12&&
     offsetof(PadData,lx)==20&&offsetof(PadData,ry)==32);
 template<class T>T fn(Function which){return reinterpret_cast<T>(request.functions[which]);}
+// overlay.log (overlay_log.hpp): what the user did and what the overlay did about it, one
+// timestamped line each, in the file the core also writes when it handles a command.
+void olog(const char* format,...){
+    static std::atomic_flag busy=ATOMIC_FLAG_INIT; // pad thread, UI thread and worker thread
+    char line[512];
+    timespec wall{};(void)clock_gettime(CLOCK_REALTIME,&wall);
+    int at=overlay_log::stamp(line,sizeof line,wall.tv_sec,wall.tv_nsec/1000000,now_ms(),"worker");
+    if(at<0||std::size_t(at)>=sizeof line-2)return;
+    va_list ap;va_start(ap,format);int n=std::vsnprintf(line+at,sizeof line-std::size_t(at)-1,format,ap);va_end(ap);
+    if(n<0)return;
+    std::size_t len=std::strlen(line);line[len]='\n';line[len+1]=0;
+    while(busy.test_and_set(std::memory_order_acquire)){}
+    FILE* f=std::fopen(overlay_log::worker_path,"a");
+    if(f)f=rotate_log(f,overlay_log::worker_path);
+    if(f){std::fputs(line,f);std::fclose(f);} // one write: the core appends to the same file
+    busy.clear(std::memory_order_release);
+}
 void note(const char* format,...){
     // The relay thread and the UI/pad hooks log concurrently: one writer at a time, so two
     // writers can't both rotate and replace the backup. Spin lock: the worker imports no pthread.
@@ -413,29 +450,178 @@ float engine_screen_w(void*){
     hook_diag::Scope diagnostic(hook_diag::screen_w);return ui_screen_w;}
 float engine_screen_h(void*){
     hook_diag::Scope diagnostic(hook_diag::screen_h);return ui_screen_h;}
+// ---- ShellUI's own controller focus (13.60) ------------------------------------------------
+// Ported from Booskazed/ps5-discord 42916fe + 7313737 (GPL-3.0-or-later), reduced to what the fix
+// needs (the METHOD/FIELD/TYPEDESC dumps and the focus test stay in the lab branch).
+// On 13.60 sceLncUtilSetControllerFocus and the impose flag answer 0 and change nothing: with the
+// panel open the game, the Discord app or the home menu behind it still got the buttons. The panel
+// now also takes the controller the way ShellUI itself does:
+// - other processes (a game, the Discord app): LayerManager.s_processFocusController (a static
+//   read).SetControllerFocus(ShellUI's app id), which also drives ShellUI's HID focus; given back
+//   with LayerManager.ForceUpdateControllerFocus(), ShellUI's own choice again;
+// - ShellUI's own scenes (home menu, Control Center): PUI Application.SuspendInputEvents() and
+//   ResumeInputEvents(); the panel keeps reading GamePad.GetData through the pad hook.
+// Each managed method is kept only with the signature it was read with, and only in pairs (a
+// suspend that cannot be resumed would leave the home menu deaf). focus-mode.bin (8 bytes, in the
+// worker's folder) picks them without a rebuild: bit 0 the controller focus, bit 1 the input
+// events; no file: both; 0: neither (the 13.00 path alone). OVERLAY_MANAGED_FOCUS=0 compiles both
+// out. Without mono_class_vtable / mono_field_static_get_value (optional, protocol 14) only the
+// input-event half and the 13.00 path remain.
+#ifndef OVERLAY_MANAGED_FOCUS
+#define OVERLAY_MANAGED_FOCUS 1
+#endif
+constexpr int kind_boolean=0x02;
+void* class_layer_manager=nullptr;
+void* class_shell_app_manager=nullptr;
+Method* method_pfc_set_controller=nullptr;
+Method* method_lm_force_controller=nullptr;
+Method* method_app_suspend_input=nullptr;
+Method* method_app_resume_input=nullptr;
+Method* method_app_focus_scene=nullptr;
+Method* method_scene_input_locked=nullptr;
+bool managed_focus_held=false,input_suspended=false; // the thread that holds (UI; worker at teardown)
+bool can_read_statics(){return request.functions[ClassVtable]&&request.functions[FieldStaticGetValue];}
+// A static field's value into out (an int or enum: 4 bytes; an object reference: a pointer).
+bool static_read(void* klass,const char* name,void* out){
+    if(!klass||!out||!can_read_statics())return false;void* iter=nullptr;
+    for(int i=0;i<300;i++){
+        void* f=fn<void*(*)(void*,void**)>(ClassFields)(klass,&iter);if(!f)return false;
+        const char* n=fn<const char*(*)(void*)>(FieldName)(f);if(!n||std::strcmp(n,name))continue;
+        void* vt=fn<void*(*)(void*,void*)>(ClassVtable)(domain,klass);if(!vt)return false;
+        fn<void(*)(void*,void*,void*)>(FieldStaticGetValue)(vt,f,out);return true;}
+    return false;
+}
+bool static_int(void* klass,const char* name,int* out){
+    int v=0;if(!static_read(klass,name,&v))return false;*out=v;return true;}
+std::uint64_t focus_mode(){
+    std::uint64_t m=3;(void)read_file(worker_dir,"focus-mode.bin",m);
+    return OVERLAY_MANAGED_FOCUS?m:0;}
+void* application_object(){return app_handle?fn<void*(*)(std::uint32_t)>(GcTarget)(app_handle):nullptr;}
+bool invoke_logged(const char* what,Method* m,void* instance,void** args){
+    if(!m)return false;
+    void* exception=nullptr;bool ok=false;invoke_ex(m,instance,args,ok,&exception);
+    if(!ok)describe_exception(what,exception);
+    return ok;
+}
+// ui: on ShellUI's UI thread, where the focused scene's InputLocked can be asked too.
+void log_focus_state(const char* when,bool ui=true){
+    if(!class_layer_manager)return;
+    int locked=-1;
+    if(ui){
+        void* app=application_object();void* exception=nullptr;bool ok=false;void* scene=nullptr;
+        if(app&&method_app_focus_scene){scene=invoke_ex(method_app_focus_scene,app,nullptr,ok,&exception);if(!ok)scene=nullptr;}
+        if(scene&&method_scene_input_locked){exception=nullptr;
+            void* r=invoke_ex(method_scene_input_locked,scene,nullptr,ok,&exception);
+            void* v=ok&&r?fn<void*(*)(void*)>(ObjectUnbox)(r):nullptr;
+            if(v)locked=*static_cast<unsigned char*>(v)?1:0;}}
+    int app=-1,controller=-1,layer=-1,last_layer=-1,shell_layer=-1,shell_layer_app=-1;
+    static_int(class_layer_manager,"s_lastFocusedApplicationId",&app);
+    static_int(class_layer_manager,"s_lastControllerFocusedApplicationId",&controller);
+    static_int(class_layer_manager,"s_curFocusLayer",&layer);
+    static_int(class_layer_manager,"s_lastFocusLayer",&last_layer);
+    static_int(class_shell_app_manager,"s_focusLayer",&shell_layer);
+    static_int(class_shell_app_manager,"s_focusLayerAppId",&shell_layer_app);
+    note("FOCUSSTATE %s app=%x controller=%x layer=%d last_layer=%d shell_layer=%d shell_layer_app=%x pad=%llu locked=%d",
+        when,app,controller,layer,last_layer,shell_layer,shell_layer_app,(unsigned long long)pad_polls.load(),locked);
+}
+// Once, with the widget classes (resolve_update_methods). Nothing is invoked here.
+void resolve_focus_api(void* pui){
+    void* app_img=image("/system_ex/common_ex/lib/Sce.Vsh.ShellUI.AppSystem.dll");
+    auto klass=[](void* img,const char* ns,const char* name)->void*{
+        return img?fn<void*(*)(void*,const char*,const char*)>(ClassFromName)(img,ns,name):nullptr;};
+    auto from=[](void* k,const char* name,int count)->Method*{
+        return k?fn<Method*(*)(void*,const char*,int)>(MethodFromName)(k,name,count):nullptr;};
+    auto checked=[](Method* m,bool instance,unsigned count,int ret)->Method*{return m&&signature(m,instance,count,ret)?m:nullptr;};
+    class_layer_manager=klass(app_img,"Sce.Vsh.ShellUI.AppSystem","LayerManager");
+    class_shell_app_manager=klass(app_img,"Sce.Vsh.ShellUI.AppSystem","ShellAppManager");
+    void* pfc=klass(app_img,"Sce.Vsh.ShellUI.AppSystem","ProcessFocusController");
+    method_pfc_set_controller=checked(from(pfc,"SetControllerFocus",1),true,1,kind_void);
+    method_lm_force_controller=checked(from(class_layer_manager,"ForceUpdateControllerFocus",0),false,0,kind_void);
+    method_app_suspend_input=checked(from(class_application,"SuspendInputEvents",0),true,0,kind_void);
+    method_app_resume_input=checked(from(class_application,"ResumeInputEvents",0),true,0,kind_void);
+    method_app_focus_scene=checked(from(class_application,"get_FocusActiveScene",0),true,0,kind_class);
+    void* scene_base=klass(pui,"Sce.PlayStation.PUI","SceneBase");
+    method_scene_input_locked=checked(from(scene_base,"get_InputLocked",0),true,0,kind_boolean);
+    // Only in pairs: taken and never given back is worse than not taken.
+    if(!method_pfc_set_controller||!method_lm_force_controller||!can_read_statics())
+        method_pfc_set_controller=method_lm_force_controller=nullptr;
+    if(!method_app_suspend_input||!method_app_resume_input)method_app_suspend_input=method_app_resume_input=nullptr;
+    note("FOCUSAPI statics=%d pfc_set=%p force=%p suspend=%p resume=%p focus_scene=%p locked=%p mode=%llu",
+        int(can_read_statics()),method_pfc_set_controller,method_lm_force_controller,method_app_suspend_input,
+        method_app_resume_input,method_app_focus_scene,method_scene_input_locked,(unsigned long long)focus_mode());
+    olog("FOCUS api controller=%s input_events=%s (focus-mode.bin=%llu)",method_pfc_set_controller?"yes":"no",
+        method_app_suspend_input?"yes":"no",(unsigned long long)focus_mode());
+    log_focus_state("start",false);
+}
+void take_focus_managed(){
+    const std::uint64_t mode=focus_mode();
+    void* pfc=nullptr;
+    if((mode&1)&&method_pfc_set_controller&&request.shell_app>0&&
+       static_read(class_layer_manager,"s_processFocusController",&pfc)&&pfc){
+        int id=request.shell_app;void* args[1]={&id};
+        managed_focus_held=invoke_logged("ProcessFocusController.SetControllerFocus",method_pfc_set_controller,pfc,args);}
+    void* app=application_object();
+    if((mode&2)&&app&&!input_suspended)
+        input_suspended=invoke_logged("Application.SuspendInputEvents",method_app_suspend_input,app,nullptr);
+    note("HOLD managed mode=%llu pfc=%p controller=%d input_suspended=%d",(unsigned long long)mode,pfc,
+        int(managed_focus_held),int(input_suspended));
+}
+void give_focus_managed(){
+    if(input_suspended){
+        void* app=application_object();
+        if(app&&invoke_logged("Application.ResumeInputEvents",method_app_resume_input,app,nullptr))input_suspended=false;}
+    if(managed_focus_held){
+        invoke_logged("LayerManager.ForceUpdateControllerFocus",method_lm_force_controller,nullptr,nullptr);
+        managed_focus_held=false;}
+    note("RELEASE managed input_suspended=%d",int(input_suspended));
+}
 void hold_game(){
     if(holding.load()||!request.functions[SetControllerFocus])return;
     int app=request.functions[RunningBigApp]?fn<int(*)()>(RunningBigApp)():-1;
     int impose=request.functions[SetImposeStatus]?fn<int(*)(int)>(SetImposeStatus)(1):-1;
     int focus=request.shell_app>0?fn<int(*)(int)>(SetControllerFocus)(request.shell_app):-1;
     note("HOLD game=%x shell=%x impose=%x focus=%x",app,unsigned(request.shell_app),impose,focus);
+    take_focus_managed();
+    log_focus_state("hold");
+    olog("FOCUS take game=%x lnc=%x managed_controller=%d input_suspended=%d",app,focus,int(managed_focus_held),int(input_suspended));
     game_app.store(app);last_input_ms.store(now_ms());holding.store(true);
 }
-void release_game(const char* why){
+// ui: false only from the worker's own thread at teardown (the UI thread usually released first).
+void release_game(const char* why,bool ui=true){
     if(!holding.exchange(false))return;
     int app=game_app.load();
     int focus=app>0?fn<int(*)(int)>(SetControllerFocus)(app):-1;
     int impose=request.functions[SetImposeStatus]?fn<int(*)(int)>(SetImposeStatus)(0):-1;
     note("RELEASE (%s) game=%x focus=%x impose=%x",why,app,focus,impose);
+    give_focus_managed();
+    log_focus_state("release",ui);
+    olog("FOCUS give (%s) game=%x lnc=%x input_suspended=%d",why,app,focus,int(input_suspended));
 }
+// Closing the panel with a button still held (the press that closed it) would hand that button to
+// the game or menu the moment the controller goes back: the release waits until no button is held
+// (pad hook's last_buttons), at most 1.5 s. update_hook does it, on the UI thread.
+constexpr std::uint64_t release_wait_ms=1500;
+std::atomic<bool> release_pending{false};
+std::atomic<std::uint64_t> release_pending_since{0};
 bool engine_set_capture(void*,bool on){
     hook_diag::Scope diagnostic(hook_diag::set_capture);
     clear_deferred_down();
     if(on)repeat_reset.store(true,std::memory_order_release);
     if(on&&!capture.load(std::memory_order_relaxed))pending_down.store(0,std::memory_order_relaxed);
-    capture.store(on,std::memory_order_release);
+    const bool was=capture.exchange(on,std::memory_order_acq_rel);
+    if(was!=on)olog("PANEL %s",on?"open":"close");
     hook_diag::stage(hook_diag::set_capture,2); // focus / impose
-    if(on)hold_game();else release_game("closed");
+    if(on){release_pending.store(false);hold_game();}
+    else if(holding.load()&&last_buttons.load(std::memory_order_relaxed)){
+        release_pending_since.store(now_ms());release_pending.store(true);}
+    else release_game("closed");
+    return true;}
+bool engine_set_mute_chord(void*,std::uint32_t mask){
+    hook_diag::Scope diagnostic(hook_diag::set_mute_chord);
+    mask&=0xfffffu;
+    if(mute_buttons.exchange(mask)!=mask){
+        for(auto& s:mute_since)s.store(0);for(auto& f:mute_fired)f.store(false);
+        note("MUTECHORD mask=%x",mask);olog("MUTE chord set to 0x%x%s",mask,mask&&(mask&(mask-1))?"":" (off)");}
     return true;}
 bool engine_send(void*,const char* text){
     hook_diag::Scope diagnostic(hook_diag::send);
@@ -444,7 +630,14 @@ bool engine_send(void*,const char* text){
     std::snprintf(c.text,sizeof c.text,"%s",text);
     note("COMMAND %s",c.text);
     hook_diag::stage(hook_diag::send,2); // existing command write
-    return write_file(worker_dir,"cmd.bin",c);}
+    const bool ok=write_file(worker_dir,"cmd.bin",c);
+    olog("CMD %s seq=%llu%s",c.text,(unsigned long long)c.seq,ok?"":" (cmd.bin write FAILED)");
+    return ok;}
+// The panel's own overlay.log line (Builder::log): no cmd.bin, the core never sees it.
+bool engine_log(void*,const char* line){
+    if(!line||!*line)return false;
+    olog("APP %.200s",line);
+    return true;}
 // A label's text width in px (PUI lays it out from the font), or -1 when it cannot say.
 float engine_text_width(void*,void* widget){
     hook_diag::Scope diagnostic(hook_diag::text_width);
@@ -572,7 +765,7 @@ std::uint64_t engine_now_ms(void*){
 constexpr oui::Builder::Vt engine_vt{
     engine_add_panel,engine_add_label,engine_set_text,engine_set_visible,engine_set_color,
     engine_screen_w,engine_screen_h,engine_set_capture,engine_send,
-    engine_add_image,engine_set_image,engine_set_tint,engine_set_text_style,engine_set_rect,engine_set_hold,engine_send_text,engine_text_width,engine_set_text_valign,engine_set_open,engine_set_recording,engine_held_buttons,engine_now_ms};
+    engine_add_image,engine_set_image,engine_set_tint,engine_set_text_style,engine_set_rect,engine_set_hold,engine_send_text,engine_text_width,engine_set_text_valign,engine_set_open,engine_set_recording,engine_held_buttons,engine_now_ms,engine_set_mute_chord,engine_log};
 oui::Builder ui_builder(){return oui::Builder{&engine_vt,nullptr};}
 void refresh_text(){
     char text[text_limit];
@@ -591,6 +784,14 @@ void refresh_text(){
         {hook_diag::Scope callback(hook_diag::chat_feed);
          hook_diag::stage(hook_diag::chat_feed,2); // chat parse + widget updates
          oui::app::on_chat(chat,b);}}
+    // The Voice tab's lists (servers, voice channels, friends in calls), the same way.
+    static char lists[lists_limit];
+    if(load_feed<lists_limit>("lists.bin",lists,sizeof lists)&&std::strcmp(lists,last_lists)){
+        std::memcpy(last_lists,lists,std::strlen(lists)+1);
+        oui::Builder b=ui_builder();
+        {hook_diag::Scope callback(hook_diag::lists_feed);
+         hook_diag::stage(hook_diag::lists_feed,2); // lists parse + widget updates
+         oui::app::on_lists(lists,b);}}
 }
 bool try_create(){
     if(create_attempts.fetch_add(1,std::memory_order_relaxed)>=create_attempt_limit)return false;
@@ -656,6 +857,7 @@ bool try_create(){
     bool appended=false;(void)prop_get_bool(class_scene,scene,"IsAppended",&appended);
     widgets_created.store(1,std::memory_order_release);
     note("WIDGET scene added screen=%.0f appended=%d",screen,appended);
+    olog("SCENE added screen=%.0f",screen);
     return true;}
 // 0 pending (scene removal queued / still appended), 1 done, -1 error.
 // The reference tears the whole scene down via RemoveFromSuperScene and polls
@@ -703,6 +905,9 @@ void update_hook(Object* instance){
     // when creation never succeeded.
     hook_diag::stage(hook_diag::upd,7); // removal / teardown
     if(teardown.load(std::memory_order_acquire)){
+        // The controller and PUI's input events go back here, on the UI thread, before the
+        // worker's own thread gets to it (its release_game is then a no-op).
+        if(holding.load()){capture.store(false);release_pending.store(false);release_game("teardown");}
         int state=widget_removed.load(std::memory_order_relaxed);
         // 0: poll every callback (queued removal may take frames). -1 with live
         // scene handles: one bounded retry. 1: done.
@@ -713,6 +918,9 @@ void update_hook(Object* instance){
             cleanup_retry_used=true;
             widget_removed.store(remove_widgets(),std::memory_order_release);}
         return;}
+    if(release_pending.load(std::memory_order_acquire)&&
+       (!last_buttons.load(std::memory_order_relaxed)||now_ms()-release_pending_since.load(std::memory_order_relaxed)>release_wait_ms)){
+        release_pending.store(false);if(!capture.load())release_game("closed");}
     if(widgets_created.load(std::memory_order_acquire)<=0){
         if(tick>=create_delay_ticks&&create_attempts.load(std::memory_order_relaxed)<create_attempt_limit){
             hook_diag::stage(hook_diag::upd,8); // widget creation
@@ -746,6 +954,10 @@ void update_hook(Object* instance){
     if(gesture_requested.exchange(false,std::memory_order_acq_rel)&&!forced_close){
         {hook_diag::Scope callback(hook_diag::gesture);oui::app::on_gesture(oui::Gesture::Chord,builder);}
         note("GESTURE chords=%u",chords.load());}
+    // The mute chord (pad_hook, panel closed): the app sends "mute" and shows the status strip.
+    if(mute_requested.exchange(false,std::memory_order_acq_rel)&&!forced_close&&!capture.load()){
+        {hook_diag::Scope callback(hook_diag::gesture);oui::app::on_gesture(oui::Gesture::Mute,builder);}
+        note("MUTECHORD fired n=%u",mute_chords.load());}
     hook_diag::stage(hook_diag::upd,15); // pad dispatch
     if(capture.load(std::memory_order_acquire)){
         float x=0,y=0;std::uint32_t bx=stick_x.load(std::memory_order_relaxed),by=stick_y.load(std::memory_order_relaxed);
@@ -771,6 +983,13 @@ void poll_open_gesture(std::uint32_t buttons,std::uint64_t now,int device=0){
         options_since.store(0);options_fired.store(false);
         if(!buttons&&!recording_buttons.load())gesture_release.store(false);
         return;}
+    // The whole mute chord held (it holds more than the opening buttons): no opening until it is let go.
+    if(const auto mute=mute_mask(mask)){
+        if(!capture.load(std::memory_order_acquire)&&(mute&~mask)&&(buttons&mute)==mute)open_blocked[d].store(true);
+        if(open_blocked[d].load()){
+            if(buttons&mute){options_since.store(0);options_fired.store(false);return;}
+            open_blocked[d].store(false);}}
+    else open_blocked[d].store(false);
     if((buttons&mask)==mask){
         if(!options_since.load())options_since.store(now);
         else if(now-options_since.load()>=options_hold_ms.load()&&!options_fired.exchange(true)){
@@ -779,6 +998,23 @@ void poll_open_gesture(std::uint32_t buttons,std::uint64_t now,int device=0){
             }
             chords.fetch_add(1);gesture_requested.store(true,std::memory_order_release);}}
     else{options_since.store(0);options_fired.store(false);}
+}
+// The mute chord, on the pad thread. Never changes the pad data (pad_hook returns it as read): it
+// only notes the hold and asks the UI thread to toggle. True when this poll completed a hold.
+bool poll_mute_chord(std::uint32_t buttons,std::uint64_t now,int device=0){
+    const int d=pad_slot(device);
+    const auto open=opening_buttons.load(std::memory_order_relaxed);
+    const auto mute=mute_mask(open);
+    // The opening buttons win when they are the bigger chord and are all held too.
+    const bool held=mute&&!capture.load(std::memory_order_acquire)&&!holding.load(std::memory_order_acquire)&&
+        !recording_buttons.load(std::memory_order_acquire)&&(buttons&mute)==mute&&!((buttons&open)==open&&(open&~mute));
+    if(!held){mute_since[d].store(0,std::memory_order_relaxed);mute_fired[d].store(false,std::memory_order_relaxed);return false;}
+    const auto since=mute_since[d].load(std::memory_order_relaxed);
+    if(!since){mute_since[d].store(now?now:1,std::memory_order_relaxed);return false;}
+    if(now-since<mute_hold_ms||mute_fired[d].exchange(true))return false;
+    const unsigned n=mute_chords.fetch_add(1)+1;mute_requested.store(true,std::memory_order_release);
+    olog("MUTE chord held (buttons=0x%x device=%d n=%u); the game still got the presses",buttons,device,n);
+    return true;
 }
 PadData pad_hook(int device){
     hook_diag::Scope diagnostic(hook_diag::pad);
@@ -796,6 +1032,7 @@ PadData pad_hook(int device){
     held_by_pad[d].store(buttons,std::memory_order_relaxed);held_at[d].store(now_ms(),std::memory_order_relaxed);
     hook_diag::stage(hook_diag::pad,4); // opening gesture
     poll_open_gesture(buttons,now_ms(),device);
+    (void)poll_mute_chord(buttons,now_ms(),device); // watch only: data goes back unchanged below
     hook_diag::stage(hook_diag::pad,5); // capture / repeats
     if(capture.load(std::memory_order_acquire)){
         std::uint32_t down=data.down&~(bit_l3|bit_r3);
@@ -873,6 +1110,7 @@ bool resolve_update_methods(){
         class_asset=fn<void*(*)(void*,const char*,const char*)>(ClassFromName)(pui,"Sce.PlayStation.PUI","ImageAsset");
         method_asset_ctor=class_asset?method_taking(class_asset,".ctor","System.String"):nullptr;
         describe_types();
+        resolve_focus_api(pui);
         note("PICTURES image=%p asset=%p ctor=%p",class_image,class_asset,method_asset_ctor);
         Method* remove_scene=fn<Method*(*)(void*,const char*,int)>(MethodFromName)(class_scene,"RemoveFromSuperScene",0);
         if(!method_append||!font_ctor||!remove_scene||
@@ -898,7 +1136,8 @@ bool prepare_update_hook(void* entry){
     note("HOOKSTEP prepare begin");
     if(!prepare_hook(update_hook_store,entry,reinterpret_cast<void*>(&update_hook),query,fn<MprotectCall>(TargetMprotect),fn<MmapCall>(TargetMmap),fn<MunmapCall>(TargetMunmap),hook_step)){
         note("REFUSED Update alignment, permissions or relocatable prologue");return false;}
-    auto length=native_patch_length(update_hook_store.before);
+    auto length=update_hook_store.thunk?std::size_t(14):native_patch_length(update_hook_store.before);
+    if(update_hook_store.thunk)note("HOOKSTEP Update already hooked by another payload; chaining to %p",update_hook_store.trampoline);
     note("HOOKSTEP prepared len=%zu bytes=%02x%02x%02x%02x%02x%02x%02x%02x%02x%02x%02x%02x%02x%02x%02x%02x tramp=%p",
         (std::size_t)length,
         update_hook_store.before[0],update_hook_store.before[1],update_hook_store.before[2],update_hook_store.before[3],
@@ -1083,7 +1322,7 @@ State run(){
     }while(false);
     enabled.store(false,std::memory_order_release);
     input_enabled.store(false,std::memory_order_release);
-    capture.store(false);release_game("teardown"); // never leave the game without its controller
+    capture.store(false);release_game("teardown",false); // never leave the game without its controller
     auto query=fn<ProtectionQuery>(QueryProtection);
     // Every installed hook gets its removal attempted; a failed one must not
     // short-circuit the rest.
@@ -1112,6 +1351,9 @@ extern "C" __attribute__((visibility("default"))) void* elf_main(void*){
     if(!read_file(worker_dir,"request.bin",request)||!valid(request,getpid(),OVERLAY_BUILD,request.epoch,now_ms())){
         close(lock);return nullptr;}
     note("START build=%016llx mode=%u",(unsigned long long)request.build,unsigned(request.mode));
+    olog("START build=%016llx mode=%u protocol=%u",(unsigned long long)request.build,unsigned(request.mode),request.protocol);
     State result=run();
+    olog("STOP state=%d updates=%llu pad_polls=%llu mute_chords=%u",int(result),(unsigned long long)updates.load(),
+        (unsigned long long)pad_polls.load(),mute_chords.load());
     publish(result);close(lock);return nullptr;
 }

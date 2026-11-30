@@ -11,8 +11,9 @@ namespace oui {
 struct Color { float r=1,g=1,b=1,a=1; };
 struct Rect { float x=0,y=0,w=0,h=0; };
 
-// The configured hold gesture toggles the panel; forced closure never opens it.
-enum class Gesture : std::uint8_t { Chord, ForcedClose };
+// The configured hold gesture toggles the panel; forced closure never opens it. Mute: the mute
+// chord was held with the panel closed (the game got those presses too; never open the panel).
+enum class Gesture : std::uint8_t { Chord, ForcedClose, Mute };
 
 // Handle to a widget created through the Builder. Opaque; only valid inside
 // app callbacks. nullptr where documented means "the whole overlay".
@@ -73,6 +74,12 @@ public:
     bool set_recording(bool on){return vt&&vt->set_recording_fn&&vt->set_recording_fn(ctx,on);}
     std::uint32_t held_buttons(){return vt&&vt->held_buttons_fn?vt->held_buttons_fn(ctx):0;}
     std::uint64_t now_ms(){return vt&&vt->now_ms_fn?vt->now_ms_fn(ctx):0;}
+    // The mute chord (GamePadButtons bits, at least two; 0 off): held with the panel closed, the
+    // engine raises Gesture::Mute. It never takes the presses from the game.
+    bool set_mute_chord(std::uint32_t mask){return vt&&vt->set_mute_chord_fn&&vt->set_mute_chord_fn(ctx,mask);}
+    // One line for overlay.log (what the user did in the panel that the core never hears about,
+    // e.g. "Watch in app"). False when the engine has no log; never blocks on the core.
+    bool log(const char* line){return vt&&vt->log_fn&&vt->log_fn(ctx,line);}
 
     // Engine wiring. Application code never reads these.
     struct Vt {
@@ -98,6 +105,8 @@ public:
         bool(*set_recording_fn)(void*,bool);
         std::uint32_t(*held_buttons_fn)(void*);
         std::uint64_t(*now_ms_fn)(void*);
+        bool(*set_mute_chord_fn)(void*,std::uint32_t);
+        bool(*log_fn)(void*,const char*); // appended last: older Vt initialisers leave it null
     };
     const Vt* vt=nullptr;
     void* ctx=nullptr;
@@ -114,6 +123,9 @@ void on_gesture(Gesture g,Builder& b);
 void on_text(const char* line,Builder& b);
 // A new chat feed arrived (chat.bin: the chat's messages and the mentions; deduped, up to 16 KB).
 void on_chat(const char* feed,Builder& b);
+// A new lists feed arrived (lists.bin v1, src/overlay_lists.h: servers, the voice channels of one,
+// friends in calls; deduped, up to 12 KB).
+void on_lists(const char* feed,Builder& b);
 // While capture is on: the buttons newly pressed since the last call (GamePadButtons
 // bits, L3/R3 excluded from navigation) and the left stick (-1..1), every frame.
 void on_pad(std::uint32_t down,float lx,float ly,Builder& b);

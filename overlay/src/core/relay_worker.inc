@@ -6,6 +6,7 @@ struct RelayWorker {
     bool started=false;
     int fd=-1,out=-1,in=-1;
     unsigned wanted=0;
+    bool personal=false,out_personal=false; // C frame bit 2 asks for PERSONAL; out_personal is the open port
     bool unavailable=false;
     voice_relay_parser parser{};
     RelayAudio audio;
@@ -44,15 +45,25 @@ struct RelayWorker {
         audio.clear();
     }
     bool update_audio(){
+        if(out>=0&&out_personal!=personal&&(wanted&1)){note("RELAY AudioOut close rc=0x%x",unsigned(fn<Close>(AudioOutClose)(out)));out=-1;audio.clear();}
         if(!(wanted&1)&&out>=0){note("RELAY AudioOut close rc=0x%x",unsigned(fn<Close>(AudioOutClose)(out)));out=-1;audio.clear();if(!report())return false;}
         if(!(wanted&2)&&in>=0){note("RELAY AudioIn close rc=0x%x",unsigned(fn<Close>(AudioInClose)(in)));in=-1;if(!report())return false;}
         if((wanted&1)&&out<0){
             int rc=fn<int(*)()>(AudioOutInit)();note("RELAY AudioOut init rc=0x%x",unsigned(rc));
-            // PERSONAL may reach the DualSense speaker without a jack headset (issue #6).
-            // SDK stubs export sceAudioOutGetPortState, but SDK headers provide no
-            // verified state layout or jack bit. Fail safe: MAIN only, never PERSONAL.
-            out=fn<Open>(AudioOutOpen)(0xff,0,0,256,48000,1);
-            note("RELAY AudioOut open MAIN rc=0x%x",unsigned(out));
+            // PERSONAL (controller speaker or jack) is opt-in via discord_audio_target. The SDK headers
+            // define no port enum; values are sceAudioOutOpen's type argument (shadPS4 OrbisAudioOutPort).
+            // If the open fails (no controller), fall back to MAIN and keep the call alive.
+            constexpr int PortMain=0,PortPersonal=3;
+            out=-1;out_personal=false;
+            if(personal){
+                int user=-1;int urc=fn<int(*)(int*)>(UserGetForegroundUser)(&user);
+                out=urc==0?fn<Open>(AudioOutOpen)(user,PortPersonal,0,256,48000,1):-1;
+                if(out>=0)out_personal=true;
+                else note("RELAY AudioOut open PERSONAL failed user=0x%x user_rc=0x%x rc=0x%x, using MAIN",unsigned(user),unsigned(urc),unsigned(out));
+            }
+            if(out<0)out=fn<Open>(AudioOutOpen)(0xff,PortMain,0,256,48000,1);
+            note("relay: output port=%s (type=%d, rate=48000)",out_personal?"PERSONAL":"MAIN",out_personal?PortPersonal:PortMain);
+            note("RELAY AudioOut open rc=0x%x",unsigned(out));
             if(!report()||out<0)return false;
         }
         if((wanted&2)&&in<0&&!unavailable){
@@ -68,7 +79,7 @@ struct RelayWorker {
         auto& r=*static_cast<RelayWorker*>(context);
         if(type=='C'){
             if(n)return 0;
-            r.wanted=flags&3;note("RELAY C play=%u mic=%u",flags&1,(flags>>1)&1);
+            r.wanted=flags&3;r.personal=(flags&4)!=0;note("RELAY C play=%u mic=%u personal=%u",flags&1,(flags>>1)&1,(flags>>2)&1);
             if(!(r.wanted&1))r.audio.clear();
         }else if(type=='P'){
             if(n&3)return 0;
@@ -147,14 +158,14 @@ struct RelayWorker {
                 hook_diag::report(note); // relay thread only; hooks never log diagnostics
                 grains=underruns=primes=mic_grains=mic_errors=0;last_log=now_ms();
             }
-            if(!ok){close_audio();close(fd);fd=-1;wanted=0;unavailable=false;tx_len=0;parser={};note("RELAY disconnected");
+            if(!ok){close_audio();close(fd);fd=-1;wanted=0;personal=false;unavailable=false;tx_len=0;parser={};note("RELAY disconnected");
                 for(unsigned i=0;i<50&&!stop.load();i++)usleep(20000);}
         }
         close_audio();if(fd>=0)close(fd);fd=-1;done.store(true,std::memory_order_release);
     }
     static void* entry(void* context){static_cast<RelayWorker*>(context)->run();return nullptr;}
     void start(){
-        for(unsigned i=AudioOutInit;i<FunctionCount;i++)if(!request.functions[i]){
+        for(unsigned i=AudioOutInit;i<=RelayError;i++)if(!request.functions[i]){ // not the focus reads after it
             note("RELAY thread skipped missing %s",symbols[i]);return;}
         int rc=fn<int(*)(pthread_t*,const pthread_attr_t*,void*(*)(void*),void*)>(RelayThreadCreate)(&thread,nullptr,entry,this);
         started=rc==0;note("RELAY thread create rc=%d",rc);

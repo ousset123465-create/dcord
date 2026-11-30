@@ -2,6 +2,7 @@
 #include "overlay_buttons.hpp"
 #include "../core/hook_diagnostics.hpp"
 #include "../../../src/settings_help_lookup.h"
+#include "../../../src/overlay_lists.h" // lists.bin v1 decoder, the Discord volume's 5 % steps
 // The Discord call overlay, laid out from the approved mockups (docs/overlay-plan.md,
 // .impeccable/mocks/overlay/a-dock.png and c-glance.png; their 1672 px measures x 1.148).
 // LIVE pill and trimmed card: tmp/mockups/live-pill-demo.html, at 1920x1080:
@@ -31,6 +32,11 @@
 //   M<TAB>id<TAB>avatar<TAB>name<TAB>time<TAB>mine<TAB>text                       (the chat, oldest first)
 //   N<TAB>id<TAB>channel<TAB>place<TAB>avatar<TAB>name<TAB>age<TAB>text          (mentions, newest first)
 //   kind c a channel, d a DM, - no chat; records end in a newline, at most 16 KB.
+// - the Voice tab (4th, L1/R1 like the others; docs/OVERLAY-CHANNELS.md): one server's voice channels
+//   (who is in each, the one we are in marked), the servers, or the friends in a call; Square cycles
+//   those three lists, up/down selects (four rows, scrolling), Cross joins (the core leaves the call,
+//   joins, and goes back when that fails) or shows that server's channels. From lists.bin
+//   (src/overlay_lists.h has the format); commands "join <guild|0> <channel>", "guild <id>", "lists".
 // Art: app/assets/overlay (overlay/tools/overlay_art.py, sizes shared with this file).
 // Avatars: round PNGs the core keeps in the overlay's av/ folder.
 //
@@ -39,10 +45,15 @@
 //   state  c in a call, j joining, - none, x the core quit (nothing opens)
 //   me     o mic on, m muted (user or system UMM), d deafened
 //   glance 1 show the talking card               live  Go Live's time, "" when off
-//   settings  kSettings values, dot-separated; slots 14 overlay_open, 15 overlay_combo appended
+//   settings  kSettings values, dot-separated; slots 14 overlay_open, 15 overlay_combo, 16 overlay_mute_chord,
+//             17 discord_volume (0..100) appended
 //             extra slots ignored; missing slots keep defaults
 //   headsets  on~connected addr~addr^name;...
-//   people id~avatar~name~flag,...  (talking first; flag t talking, m muted, d deafened, -)
+//   people id~avatar~name~flags,... (talking first; flags[0] t talking, m muted, d deafened, -;
+//          then optional media markers in any order: L Go Live (self_stream), C camera on
+//          (self_video). A one-character flag (older cores) means neither; unknown ones are skipped.
+//          docs/OVERLAY-VIDEO-STATUS.md. The overlay shows status only: watching is the app's.)
+//   settings slot 18 overlay_video (0 off, 1 experimental still frames; docs/OVERLAY-VIDEO-STATUS.md)
 //   audio  out_vid.out_pid.in_vid.in_pid;in:selected:choice.vid.pid~escaped-name,...;out:selected:...
 //          optional trailing field; percent-escaped UTF-8 names, at most six options each
 //          choice 0 is Automatic (<active device>), at most 39 UTF-8 bytes including closing parenthesis
@@ -53,6 +64,7 @@
 #include <cstring>
 #include "live_pill.hpp"
 #include <sys/stat.h>
+#include <time.h>
 #ifndef LIVE_PILL_DIR
 #define LIVE_PILL_DIR "/user/data/dcord/overlay/pill"
 #endif
@@ -91,7 +103,7 @@ constexpr int kTalkRows=3;
 
 // The mini settings, in the core line's order (src/overlay.c compose). Values index names
 // (or, with no names, show value*scale with a unit).
-struct Setting { const char* title; const char* key; int min,max; const char* const* names; int scale; const char* unit; };
+struct Setting { const char* title; const char* key; int min,max; const char* const* names; int scale; const char* unit; int step=1; };
 constexpr const char* kQualities[]={"720p \xc2\xb7 30 fps","720p \xc2\xb7 60 fps","1080p \xc2\xb7 30 fps","1080p \xc2\xb7 60 fps"};
 constexpr const char* kCardModes[]={"Off","While someone talks","Always"};
 constexpr const char* kCorners[]={"Top left","Top right","Bottom left","Bottom right"};
@@ -102,6 +114,10 @@ constexpr const char* kServer[]={"Off","Follow Discord","All messages"};
 constexpr const char* kQuiet[]={"Off","22:00 \xe2\x80\x93 07:00","23:00 \xe2\x80\x93 08:00","00:00 \xe2\x80\x93 08:00","21:00 \xe2\x80\x93 06:00"};
 // Low latency: hands-free in calls (less delay, phone-quality sound).
 constexpr const char* kCallModes[]={"High quality","Low latency"};
+// The mute chord (worker poll_mute_chord), held 0.4 s with the panel closed; the game still gets
+// these presses. Values index kMuteMasks (GamePadButtons bits).
+constexpr const char* kMuteChords[]={"Off","Options + Square","L3 + R3","L1 + R1 + Square"};
+constexpr std::uint32_t kMuteMasks[]={0,0x100|0x10,0x4000|0x8000,0x400|0x800|0x10};
 // parked: no Go Live method row; restore only with core backend/prefs gates.
 // Wire slots remain unchanged (src/overlay.c keys).
 constexpr Setting kSettings[]={
@@ -121,23 +137,28 @@ constexpr Setting kSettings[]={
     {"Headset volume","headset_volume",0,10,nullptr,10,"%"},
     {"Overlay button","overlay_open",0,1,kOpenModes,0,nullptr},
     {"Custom buttons","overlay_combo",0,1048575,nullptr,0,""},
+    {"Mute buttons","overlay_mute_chord",0,3,kMuteChords,0,nullptr},
+    {"Discord volume","discord_volume",0,100,nullptr,1,"%",5}, // the call's voices only (voice_audio.c play)
+    // The app's Settings own this row (experimental, default off); the panel only reads it.
+    {"Video in overlay (experimental)","overlay_video",0,1,kOnOff,0,nullptr},
 };
 constexpr int kSettingCount=int(sizeof kSettings/sizeof *kSettings);
 constexpr int kInput=-3,kOutput=-4; // dynamic call devices, sharing the choice widgets
 constexpr int kHeadset=-1;   // the headset row: the paired headsets and Disconnect
 constexpr int kBluetooth=-2; // Bluetooth on or off (the adapter)
 constexpr int kPillCorner=11,kCardCorner=12;
-constexpr int kHeadsetVolume=13,kOpenMode=14,kOpenCombo=15,kSetButtons=-5;
+constexpr int kHeadsetVolume=13,kOpenMode=14,kOpenCombo=15,kMuteChord=16,kDiscordVolume=17,kOverlayVideo=18,kSetButtons=-5;
 constexpr int kCallMode=10;  // Other headsets always use hands-free in calls.
 // The tabs and their rows (kSettings indexes).
 struct Tab { const char* name; float w; int rows[6]; int count; };
 constexpr Tab kTabs[]={
-    {"Voice",76,{1,2,kHeadsetVolume,kInput,kOutput},5},
+    // Discord volume took Headset volume's row here (six rows at most); that one went to Headset.
+    {"Voice",76,{1,2,kDiscordVolume,kInput,kOutput,kMuteChord},6},
     {"Go Live",92,{0},1},
     {"Overlay",80,{kOpenMode,kSetButtons,5,3,kCardCorner,kPillCorner},6},
     // Notifications needs ~124 px at 18 px; the fixed strip has room for 76.
     {"Alerts",76,{6,7,8,9},4},
-    {"Headset",96,{kCallMode},1},
+    {"Headset",96,{kHeadsetVolume,kCallMode},2},
 };
 constexpr int kTabCount=int(sizeof kTabs/sizeof *kTabs),kSettingRows=6,kOptions=6,kSliders=3;
 constexpr float kTabY=150,kItemY=214,kItemH=62,kItemStep=70,kOptionH=48;
@@ -152,7 +173,101 @@ Kind kind_of(int s){
     return set.unit[0]=='s'?Kind::stepper:Kind::slider;
 }
 
-struct Person { char id[24]; char avatar[64]; char name[64]; char flag; };
+struct Person { char id[24]; char avatar[64]; char name[64]; char flag; bool live=false,cam=false; };
+
+// ---- call media status (status only; docs/OVERLAY-VIDEO-STATUS.md) --------------------------
+// A person's flags field: flags[0] as before, then the media markers L (Go Live) and C (camera).
+struct MediaFlags { char base='-'; bool live=false,cam=false; };
+MediaFlags decode_person_flags(const char* s){
+    MediaFlags f;
+    if(!s||!*s)return f;
+    f.base=*s;
+    for(int i=1;i<8&&s[i];i++){if(s[i]=='L')f.live=true;else if(s[i]=='C')f.cam=true;}
+    return f;
+}
+// The reference encoder (the core's compose writes the same bytes): 1 to 3 characters + NUL.
+// Used by the host tests only; the console build never calls it (clang -Werror,-Wunused-function).
+[[maybe_unused]] int encode_person_flags(char base,bool live,bool cam,char* out,std::size_t cap){
+    if(cap<4)return 0;
+    int n=0;
+    out[n++]=base=='t'||base=='m'||base=='d'?base:'-';
+    if(live)out[n++]='L';
+    if(cam)out[n++]='C';
+    out[n]=0;
+    return n;
+}
+const char* media_badge(const Person& p){
+    return p.live&&p.cam?"LIVE \xc2\xb7 CAM":p.live?"LIVE":p.cam?"CAM":"";
+}
+
+// ---- experimental still frames (pref overlay_video, default off) ---------------------------------
+// The app-side writer (not implemented yet) keeps the newest decoded frame of a person as a scaled
+// PNG (320x180, at most once a second) at kFrameDir video-<user_id>.png, written to a temp name and
+// renamed. The panel only stat()s it, at most once a second, and only while the pref is on, the panel
+// shows the call page and a person with a camera or a stream is focused. Missing, empty or older than
+// kFrameStaleS: the normal status badge instead. Loading the PNG is the engine's set_image.
+#ifndef OVERLAY_FRAME_DIR
+#define OVERLAY_FRAME_DIR "/user/data/dcord/overlay/"
+#endif
+constexpr const char* kFrameDir=OVERLAY_FRAME_DIR;
+constexpr std::uint64_t kFramePollMs=1000;
+constexpr long long kFrameStaleS=3;
+enum class Frame { off, missing, stale, fresh };
+using FrameStat=bool(*)(const char* path,long long& mtime_s);
+using WallClock=long long(*)();
+bool real_frame_stat(const char* p,long long& mtime_s){
+    struct stat s;
+    if(stat(p,&s)!=0||!S_ISREG(s.st_mode)||s.st_size<=0)return false;
+    mtime_s=(long long)s.st_mtime;
+    return true;
+}
+long long real_wall_s(){timespec t{};clock_gettime(CLOCK_REALTIME,&t);return (long long)t.tv_sec;}
+FrameStat frame_stat=real_frame_stat; // host tests swap these
+WallClock frame_wall=real_wall_s;
+// The frame's path for a user id (digits only, 1..23 of them, as the core's ids): false otherwise.
+bool frame_path(const char* user,char* out,std::size_t cap){
+    const std::size_t n=user?std::strlen(user):0;
+    if(n<1||n>23)return false;
+    for(std::size_t i=0;i<n;i++)if(user[i]<'0'||user[i]>'9')return false;
+    const int w=std::snprintf(out,cap,"%svideo-%s.png",kFrameDir,user);
+    return w>0&&std::size_t(w)<cap;
+}
+// Fresh: written within kFrameStaleS of now (a clock a little behind the writer's still counts).
+Frame classify_frame(bool found,long long mtime_s,long long now_s){
+    if(!found)return Frame::missing;
+    const long long age=now_s-mtime_s;
+    return age>kFrameStaleS||age<-kFrameStaleS?Frame::stale:Frame::fresh;
+}
+struct FramePoll {
+    char user[24]="";
+    std::uint64_t next_ms=0;   // the engine's ms of the next allowed stat
+    long long mtime=-1;        // the fresh frame's mtime (s), -1 none
+    Frame state=Frame::off;
+    unsigned stats=0;          // stat() calls made (tests: none while off)
+};
+// One look: true when what the panel shows changed (state, person, or a newer fresh frame). Off or
+// nobody focused: no file access at all. At most one stat per kFramePollMs whatever the focus does.
+bool poll_frame(FramePoll& p,bool enabled,const char* user,std::uint64_t now_ms){
+    if(!enabled||!user||!*user){
+        const bool changed=p.state!=Frame::off;
+        p.user[0]=0;p.mtime=-1;p.state=Frame::off;
+        return changed;}
+    bool changed=false;
+    if(std::strcmp(p.user,user)){
+        std::snprintf(p.user,sizeof p.user,"%s",user);
+        changed=p.state!=Frame::missing||p.mtime!=-1;
+        p.state=Frame::missing;p.mtime=-1;}
+    else if(p.state==Frame::off){p.state=Frame::missing;changed=true;}
+    if(now_ms<p.next_ms)return changed;
+    p.next_ms=now_ms+kFramePollMs;
+    char at[160];long long m=0;
+    const bool found=frame_path(user,at,sizeof at)&&(++p.stats,frame_stat(at,m));
+    const Frame s=classify_frame(found,m,frame_wall());
+    const long long mt=s==Frame::fresh?m:-1;
+    changed=changed||s!=p.state||mt!=p.mtime;
+    p.state=s;p.mtime=mt;
+    return changed;
+}
 // The chat feed (chat.bin).
 constexpr int kMsgMax=20,kMenMax=10;
 struct Msg { char id[24],avatar[64],name[40],time[12],text[140]; bool mine; };
@@ -170,7 +285,7 @@ struct State {
     bool glance=false;
     char live[16]="", call[64]="", timer[16]="", quality[32]="";
     int viewers=0;
-    int set[kSettingCount]={0,5,5,1,0,3,1,1,1,0,0,1,1,10,0,0};
+    int set[kSettingCount]={0,5,5,1,0,3,1,1,1,0,0,1,1,10,0,0,0,100,0}; // mute chord off until the core sends it; Discord volume 100 %; overlay video off
     bool bt_on=false,airpods=false; // airpods: Call mode applies (others are hands-free in calls)
     char connected[18]="";
     char dev_addr[4][18]={}, dev_name[4][40]={};
@@ -208,14 +323,23 @@ void* combo_note[8]={};
 bool expanded=false; // the focused row's choices are open
 int option=0;     // the focused choice
 int stick=0;      // the stick's last direction: -1 left, 1 right, 0 at rest
-int page=0;       // the tab: 0 Call, 1 Chat, 2 Mentions
-constexpr int kPages=3,kMsgRows=4;
+int page=0;       // the tab: 0 Call, 1 Chat, 2 Mentions, 3 Voice
+constexpr int kPages=4,kMsgRows=4;
 int scroll=0;     // Chat: how many messages newer than the last row shown
 int men_sel=0,men_top=0; char men_id[24]=""; // Mentions: the selected one (kept by id) and the first row shown
 char last_focus[24]="";
 char pend_chan[24]="",pend_title[72]="",pend_sub[72]=""; // Open chat asked for: the Chat tab waits for it
 std::uint64_t pend_until=0;
 constexpr std::uint64_t kPendFrames=60*4;
+// The Voice tab (lists.bin): what the core sent, the list shown and each list's selection (kept by id).
+ovl_lists vlists; bool lists_ok=false;
+constexpr int kVoiceModes=3;
+const char* const kVoiceModeNames[kVoiceModes]={"Channels","Servers","Friends"};
+int vmode=0; // 0 the server's voice channels, 1 the servers, 2 friends in a call
+int vsel[kVoiceModes]={},vtop[kVoiceModes]={}; char vsel_id[kVoiceModes][24]={};
+char vpend[24]="",gpend[24]=""; // a join asked for (its channel), a server asked for
+std::uint64_t vpend_until=0,gpend_until=0;
+constexpr std::uint64_t kJoinFrames=60*30,kGuildFrames=60*4;
 
 // The panel.
 char timer_shown[16]="\x01"; // the timer's text now
@@ -226,6 +350,13 @@ void* timer_probe=nullptr; int probe_wait=0; float timer_w=0;
 void* dock=nullptr; void* dock_mid=nullptr; void* dock_end=nullptr; void* title=nullptr; void* clock=nullptr; void* timer=nullptr;
 void* row_bg[kRows]={}; void* row_avatar[kRows]={}; void* row_ring[kRows]={}; void* row_name[kRows]={};
 void* row_icon[kRows]={};
+// Call media status: a LIVE / CAM badge under each name, the focused person's ring, the "Open
+// Discord to watch" note, and (experimental, pref overlay_video) the person's still frame.
+void* row_badge[kRows]={}; void* row_focus=nullptr; void* watch_note=nullptr; void* frame_img=nullptr;
+constexpr std::uint64_t kWatchMs=4000;
+std::uint64_t watch_until=0; char watch_user[24]=""; // engine ms: the note's end, and for whom
+FramePoll fpoll; long long frame_shown=-1;          // the mtime last handed to frame_img
+constexpr float kFrameW=480,kFrameH=270,kFrameX=kDockX-kFrameW-16; // 320x180 shown at 1.5x, left of the panel
 void* tile[kTiles]={}; void* tile_icon[kTiles]={}; void* tile_label[kTiles]={}; void* tile_sub=nullptr;
 void* tile_focus=nullptr; void* rule=nullptr;
 void* hint_icon[4]={}; void* hint_text[4]={};
@@ -255,7 +386,17 @@ bool live_background_ready=false;
 char live_image_path[200]{};
 void* talk_avatar[kTalkRows]={}; void* talk_ring[kTalkRows]={}; void* talk_name[kTalkRows]={};
 void* talk_bars[kTalkRows]={};
-// The mini settings.
+// The status strip (three widgets, top centre): while the panel is closed it shows the mic state
+// while muted or deafened in a call, and for 5 s after the call or mic state changes (joined,
+// left, muted, unmuted) or after the mute chord. Clock: the engine's ms (frames vary with load).
+constexpr float kStatusW=320,kStatusH=50,kStatusX=960-kStatusW/2,kStatusY=22;
+constexpr std::uint64_t kStatusMs=5000;
+void* status_bg=nullptr; void* status_icon=nullptr; void* status_text=nullptr;
+std::uint64_t status_until=0;  // engine ms; 0: only the persistent muted state
+char status_note[72]="";       // the transient text
+const char* status_art="mic";  // its icon
+bool status_seen=false;        // a first core line arrived (the first one is not a change)
+char last_call_state='-',last_me='o';
 void* tab_pill[kTabCount]={}; void* tab_word[kTabCount]={}; void* chip_l1=nullptr; void* chip_r1=nullptr;
 void* set_bg[kSettingRows]={}; void* set_name[kSettingRows]={}; void* set_value[kSettingRows]={};
 void* set_chevron[kSettingRows]={}; void* set_toggle[kSettingRows]={};
@@ -423,7 +564,8 @@ bool parse(const char* line,State& s){
         field(&q,who.id,sizeof who.id,'~');
         field(&q,who.avatar,sizeof who.avatar,'~');
         field(&q,who.name,sizeof who.name,'~');
-        who.flag=*q?*q:'-';
+        const MediaFlags f=decode_person_flags(q);
+        who.flag=f.base;who.live=f.live;who.cam=f.cam;
     }
     char audio[1440];field(&p,audio,sizeof audio);
     parse_audio(audio,s);
@@ -501,7 +643,7 @@ void place(Builder& b,float tiles_top,float content_end){
     const Rect back_w[4]={{1390,hy+5,50,40},{1788,hy+5,62,40},{1687,hy+5,48,40},{1493,hy+5,96,40}};
     const Rect list_g[4]={{1347,hy+1,37,37},{1722,hy+1,37,37},{1528,hy+5,82,28},{0,0,1,1}};
     const Rect list_w[4]={{1392,hy+5,90,40},{1767,hy+5,100,40},{1618,hy+5,70,40},{0,0,1,1}};
-    const bool lists=!settings&&page>0,back=lists&&page==1&&chat.focus[0];
+    const bool lists=!settings&&page>0,back=lists&&((page==1&&chat.focus[0])||page==3); // Voice: Square cycles its lists
     for(int i=0;i<4;i++){
         b.set_rect(hint_icon[i],back?back_g[i]:lists?list_g[i]:call_g[i]);
         b.set_rect(hint_text[i],back?back_w[i]:lists?list_w[i]:call_w[i]);}
@@ -896,11 +1038,11 @@ void render_kb(Builder& b){
 
 // The tabs, Chat and Mentions. The panel's top: the tab strip; under it Chat's header and four
 // messages and the input row, or Mentions' four rows (the same row widgets).
-constexpr float kStripY=46,kSegW=173,kStripH=64;
+constexpr float kStripY=46,kSegW=129.75f,kStripH=64,kTabOnW=kSegW-6; // four segments over the 519 px strip
 constexpr float kTitleY=118,kTitleH=44; // the call page's title line, under the tab strip (the timer shares it)
 constexpr float kHeadY=124,kChatY=208,kChatH=126,kChatStep=136,kInputY=kChatY+kChatStep*kMsgRows+2,kInputH=72;
 constexpr float kMenY=124,kMenH=172,kMenStep=182;
-const char* const kPageNames[kPages]={"Call","Chat","Mentions"};
+const char* const kPageNames[kPages]={"Call","Chat","Mentions","Voice"};
 
 // "Night Shift \xc2\xb7 #raid-night" splits into the server and the channel; a DM has no
 // separator.
@@ -931,14 +1073,14 @@ void render_tabs(Builder& b,bool on){
     show(b,tab_badge,badge);show(b,tab_count,badge);
     if(!on)return;
     b.set_rect(tabs_bg,{kRowX,kStripY,kRowW,kStripH});
-    if(slide_t>=kSlide){pill_x=pill_target();b.set_rect(tab_on,{pill_x,kStripY+4,167,56});} // else on_tick slides it
+    if(slide_t>=kSlide){pill_x=pill_target();b.set_rect(tab_on,{pill_x,kStripY+4,kTabOnW,56});} // else on_tick slides it
     for(int i=0;i<kPages;i++)
-        b.set_rect(page_word[i],{kRowX+kSegW*i-(i==2&&badge?22:0),kStripY+14,kSegW,36});
+        b.set_rect(page_word[i],{kRowX+kSegW*i-(i==2&&badge?14:0),kStripY+15,kSegW,36});
     if(strip_page!=page){
         strip_page=page;
-        for(int i=0;i<kPages;i++)b.set_text_style(page_word[i],24,3,i==page?kWhite:kDim,1);}
+        for(int i=0;i<kPages;i++)b.set_text_style(page_word[i],21,3,i==page?kWhite:kDim,1);}
     if(badge){
-        const Rect r{kRowX+474,kStripY+17,30,30};
+        const Rect r{kRowX+kSegW*3-34,kStripY+17,30,30}; // at the end of Mentions' segment
         char n[8];std::snprintf(n,sizeof n,chat.unseen>9?"9+":"%d",chat.unseen);
         b.set_rect(tab_badge,r);b.set_rect(tab_count,r);b.set_text(tab_count,n);}
 }
@@ -967,6 +1109,86 @@ void layout_rows(Builder& b,int layout){
         }}
 }
 
+// The Voice tab (lists.bin): how many rows the list shown has, a row's id (its selection is kept by it).
+int vcount(int mode=-1){if(mode<0)mode=vmode;return mode==0?vlists.nv:mode==1?vlists.ng:vlists.nf;}
+const char* vid(int mode,int i){return mode==0?vlists.v[i].id:mode==1?vlists.g[i].id:vlists.f[i].user;}
+const char* guild_name(const char* id){
+    for(int i=0;i<vlists.ng;i++)if(!std::strcmp(vlists.g[i].id,id))return vlists.g[i].name;
+    return "";
+}
+// Nothing from the core yet, or the server asked for is not in the feed yet.
+bool voice_loading(){return !lists_ok||(gpend[0]&&std::strcmp(vlists.guild,gpend)!=0&&frame_now<gpend_until);}
+// The selection in the list, and the four-row window around it.
+void voice_clamp(){
+    const int n=vcount();int& sel=vsel[vmode];int& top=vtop[vmode];
+    if(sel>=n)sel=n>0?n-1:0;
+    if(sel<0)sel=0;
+    const int last_top=n>kMsgRows?n-kMsgRows:0;
+    if(top>last_top)top=last_top;
+    if(sel<top)top=sel;
+    if(sel>=top+kMsgRows)top=sel-kMsgRows+1;
+    if(top<0)top=0;
+}
+// The header: the server (or the list's name) and what is going on (a join, a failure).
+void voice_head(Builder& b,bool wait){
+    char title[96],sub[120];
+    const char* status=vlists.status;
+    if(vmode==0){
+        const char* name=guild_name(wait&&gpend[0]?gpend:vlists.guild);
+        std::snprintf(title,sizeof title,"%s",name[0]?name:"Voice channels");
+    }else std::snprintf(title,sizeof title,"%s",vmode==1?"Servers":"Friends in a call");
+    if(!wait&&!std::strncmp(status,"error:",6))std::snprintf(sub,sizeof sub,"Couldn't join: %s",status+6);
+    else if(!wait&&(vpend[0]||!std::strcmp(status,"joining")))std::snprintf(sub,sizeof sub,"Joining\xe2\x80\xa6");
+    else if(vmode==0)std::snprintf(sub,sizeof sub,"Voice channels");
+    else if(vmode==1)std::snprintf(sub,sizeof sub,"Cross shows a server's channels");
+    else std::snprintf(sub,sizeof sub,vlists.nf==1?"%d friend":"%d friends",vlists.nf);
+    b.set_text(head_title,title);b.set_text(head_sub,sub);
+    art(b,head_icon,vmode==1?"hash_icon":"headphones");
+    b.set_rect(head_icon,{kRowX+6,kHeadY,64,64});
+    const float room=kRowW-88;
+    b.set_rect(head_title,{kRowX+88,kHeadY-2,room,38});
+    b.set_rect(head_sub,{kRowX+88,kHeadY+36,room,28});
+}
+// The list's rows (Chat's geometry), the one we are in (or the server shown) on the coral row, the
+// cursor (Mentions' focus frame) on the selection. Returns how many show.
+int voice_rows(Builder& b){
+    voice_clamp();
+    const int n=vcount(),top=vtop[vmode],count=n-top<kMsgRows?n-top:kMsgRows;
+    for(int i=0;i<count;i++){
+        const int at=top+i;MsgRow& r=mrow[i];
+        if(row_mine[i]){row_mine[i]=false;b.set_rect(r.text,{kRowX+112,kChatY+kChatStep*i+66,kRowW-112-20,44});}
+        char when[32]="",text[96]="";const char* name="";bool mark=false;
+        if(vmode==0){
+            const ovl_channel& c=vlists.v[at];name=c.name;
+            mark=vlists.current[0]&&!std::strcmp(c.id,vlists.current);
+            if(mark)std::snprintf(when,sizeof when,"In call");
+            else if(vpend[0]&&!std::strcmp(c.id,vpend))std::snprintf(when,sizeof when,"Joining\xe2\x80\xa6");
+            else if(c.limit)std::snprintf(when,sizeof when,"%d/%d",c.users,c.limit);
+            else if(c.users)std::snprintf(when,sizeof when,"%d",c.users);
+            std::snprintf(text,sizeof text,"%s",c.who[0]?c.who:"No one here");
+            art(b,r.avatar,"headphones");
+        }else if(vmode==1){
+            const ovl_guild& g=vlists.g[at];name=g.name;
+            mark=!std::strcmp(g.id,vlists.guild);
+            if(mark)std::snprintf(when,sizeof when,"Shown");
+            if(g.in_voice)std::snprintf(text,sizeof text,"%d in voice",g.in_voice);
+            else std::snprintf(text,sizeof text,"No one in voice");
+            art(b,r.avatar,"hash_icon");
+        }else{
+            const ovl_friend& f=vlists.f[at];name=f.name;
+            mark=vlists.current[0]&&!std::strcmp(f.channel,vlists.current);
+            if(mark)std::snprintf(when,sizeof when,"In call");
+            else if(vpend[0]&&!std::strcmp(f.channel,vpend))std::snprintf(when,sizeof when,"Joining\xe2\x80\xa6");
+            std::snprintf(text,sizeof text,"%s",f.where);
+            set_key_avatar(b,r.avatar,f.avatar);
+        }
+        art(b,r.bg,mark?"msg_row_me":"msg_row");
+        b.set_text(r.name,name);b.set_text(r.time,when);b.set_text(r.text,text);
+    }
+    b.set_rect(men_focus,{kRowX,kChatY+kChatStep*(vsel[vmode]-top),kRowW,kChatH});
+    return count;
+}
+
 // The rows' texts and pictures for the open tab; returns where the panel's content ends (0: neither tab).
 float render_pages(Builder& b){
     const bool shown=open&&!settings;
@@ -974,9 +1196,11 @@ float render_pages(Builder& b){
     const bool chat_on=shown&&page==1,men_on=shown&&page==2,wait=chat_on&&loading();
     const bool rows_chat=chat_on&&!wait&&chat.kind!='-'&&chat.n>0;
     const bool rows_men=men_on&&chat.nmen>0;
+    const bool voice_on=shown&&page==3,vwait=voice_on&&voice_loading();
+    const bool rows_voice=voice_on&&!vwait&&vcount()>0;
     float end=0;
-    // Chat's header and input row.
-    show(b,head_icon,chat_on);show(b,head_title,chat_on);show(b,head_sub,chat_on);
+    // Chat's (and Voice's) header, Chat's input row.
+    show(b,head_icon,chat_on||voice_on);show(b,head_title,chat_on||voice_on);show(b,head_sub,chat_on||voice_on);
     const bool input=chat_on&&chat_ready();
     show(b,in_field,input);show(b,in_text,input);show(b,in_kb,input);
     if(chat_on){
@@ -1002,9 +1226,10 @@ float render_pages(Builder& b){
         b.set_text(in_text,hint);
         end=chat.kind=='-'&&!wait?kHeadY+64+40:kInputY+kInputH;
     }
+    if(voice_on)voice_head(b,vwait);
     // The shared rows.
     int shown_rows=0;
-    if(rows_chat||rows_men)layout_rows(b,rows_chat?1:2);
+    if(rows_chat||rows_men||rows_voice)layout_rows(b,rows_men?2:1); // Voice: Chat's geometry
     if(rows_chat){
         const int first=chat.n-kMsgRows-scroll>0?chat.n-kMsgRows-scroll:0;
         shown_rows=chat.n-first<kMsgRows?chat.n-first:kMsgRows;
@@ -1030,22 +1255,27 @@ float render_pages(Builder& b){
         const int at=men_sel-men_top;
         b.set_rect(men_focus,{kRowX,kMenY+kMenStep*at,kRowW,kMenH});
         end=kMenY+kMenStep*(shown_rows-1)+kMenH;
+    }else if(rows_voice){
+        shown_rows=voice_rows(b);
+        end=kChatY+kChatStep*(shown_rows-1)+kChatH;
     }
     for(int i=0;i<kMsgRows;i++){
         MsgRow& r=mrow[i];
-        const bool on=i<shown_rows&&(rows_chat||rows_men);
+        const bool on=i<shown_rows&&(rows_chat||rows_men||rows_voice);
         show(b,r.bg,on);show(b,r.avatar,on);show(b,r.name,on);show(b,r.time,on);show(b,r.text,on);
         show(b,r.chip,on&&rows_chat&&row_mine[i]);show(b,r.loc,on&&rows_men);
     }
-    show(b,men_focus,rows_men);
+    show(b,men_focus,rows_men||rows_voice); // the Voice tab's cursor too
     // The empty states.
-    const char* none=wait?"Loading\xe2\x80\xa6":(chat_on&&chat.kind!='-'&&!chat.n)?"No messages yet":(men_on&&!chat.nmen)?"No mentions":nullptr;
+    const char* none=wait||vwait?"Loading\xe2\x80\xa6":(chat_on&&chat.kind!='-'&&!chat.n)?"No messages yet":(men_on&&!chat.nmen)?"No mentions":
+                     voice_on&&!rows_voice?(vmode==0?"No voice channels":vmode==1?"No servers":"No friends in a call"):nullptr;
     show(b,empty_text,none!=nullptr);
     if(none){
         b.set_text(empty_text,none);
-        const float y=chat_on?kChatY+kChatStep*1:kMenY+20;
+        const float y=chat_on||voice_on?kChatY+kChatStep*1:kMenY+20;
         b.set_rect(empty_text,{kRowX,y,kRowW,44});}
     if(men_on&&!chat.nmen)end=kMenY+110;
+    if(voice_on&&!rows_voice)end=kChatY+kChatStep+44+30;
     if(reveal){ // the new page is laid out (and the panel sized for it); it shows next frame
         void* const heads[]={head_icon,head_title,head_sub,in_field,in_text,in_kb,men_focus,empty_text};
         for(void* w:heads)show(b,w,false);
@@ -1113,6 +1343,59 @@ void place_live(Builder& b){
     b.set_rect(live_count,layout.count);
     if(live_mic)b.set_rect(live_mic,layout.mic);
 }
+
+// The call page's focus: the tiles (0..kTiles-1), then the people shown with a stream or a camera
+// (top to bottom). Without any, the cycle is the four tiles as before.
+int media_rows(int* rows){
+    if(st.state!='c'&&st.state!='j')return 0;
+    int n=0;
+    for(int i=0;i<st.count&&i<kRows;i++)if(st.people[i].live||st.people[i].cam){if(rows)rows[n]=i;++n;}
+    return n;
+}
+int focused_row(){
+    if(focus<kTiles)return -1;
+    int rows[kRows];const int n=media_rows(rows);
+    return focus-kTiles<n?rows[focus-kTiles]:-1;
+}
+const char* focused_media_user(){const int r=focused_row();return r>=0?st.people[r].id:nullptr;}
+bool overlay_video_on(){return st.set[kOverlayVideo]==1;}
+
+// "Watch in app": nothing plays here. A short note in the row, and an overlay.log line.
+void render(Builder& b);
+void watch_in_app(int r,Builder& b){
+    const Person& p=st.people[r];
+    std::snprintf(watch_user,sizeof watch_user,"%s",p.id);
+    watch_until=b.now_ms()+kWatchMs;if(!watch_until)watch_until=1;
+    char line[160];
+    std::snprintf(line,sizeof line,"WATCH in app: user=%s live=%d cam=%d overlay_video=%d (hint shown, nothing played)",
+                  p.id,p.live?1:0,p.cam?1:0,overlay_video_on()?1:0);
+    b.log(line);
+    render(b);
+}
+
+// The status strip: shown while the panel is closed, in a call muted or deafened (persistent), or
+// for 5 s after a change (status_flash). Hidden with the panel open and when the core is gone.
+void render_status(Builder& b){
+    const bool in_call=st.state=='c'||st.state=='j';
+    const bool muted=in_call&&(st.me=='m'||st.me=='d');
+    const std::uint64_t now=b.now_ms();
+    if(status_until&&now>=status_until)status_until=0;
+    const bool note=status_until!=0;
+    const bool on=!open&&st.state!='x'&&(note||muted);
+    if(on){
+        const char* icon=note?status_art:st.me=='d'?"headphones_off":"mic_off";
+        const bool bad=!std::strcmp(icon,"mic_off")||!std::strcmp(icon,"headphones_off")||!std::strcmp(icon,"leave");
+        art(b,status_icon,icon);
+        b.set_tint(status_icon,bad?kLeaveInk:kOnline);
+        b.set_text(status_text,note?status_note:st.me=='d'?"Deafened":"Muted");}
+    show(b,status_bg,on);show(b,status_icon,on);show(b,status_text,on);
+}
+void status_flash(Builder& b,const char* text,const char* icon){
+    std::snprintf(status_note,sizeof status_note,"%s",text);status_art=icon;
+    status_until=b.now_ms()+kStatusMs;if(!status_until)status_until=1;
+}
+const char* mic_word(char me){return me=='d'?"Deafened":me=='m'?"Muted":"Mic on";}
+const char* mic_art(char me){return me=='d'?"headphones_off":me=='m'?"mic_off":"mic";}
 
 void render(Builder& b){
     const bool in_call=st.state=='c'||st.state=='j';
@@ -1204,7 +1487,29 @@ void render(Builder& b){
         const bool on=call_page&&used;
         show(b,row_bg[i],on);show(b,row_avatar[i],on);show(b,row_name[i],on);
         show(b,row_icon[i],on);show(b,row_ring[i],on&&st.people[i].flag=='t');
+        const char* badge=used?media_badge(st.people[i]):"";
+        b.set_text(row_badge[i],badge);
+        show(b,row_badge[i],on&&badge[0]);
     }
+    // Media status: the focused person's ring, the watch note (in place of the badge), the frame.
+    if(focus>=kTiles+media_rows(nullptr))focus=0; // that person left or stopped
+    const int fr=call_page?focused_row():-1;
+    if(fr>=0)b.set_rect(row_focus,{kRowX-6,kRowY+kRowStep*fr-6,kRowW+12,kRowH+12});
+    show(b,row_focus,fr>=0);
+    const bool note=fr>=0&&watch_until&&b.now_ms()<watch_until&&!std::strcmp(watch_user,st.people[fr].id);
+    if(note){
+        b.set_rect(watch_note,{kRowX+150,kRowY+kRowStep*fr+88,kRowW-150-20,34});
+        show(b,row_badge[fr],false);}
+    show(b,watch_note,note);
+    const bool frame_on=fr>=0&&!kb&&overlay_video_on()&&fpoll.state==Frame::fresh&&!std::strcmp(fpoll.user,st.people[fr].id);
+    if(frame_on){
+        if(fpoll.mtime!=frame_shown){ // a newer frame: clear first, the same path again does nothing
+            char p[160];
+            if(frame_path(fpoll.user,p,sizeof p)){b.set_image(frame_img,"");b.set_image(frame_img,p);}
+            frame_shown=fpoll.mtime;}
+        b.set_rect(frame_img,{kFrameX,kRowY+kRowStep*fr,kFrameW,kFrameH});}
+    else frame_shown=-1;
+    show(b,frame_img,frame_on);
     const bool muted=st.me=='m'||st.me=='d';
     art(b,tile_icon[0],muted?"mic_off":"mic");
     b.set_tint(tile_icon[0],muted?kLeaveInk:kOnline);
@@ -1219,11 +1524,17 @@ void render(Builder& b){
     const float pages_end=render_pages(b);
     if(settings)place(b,0,settings_end());
     else if(page>0)place(b,0,pages_end);
-    else if(in_call)place(b,tiles_top,tiles_top+kTileH);
+    else if(in_call){
+        place(b,tiles_top,tiles_top+kTileH);
+        if(fr>=0){ // "Watch in app" is wider than "Select": Close and Settings move right
+            const float hy=tiles_top+kTileH+32+28;
+            b.set_rect(hint_text[0],{1392,hy+5,140,40});
+            b.set_rect(hint_icon[1],{1545,hy+1,37,37});b.set_rect(hint_text[1],{1590,hy+5,66,40});
+            b.set_rect(hint_icon[2],{1668,hy+5,78,28});b.set_rect(hint_text[2],{1754,hy+5,86,40});}}
     else place(b,0,kDockY+130);
     const bool tiles_on=call_page&&in_call;
     for(int i=0;i<kTiles;i++){show(b,tile[i],tiles_on);show(b,tile_icon[i],tiles_on);show(b,tile_label[i],tiles_on);}
-    show(b,tile_sub,tiles_on);show(b,tile_focus,tiles_on);
+    show(b,tile_sub,tiles_on);show(b,tile_focus,tiles_on&&focus<kTiles);
     show(b,dock,open);show(b,dock_mid,open);show(b,dock_end,open);show(b,title,open&&(settings||page==0));show(b,clock,call_page&&in_call&&st.timer[0]);show(b,timer,call_page&&in_call);
     show(b,rule,open);
 
@@ -1231,20 +1542,22 @@ void render(Builder& b){
 
     // Hints: Cross, Circle and Options (Chat and Mentions: the action, L1/R1, Close); their words follow the page.
     const bool lists=!settings&&page>0;
-    b.set_text(hint_text[0],settings?"Select":page==2?"Open":page==1?"Type":"Select");
+    b.set_text(hint_text[0],settings?"Select":page==3?(vmode==1?"Show":"Join"):page==2?"Open":page==1?"Type":fr>=0?"Watch in app":"Select");
     art(b,hint_icon[0],!settings&&page==1?"glyph_triangle":"glyph_cross");
     b.set_text(hint_text[1],settings&&!expanded?"Back":"Close");
     const bool help_hint=settings&&!settings_help&&!expanded&&!recording&&selected_help();
     b.set_text(hint_text[2],help_hint?"Help":lists?"Tabs":"Settings");
     art(b,hint_icon[2],help_hint?"glyph_triangle":lists?"chip_l1r1":"chip_options");
 
-    b.set_text(hint_text[3],in_call?"Call chat":"Back");
-    const bool act=settings?!settings_help:page==0||(page==1?chat_ready():chat.nmen>0);
-    const bool hints[4]={act,true,!settings||help_hint,!settings&&page==1&&chat.focus[0]&&!kb}; // another chat than the default
+    b.set_text(hint_text[3],!settings&&page==3?kVoiceModeNames[(vmode+1)%kVoiceModes]:in_call?"Call chat":"Back");
+    const bool act=settings?!settings_help:page==0||(page==1?chat_ready():page==3?vcount()>0&&!voice_loading():chat.nmen>0);
+    const bool hints[4]={act,true,!settings||help_hint,
+        !settings&&!kb&&((page==1&&chat.focus[0])||page==3)}; // another chat than the default; Voice's next list
     for(int i=0;i<4;i++){
         const bool on=open&&hints[i];
         show(b,hint_icon[i],on);show(b,hint_text[i],on);}
     render_kb(b);
+    render_status(b);
 }
 
 }  // namespace
@@ -1252,6 +1565,8 @@ void render(Builder& b){
 void reset(){
     st=State{};chat.n=chat.nmen=chat.unseen=0;chat.kind='-';chat.chan[0]=chat.title[0]=chat.sub[0]=chat.icon[0]=chat.focus[0]=0;
     page=scroll=men_sel=men_top=0;men_id[0]=last_focus[0]=pend_chan[0]=0;pend_until=0;reveal=0;pill_x=-1;slide_t=99;
+    std::memset(&vlists,0,sizeof vlists);lists_ok=false;vmode=0;vpend[0]=gpend[0]=0;vpend_until=gpend_until=0;
+    for(int m=0;m<kVoiceModes;m++){vsel[m]=vtop[m]=0;vsel_id[m][0]=0;}
     tabs_bg=tab_on=tab_badge=tab_count=head_icon=head_title=head_sub=men_focus=in_field=in_text=in_kb=empty_text=nullptr;
     for(void*& w:page_word)w=nullptr;
     for(MsgRow& r:mrow)r=MsgRow{};
@@ -1277,10 +1592,14 @@ void reset(){
     for(void*& w:live_count_probes)w=nullptr;
     live_time_len=live_count_len=live_probe_wait=0;live_time_w=live_count_w=0;
     live_cached_corner=-1;live_cached_width=-1;live_background_ready=false;live_image_path[0]=0;
-    for(int i=0;i<kRows;i++)row_bg[i]=row_avatar[i]=row_ring[i]=row_name[i]=row_icon[i]=nullptr;
+    for(int i=0;i<kRows;i++)row_bg[i]=row_avatar[i]=row_ring[i]=row_name[i]=row_icon[i]=row_badge[i]=nullptr;
+    row_focus=watch_note=frame_img=nullptr;watch_until=0;watch_user[0]=0;fpoll=FramePoll{};frame_shown=-1;
+    frame_stat=real_frame_stat;frame_wall=real_wall_s;
     for(int i=0;i<kTiles;i++)tile[i]=tile_icon[i]=tile_label[i]=nullptr;
     for(int i=0;i<4;i++)hint_icon[i]=hint_text[i]=nullptr;
     for(int i=0;i<kTalkRows;i++)talk_avatar[i]=talk_ring[i]=talk_name[i]=talk_bars[i]=nullptr;
+    status_bg=status_icon=status_text=nullptr;status_until=0;status_note[0]=0;status_art="mic";status_seen=false;
+    last_call_state='-';last_me='o';
 }
 
 bool build(Builder& b){
@@ -1374,10 +1693,16 @@ bool build(Builder& b){
         if(talk_bars[i])b.set_tint(talk_bars[i],kCoral);
     }
 
+    // The status strip (render_status): mic state and call changes while the panel is closed.
+    status_bg=image(b,{kStatusX,kStatusY,kStatusW,kStatusH},"setting_row");
+    status_icon=image(b,{kStatusX+16,kStatusY+10,30,30},"mic_off");
+    status_text=label(b,{kStatusX+58,kStatusY+5,kStatusW-58-16,40},22,3,kWhite);
+    if(status_text)b.set_text_valign(status_text,2);
+
     // The tabs, Chat and Mentions (placed in render_pages).
     tabs_bg=image(b,{kRowX,kStripY,kRowW,kStripH},"tabs_bg");
     tab_on=image(b,at,"tab_on");
-    for(int i=0;i<kPages;i++)page_word[i]=label(b,at,24,3,kDim,1,kPageNames[i]);
+    for(int i=0;i<kPages;i++)page_word[i]=label(b,at,21,3,kDim,1,kPageNames[i]);
     tab_badge=image(b,at,"badge_dot");
     tab_count=label(b,at,18,1,kWhite,1);
     head_icon=image(b,at,"hash_icon");
@@ -1398,6 +1723,13 @@ bool build(Builder& b){
     if(in_kb)b.set_tint(in_kb,kDim);
     empty_text=label(b,at,26,3,kDim,1);
 
+    // Call media status (render): badges under the names, the focused person's ring, the watch
+    // note, and the experimental still frame (left of the panel). 7 widgets.
+    for(int i=0;i<kRows;i++)row_badge[i]=label(b,{kRowX+150,kRowY+kRowStep*i+88,200,34},19,1,kCoral);
+    row_focus=image(b,at,"men_focus");
+    watch_note=label(b,at,19,3,kText,0,"Open Discord to watch");
+    frame_img=b.add_image({kFrameX,kRowY,kFrameW,kFrameH},"");
+
     // The keyboard, on top of everything (placed in render_kb).
     kb_field=image(b,{kKbX,kKbFieldY,kKbW,kKbFieldH},"kb_field");
     kb_input=label(b,{kKbX+28,kKbFieldY+14,kKbW-56,46},30,3,kWhite);
@@ -1411,7 +1743,7 @@ bool build(Builder& b){
     for(void* w:row_name)if(!w)return false;
     for(void* w:tile_label)if(!w)return false;
     for(void* w:talk_name)if(!w)return false;
-    if(!kb_input||!head_title||!in_text||!empty_text||!tab_count)return false;
+    if(!kb_input||!head_title||!in_text||!empty_text||!tab_count||!status_text)return false;
     for(const MsgRow& r:mrow)if(!r.name||!r.time||!r.text||!r.loc)return false;
     for(void* w:page_word)if(!w)return false;
     for(void* w:combo_note)if(!w)return false;
@@ -1436,6 +1768,14 @@ void send_audio(Builder& b){
     b.send(command);audio_pick.next=frame_now+30;
 }
 
+// A slider's next value: by one, or on its grid (Discord volume: 5 %).
+int stepped(int s,int change){
+    const int v=st.set[s],step=kSettings[s].step;
+    if(step<=1)return v+change;
+    if(kSettings[s].min==0&&kSettings[s].max==100&&step==5)return ovl_volume_step(v,change); // src/overlay_lists.h
+    return change>0?(v/step+1)*step:((v+step-1)/step-1)*step;
+}
+
 void apply(int s,int v,Builder& b){
     const Setting& set=kSettings[s];
     v=v<set.min?set.min:v>set.max?set.max:v;
@@ -1446,6 +1786,7 @@ void apply(int s,int v,Builder& b){
     b.send(command);
     if(s==5)b.set_hold((v+3)*100);
     if(s==kOpenMode||s==kOpenCombo)b.set_open(st.set[kOpenMode],std::uint32_t(st.set[kOpenCombo]));
+    if(s==kMuteChord)b.set_mute_chord(kMuteMasks[v]);
 }
 
 // Typing. ponytail: no caret blink, no key repeat.
@@ -1564,7 +1905,7 @@ void settings_pad(std::uint32_t down,Builder& b){
     if(move&&n)row=((row+move)%n+n)%n;
     if(s>=0&&change){
         const Kind k=kind_of(s);
-        if(k==Kind::slider||k==Kind::stepper)apply(s,st.set[s]+change,b);}
+        if(k==Kind::slider||k==Kind::stepper)apply(s,stepped(s,change),b);}
     if(down&kCross){
         if(s==kSetButtons){
             recording=true;recorder=ButtonRecorder{};combo_status="";
@@ -1584,6 +1925,14 @@ void settings_pad(std::uint32_t down,Builder& b){
 }  // namespace
 
 void on_gesture(Gesture gesture,Builder& b){
+    if(gesture==Gesture::Mute){ // the mute chord, panel closed: toggle the mic, never open the panel
+        if(open||recording||record_release||st.state=='x')return;
+        if(st.state!='c'&&st.state!='j'){status_flash(b,"Not in a call","mic_off");render_status(b);return;}
+        b.send("mute");
+        // What the core will answer ("mute" unmutes a muted or deafened mic); its line confirms it.
+        status_flash(b,st.me=='o'?"Muted":"Mic on",st.me=='o'?"mic_off":"mic");
+        render_status(b);
+        return;}
     if(gesture==Gesture::ForcedClose){
         recording=record_release=false;recorder=ButtonRecorder{};
         combo_save=recorded_combo=0;combo_next=combo_deadline=0;combo_status="";
@@ -1604,6 +1953,7 @@ void set_page(int to,Builder& b){
     if(to!=page){reveal=2;pill_from=pill_x<0?pill_target():pill_x;slide_t=0;}
     page=to;
     if(page==2&&chat.unseen>0){chat.unseen=0;b.send("seen");}
+    if(page==3&&!lists_ok)b.send("lists"); // the core writes lists.bin on change: ask once when none came
     render(b);
 }
 
@@ -1642,6 +1992,34 @@ void men_pad(std::uint32_t down,Builder& b){
         set_page(1,b);}
 }
 
+// Voice: Square cycles channels / servers / friends; up/down select; Cross joins that channel (or that
+// friend's call), or on Servers shows that server's channels. The core does the leave and the join and
+// goes back to the call we were in when the new one fails (overlay.log says why).
+void voice_pad(std::uint32_t down,Builder& b){
+    if(down&kSquare){vmode=(vmode+1)%kVoiceModes;render(b);return;}
+    const int n=vcount();int& sel=vsel[vmode];
+    const int move=((down&kDown)?1:0)-((down&kUp)?1:0);
+    if(move&&n){
+        const int to=sel+move<0?0:sel+move>=n?n-1:sel+move;
+        if(to!=sel){sel=to;std::snprintf(vsel_id[vmode],sizeof vsel_id[vmode],"%s",vid(vmode,sel));render(b);}}
+    if(!(down&kCross)||!n||sel>=n||voice_loading())return;
+    char command[64];
+    if(vmode==1){
+        const ovl_guild& g=vlists.g[sel];
+        if(std::snprintf(command,sizeof command,"guild %s",g.id)>=48)return; // cmd.bin holds 47
+        b.send(command);
+        std::snprintf(gpend,sizeof gpend,"%s",g.id);gpend_until=frame_now+kGuildFrames;
+        vmode=0;vsel[0]=vtop[0]=0;vsel_id[0][0]=0;
+        render(b);return;}
+    const char* guild=vmode==0?vlists.guild:vlists.f[sel].guild;
+    const char* chan=vmode==0?vlists.v[sel].id:vlists.f[sel].channel;
+    if(!chan[0]||(vlists.current[0]&&!std::strcmp(chan,vlists.current)))return; // already in it
+    if(std::snprintf(command,sizeof command,"join %s %s",guild[0]?guild:"0",chan)>=48)return; // cmd.bin holds 47
+    b.send(command);
+    std::snprintf(vpend,sizeof vpend,"%s",chan);vpend_until=frame_now+kJoinFrames;
+    render(b);
+}
+
 void on_pad(std::uint32_t down,float lx,float ly,Builder& b){
     if(!open||recording||record_release||combo_save)return;
     const bool repeated=down&kPadRepeat;down&=~kPadRepeat; // the engine's repeat of a held button
@@ -1655,11 +2033,16 @@ void on_pad(std::uint32_t down,float lx,float ly,Builder& b){
         if(repeated)return;}
     if(page==1){chat_pad(down,b);return;}
     if(page==2){men_pad(down,b);return;}
+    if(page==3){voice_pad(down,b);return;}
     const int dir=lx<-kStickMove?-1:lx>kStickMove?1:0;
     const int step=(dir&&dir!=stick?dir:0)+((down&(kRight|kDown))?1:0)-((down&(kLeft|kUp))?1:0);
     if(dir||(lx>-kStickRest&&lx<kStickRest))stick=dir;
-    if(step){focus=((focus+step)%kTiles+kTiles)%kTiles;render(b);}
-    if((down&kCross)&&(st.state=='c'||st.state=='j'))b.send(kCommands[focus]);
+    const int cycle=kTiles+media_rows(nullptr); // the tiles, then the people streaming or on camera
+    if(step){focus=((focus+step)%cycle+cycle)%cycle;render(b);}
+    if((down&kCross)&&(st.state=='c'||st.state=='j')){
+        const int r=focused_row();
+        if(r>=0)watch_in_app(r,b);           // status only: never plays anything here
+        else if(focus<kTiles)b.send(kCommands[focus]);}
 }
 
 // The core is gone (state x): close an open panel so the game gets its pad back.
@@ -1700,6 +2083,18 @@ void on_text(const char* line,Builder& b){
     if(row>=rows_in(kTabs[tab])){row=rows_in(kTabs[tab])-1;expanded=false;}
     if(st.set[5]!=hold)b.set_hold((st.set[5]+3)*100);
     b.set_open(st.set[kOpenMode],std::uint32_t(st.set[kOpenCombo]));
+    {const int m=st.set[kMuteChord];b.set_mute_chord(m>=0&&m<int(sizeof kMuteMasks/sizeof*kMuteMasks)?kMuteMasks[m]:0);}
+    // The status strip: a call joined or left, or the mic changed (here, the app, the DualSense mute button).
+    if(st.state!='x'){
+        const bool was_in=last_call_state=='c'||last_call_state=='j',in=st.state=='c'||st.state=='j';
+        if(status_seen){
+            char text[72];
+            if(in&&st.state!=last_call_state){
+                std::snprintf(text,sizeof text,"%s%s",st.state=='c'?"In call: ":"Joining ",st.call[0]?st.call:"voice");
+                status_flash(b,text,mic_art(st.me));}
+            else if(!in&&was_in)status_flash(b,"Left the call","leave");
+            else if(in&&st.me!=last_me)status_flash(b,mic_word(st.me),mic_art(st.me));}
+        status_seen=true;last_call_state=st.state;last_me=st.me;}
     if(st.state=='x')go_inert(b);
     if(st.state!='c'&&st.state!='j'&&!kb_channel[0])kb=false; // the draft stays
     overlay::hook_diag::stage(overlay::hook_diag::text_feed,5); // widget updates
@@ -1735,6 +2130,27 @@ void on_chat(const char* feed,Builder& b){
     overlay::hook_diag::stage(overlay::hook_diag::chat_feed,6); // widget updates returned
 }
 
+// A new lists feed (lists.bin): the selections stay on the same channel, server or friend.
+void on_lists(const char* feed,Builder& b){
+    overlay::hook_diag::stage(overlay::hook_diag::lists_feed,3); // lists parse
+    if(!ovl_lists_decode(feed,&vlists))return;
+    lists_ok=true;
+    overlay::hook_diag::stage(overlay::hook_diag::lists_feed,4); // parsed; reconcile selection
+    for(int m=0;m<kVoiceModes;m++){
+        int found=-1;
+        for(int i=0;vsel_id[m][0]&&i<vcount(m);i++)if(!std::strcmp(vid(m,i),vsel_id[m])){found=i;break;}
+        if(found>=0)vsel[m]=found;
+        else if(vsel_id[m][0]){vsel[m]=0;vtop[m]=0;vsel_id[m][0]=0;} // it went: back to the top
+        if(vsel[m]>=vcount(m))vsel[m]=vcount(m)>0?vcount(m)-1:0;
+    }
+    if(gpend[0]&&!std::strcmp(vlists.guild,gpend))gpend[0]=0; // the server asked for shows
+    // The join's outcome: in that channel, or failed (the header says why; the core went back).
+    if(vpend[0]&&((vlists.current[0]&&!std::strcmp(vlists.current,vpend))||!std::strncmp(vlists.status,"error:",6)))vpend[0]=0;
+    overlay::hook_diag::stage(overlay::hook_diag::lists_feed,5); // widget updates
+    if(open&&page==3)render(b);
+    overlay::hook_diag::stage(overlay::hook_diag::lists_feed,6); // widget updates returned
+}
+
 void on_tick(std::uint64_t frame,Builder& b){
     frame_now=frame;
     if(recording){
@@ -1757,7 +2173,7 @@ void on_tick(std::uint64_t frame,Builder& b){
     if(open&&slide_t<kSlide){ // the tab highlight slides to its tab
         const float t=float(++slide_t)/kSlide,e=1-(1-t)*(1-t);
         pill_x=pill_from+(pill_target()-pill_from)*e;
-        b.set_rect(tab_on,{pill_x,kStripY+4,167,56});}
+        b.set_rect(tab_on,{pill_x,kStripY+4,kTabOnW,56});}
     if(reveal&&open&&!--reveal)render(b); // the content, laid out by now
     if(live_probe_wait&&!open&&st.state!='x'&&st.live[0]&&!--live_probe_wait){
         float tw=0,cw=0;
@@ -1774,8 +2190,15 @@ void on_tick(std::uint64_t frame,Builder& b){
         const float w=b.text_width(timer_probe);
         if(w>0){timer_w=w;place_timer(b);}}
     if(pend_chan[0]&&frame_now>=pend_until){pend_chan[0]=0;if(open)render(b);} // the chat never came: what the core shows
+    if(vpend[0]&&frame_now>=vpend_until){vpend[0]=0;if(open&&page==3)render(b);} // the join's outcome never came
+    if(gpend[0]&&frame_now>=gpend_until){gpend[0]=0;if(open&&page==3)render(b);} // the server never came: what the core shows
     if(kb&&open&&kb_bar){ // the caret blinks (0.5 s on, 0.5 s off) while no key is pressed
         if(++kb_blink>=30&&kb_blink%30==0)show(b,kb_bar,(kb_blink/30)%2==0);}
+    if(status_until&&b.now_ms()>=status_until)render_status(b); // the 5 s note ends
+    if(watch_until&&b.now_ms()>=watch_until){watch_until=0;watch_user[0]=0;if(open)render(b);} // the note ends
+    { // experimental still frames: only with the pref on and a person with media focused (else no file access)
+        const bool want=open&&!settings&&page==0&&!kb&&overlay_video_on();
+        if(poll_frame(fpoll,want,want?focused_media_user():nullptr,b.now_ms())&&open)render(b);}
     if(st.state!='x'&&frame_now-alive_at>kStaleFrames){ // no beat: as if the core quit
         st.state='x';
         go_inert(b);

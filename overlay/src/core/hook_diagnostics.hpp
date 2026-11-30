@@ -11,8 +11,8 @@ namespace overlay::hook_diag {
 // An escaped managed exception can leave in>out permanently; a hang freezes both in/out, so compare deltas between 5 s lines.
 static_assert(std::atomic<std::uint64_t>::is_always_lock_free);
 static_assert(std::atomic<unsigned>::is_always_lock_free);
-enum Id : unsigned { upd, pad, share, add_panel, add_label, set_text, set_visible, set_color, screen_w, screen_h, set_capture, send, add_image, set_image, set_tint, set_text_style, set_rect, set_hold, send_text, text_width, set_text_valign, set_open, set_recording, held_buttons, now_ms, build, text_feed, chat_feed, tick, gesture, app_pad, Count };
-inline constexpr const char* names[Count]={"upd","pad","share","add_panel","add_label","set_text","set_visible","set_color","screen_w","screen_h","set_capture","send","add_image","set_image","set_tint","set_text_style","set_rect","set_hold","send_text","text_width","set_text_valign","set_open","set_recording","held_buttons","now_ms","build","text_feed","chat_feed","tick","gesture","app_pad"};
+enum Id : unsigned { upd, pad, share, add_panel, add_label, set_text, set_visible, set_color, screen_w, screen_h, set_capture, send, add_image, set_image, set_tint, set_text_style, set_rect, set_hold, send_text, text_width, set_text_valign, set_open, set_recording, held_buttons, now_ms, build, text_feed, chat_feed, tick, gesture, app_pad, set_mute_chord, lists_feed, Count };
+inline constexpr const char* names[Count]={"upd","pad","share","add_panel","add_label","set_text","set_visible","set_color","screen_w","screen_h","set_capture","send","add_image","set_image","set_tint","set_text_style","set_rect","set_hold","send_text","text_width","set_text_valign","set_open","set_recording","held_buttons","now_ms","build","text_feed","chat_feed","tick","gesture","app_pad","set_mute_chord","lists_feed"};
 struct Counters {
     std::atomic<std::uint64_t> in{0},out{0};
     std::atomic<unsigned> stage{0};

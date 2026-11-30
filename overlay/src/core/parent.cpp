@@ -109,7 +109,16 @@ static int run(){
     for(unsigned i=0;i<FunctionCount;i++){
         if(probe&&i<RunningBigApp)continue; // never resolve Mono for the lab
         std::uint64_t address_value=0;
-        if(i>=RelayThreadCreate&&i<FunctionCount){
+        if(i==ClassVtable||i==FieldStaticGetValue){
+            // Optional Mono reads (protocol 14): ShellUI's own controller focus on 13.60.
+            if(!probe&&mono){address_value=kernel_dynlib_dlsym(r.pid,mono,symbols[i]);
+                if(!address(address_value)){char nid[12]{};if(nid_encode(symbols[i],nid))address_value=kernel_dynlib_resolve(r.pid,mono,nid);}}
+            r.functions[i]=address(address_value)?address_value:0;
+            if(!probe)note("FOCUS %s address=0x%llx%s",symbols[i],(unsigned long long)r.functions[i],
+                r.functions[i]?"":" MISSING: the panel holds the game with sceLncUtilSetControllerFocus only");
+            continue;
+        }
+        if(i>=RelayThreadCreate&&i<=RelayError){
             if(r.mode!=Mode::Service)continue;
             // libkernel handles used by the vendored injector's pt_resolve.
             const std::uint32_t handles[]={0x1U,0x2001U};

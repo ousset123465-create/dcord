@@ -61,10 +61,18 @@ bool set_open(void*,int mode,std::uint32_t combo){configured_mask=oui::open_butt
 bool set_recording(void*,bool on){recorder_active=on;return true;}
 std::uint32_t held_buttons(void*){return fake_held;}
 std::uint64_t clock_ms(void*){return fake_now;}
+std::uint32_t mute_chord_mask=0xffffffffu;
+bool set_mute_chord(void*,std::uint32_t m){mute_chord_mask=m;return true;}
 float sw(void*){return 1920;}
 float sh(void*){return 1080;}
+char logged[256]="";int logs=0;
+bool log_line(void*,const char* t){std::snprintf(logged,sizeof logged,"%s",t);++logs;return true;}
 const oui::Builder::Vt vt{add_panel,add_label,set_text,set_visible,set_color,sw,sh,set_capture,send,
-                          add_image,set_image,set_tint,set_style,set_rect,set_hold,send_text,text_width,set_valign,set_open,set_recording,held_buttons,clock_ms};
+                          add_image,set_image,set_tint,set_style,set_rect,set_hold,send_text,text_width,set_valign,set_open,set_recording,held_buttons,clock_ms,set_mute_chord,log_line};
+// The experimental frame poll against a fake file system and wall clock.
+bool fake_frame_exists=false;long long fake_frame_mtime=0,fake_wall=1'800'000'000;unsigned fake_stats=0;char fake_stat_path[200]="";
+bool fake_stat(const char* p,long long& m){++fake_stats;std::snprintf(fake_stat_path,sizeof fake_stat_path,"%s",p);if(!fake_frame_exists)return false;m=fake_frame_mtime;return true;}
+long long fake_wall_s(){return fake_wall;}
 
 Widget* w(void* p){return static_cast<Widget*>(p);}
 bool shows(const char* text){
@@ -179,7 +187,7 @@ int main(){
         FILE* f=std::fopen(path,"wb");assert(f);std::fputs("sentinel",f);assert(std::fclose(f)==0);};
     reset();
     assert(build(b));
-    assert(used==209&&used<=224);
+    assert(used==220&&used<=224); // 209 + the status strip (3) + the Voice tab's label (1) + call media status (7)
     for(int i=0;i<used;i++)assert(!widgets[i].visible); // nothing before the core says anything
 
     // In a call, only talkers appear: no call title, self row, header or hints.
@@ -239,14 +247,30 @@ int main(){
     on_text("3|c|o|1||0|Raid Night|1:00|720p|0.5.5.1.0.3.1.1.1.0.0.1.1|1~68:A5~68:A5^AirPods;00:1B^Buds|11~11_ab~Mira~-",b);
     on_gesture(oui::Gesture::Chord,b);on_pad(kOptionsButton,0,0,b);
     assert(settings&&tab==0&&shows("Microphone volume")&&shows("Call volume"));
-    assert(shows("Headset volume")&&shows("Input")&&shows("Output")&&w(slider_knob[2])->visible);
+    assert(shows("Discord volume")&&shows("100%")&&shows("Input")&&shows("Output")&&w(slider_knob[2])->visible);
+    assert(!shows("Headset volume")); // on the Headset tab now (the Voice tab holds six rows)
     const char* tabs[]={"Voice","Go Live","Overlay","Alerts","Headset"};
-    const int voice_rows[]={1,2,kHeadsetVolume,kInput,kOutput};
+    const int voice_rows[]={1,2,kDiscordVolume,kInput,kOutput};
     const int overlay_rows[]={kOpenMode,kSetButtons,5,3,kCardCorner,kPillCorner};
     for(int i=0;i<kTabCount;i++)assert(!std::strcmp(kTabs[i].name,tabs[i]));
     for(int i=0;i<5;i++)assert(kTabs[0].rows[i]==voice_rows[i]);
     for(int i=0;i<6;i++)assert(kTabs[2].rows[i]==overlay_rows[i]);
-    assert(rows_in(kTabs[4])==1&&setting_at(kTabs[4],0)==kCallMode);
+    assert(rows_in(kTabs[4])==2&&setting_at(kTabs[4],0)==kHeadsetVolume&&setting_at(kTabs[4],1)==kCallMode);
+    assert(!std::strcmp(kSettings[kDiscordVolume].key,"discord_volume")&&kSettings[kDiscordVolume].step==5);
+    assert(setting_help_text("discord_volume")!=nullptr); // src/settings_help.h has it
+    // Discord volume: 0..100 %, 5 % a press, from wherever it is; never past the ends.
+    {sent[0]=0;row=2;render(b);
+     on_pad(kLeft,0,0,b);assert(!std::strcmp(sent,"set discord_volume 95")&&shows("95%"));
+     on_pad(kLeft,0,0,b);assert(!std::strcmp(sent,"set discord_volume 90")&&st.set[kDiscordVolume]==90);
+     on_pad(kRight,0,0,b);assert(!std::strcmp(sent,"set discord_volume 95"));
+     on_text("3|c|o|1||0|Raid Night|1:00|720p|0.5.5.1.0.3.1.1.1.0.0.1.1.10.0.0.1.37|1~68:A5~68:A5^AirPods;00:1B^Buds|11~11_ab~Mira~-",b);
+     for(Pending& p:pending)p=Pending{}; // the core's 37 stands (not a value the panel sent)
+     on_text("3|c|o|1||0|Raid Night|1:00|720p|0.5.5.1.0.3.1.1.1.0.0.1.1.10.0.0.1.37|1~68:A5~68:A5^AirPods;00:1B^Buds|11~11_ab~Mira~x",b);
+     assert(st.set[kDiscordVolume]==37&&shows("37%"));
+     on_pad(kRight,0,0,b);assert(!std::strcmp(sent,"set discord_volume 40"));
+     st.set[kDiscordVolume]=100;on_pad(kRight,0,0,b);assert(st.set[kDiscordVolume]==100); // the top: nothing sent
+     st.set[kDiscordVolume]=0;sent[0]=0;on_pad(kLeft,0,0,b);assert(!sent[0]&&st.set[kDiscordVolume]==0);
+     st.set[kDiscordVolume]=100;for(Pending& p:pending)p=Pending{};row=0;render(b);}
     for(const auto& set:kSettings)assert(std::strcmp(set.key,"golive_method")&&std::strcmp(set.key,"controller_audio"));
     assert(setting_help_text(nullptr)==nullptr&&setting_help_text("absent")==nullptr);
     char wrapped_help[20][512]={},joined_help[2048]={};
@@ -318,7 +342,8 @@ int main(){
     on_pad(kR1,0,0,b);assert(tab==3&&shows("Notifications while gaming"));
     assert(w(set_toggle[0])->visible);on_pad(kCross,0,0,b);
     assert(!std::strcmp(sent,"set notify_dm 0"));on_pad(kCross,0,0,b);
-    on_pad(kR1,0,0,b);assert(tab==4&&shows("Bluetooth call mode")&&!shows("Bluetooth"));
+    on_pad(kR1,0,0,b);assert(tab==4&&shows("Bluetooth call mode")&&!shows("Bluetooth")&&shows("Headset volume"));
+    on_pad(kDown,0,0,b);assert(row==1);
     on_pad(kCross,0,0,b);assert(expanded&&shows("Low latency"));
     on_pad(kDown,0,0,b);on_pad(kCross,0,0,b);assert(!std::strcmp(sent,"set bt_handsfree 1"));
     on_pad(kR1,0,0,b);assert(tab==0&&shows("Microphone volume"));
@@ -534,12 +559,13 @@ int main(){
                           "N\t903\t557\tSpeedrun Lab \xc2\xb7 #routes\t11_ab\tSam\t1h\tcheck this skip\n"
                           "N\t904\t558\tCo-op Club \xc2\xb7 #general\t\tNova\t3h\tgg last night\n"
                           "N\t905\t559\tCo-op Club \xc2\xb7 #general\t\tMiro\t5h\tolder one\n";
-    auto strip_on=[&]{return w(tabs_bg)->visible&&w(page_word[0])->visible&&w(page_word[1])->visible&&w(page_word[2])->visible;};
+    auto strip_on=[&]{return w(tabs_bg)->visible&&w(page_word[0])->visible&&w(page_word[1])->visible&&w(page_word[2])->visible&&w(page_word[3])->visible;};
     chat_feed(kHead,kConvo);
     // The tab strip is on the panel (not on the settings); the card and a closed panel show none of it.
     assert(!strip_on()&&!w(head_title)->visible);
     on_gesture(oui::Gesture::Chord,b);
-    assert(strip_on()&&page==0&&shows("Call")&&shows("Chat")&&shows("Mentions")&&w(tab_on)->r.x==1347+3);
+    assert(strip_on()&&page==0&&shows("Call")&&shows("Chat")&&shows("Mentions")&&shows("Voice")&&w(tab_on)->r.x==1347+3);
+    assert(w(tab_on)->r.w==kSegW-6&&w(page_word[3])->r.x==1347+3*kSegW&&w(page_word[3])->r.x+w(page_word[3])->r.w<=kRowX+kRowW+0.01f);
     // The timer: a fixed box as wide as its format's widest text (probe measured two frames on),
     // right-aligned, ending at the cards' edge; the seconds change nothing; both on one baseline.
     assert(w(title)->valign==1&&w(timer)->valign==1&&w(timer)->r.y==kTitleY+12&&w(title)->r.y==kTitleY);
@@ -560,18 +586,20 @@ int main(){
     {const float ry=w(rule)->r.y,mh=w(dock_mid)->r.h; // the panel is already the new page's size
      for(int i=0;i<kSlide;i++)on_tick(++frame,b);assert(w(rule)->r.y==ry&&w(dock_mid)->r.h==mh&&w(head_title)->visible);
      on_pad(0x400,0,0,b);for(int i=0;i<kSlide;i++)on_tick(++frame,b);on_pad(0x800,0,0,b);assert(!w(head_title)->visible);}
-    on_tick(++frame,b);assert(!w(head_title)->visible&&w(tab_on)->r.x>1347+3&&w(tab_on)->r.x<1347+3+173);
+    on_tick(++frame,b);assert(!w(head_title)->visible&&w(tab_on)->r.x>1347+3&&w(tab_on)->r.x<1347+3+kSegW);
     on_tick(++frame,b);assert(w(head_title)->visible);
-    for(int i=0;i<6;i++)on_tick(++frame,b);assert(w(tab_on)->r.x==1347+3+173);
+    for(int i=0;i<6;i++)on_tick(++frame,b);assert(w(tab_on)->r.x==1347+3+kSegW);
     on_pad(0x400,0,0,b);on_pad(0x800,0,0,b);assert(page==1&&!w(head_title)->visible); // fast: the last one shows
-    for(int i=0;i<kSlide;i++)on_tick(++frame,b);assert(w(head_title)->visible&&w(tab_on)->r.x==1347+3+173);
+    for(int i=0;i<kSlide;i++)on_tick(++frame,b);assert(w(head_title)->visible&&w(tab_on)->r.x==1347+3+kSegW);
     on_pad(0x400,0,0,b);for(int i=0;i<kSlide;i++)on_tick(++frame,b);assert(page==0&&w(tile[0])->visible);
     assert(!w(head_title)->visible&&!w(mrow[0].bg)->visible&&w(tile[0])->visible&&shows("Raid Night"));
     // L1/R1 switch (wrapping); a held button's repeats do not.
-    padx(0x800);assert(page==1&&w(tab_on)->r.x==1347+3+173&&w(head_title)->visible&&!w(tile[0])->visible&&!w(row_bg[0])->visible);
-    step(40);padx(0x800);assert(page==2&&w(tab_on)->r.x==1347+3+346);
+    padx(0x800);assert(page==1&&w(tab_on)->r.x==1347+3+kSegW&&w(head_title)->visible&&!w(tile[0])->visible&&!w(row_bg[0])->visible);
+    step(40);padx(0x800);assert(page==2&&w(tab_on)->r.x==1347+3+2*kSegW);
+    step(40);padx(0x800);assert(page==3&&w(tab_on)->r.x==1347+3+3*kSegW); // Voice, the fourth
     step(40);padx(0x800);assert(page==0&&w(tile[0])->visible);
-    step(40);padx(0x400);assert(page==2); // L1 from Call wraps to Mentions
+    step(40);padx(0x400);assert(page==3); // L1 from Call wraps to Voice
+    step(40);padx(0x400);assert(page==2);
     step(40);padx(0x400);assert(page==1);
     step(40);padx(0x400);step(0);assert(page==0);
     // Held R1: the press switches once; the engine's repeats (kPadRepeat) do not.
@@ -579,6 +607,7 @@ int main(){
     for(int i=0;i<8;i++){step(4);padx(0x800|kPadRepeat);}
     assert(page==1);
     padx(0x800);assert(page==2); // quick new presses always switch (no gate)
+    padx(0x800);assert(page==3);
     padx(0x800);assert(page==0);
     padx(0x8|kPadRepeat);assert(page==0&&focus==1);padx(0x2);assert(focus==0); // repeats still move the focus
     // Not while the settings are open: L1/R1 are the settings' tabs there.
@@ -705,7 +734,7 @@ int main(){
     chat_feed("H\td\t777\tTheo\tDirect message\t14_ef\t0\t902\n",("M\t900\t\tTheo\t5:00 PM\t0\tfirst\nM\t901\t\tYou\t5:01 PM\t0\tmine\nM\t902\t\tTheo\t5:02 PM\t1\tcan you stream it later?\nM\t903\t\tTheo\t5:03 PM\t0\tafter\n"+men2).c_str());
     assert(scroll==0);
     // Back to Mentions and open a channel one whose messages are many: the mentioned one is third of four.
-    step(40);padx(0x400);assert(page==0);step(40);padx(0x400);assert(page==2);
+    step(40);padx(0x400);assert(page==0);step(40);padx(0x400);assert(page==3);step(40);padx(0x400);assert(page==2);
     assert(men_sel==2);
     {std::string many="";for(int i=1;i<=20;i++){char one[96];std::snprintf(one,sizeof one,"M\t%d\t\tP%d\t5:%02d PM\t0\tmessage %d\n",100+i,i,i,i);many+=one;}
      sent[0]=0;padx(0x2);assert(men_sel==1);padx(0x80);assert(!std::strcmp(sent,"chat 555 901")&&pend_chan[0]);
@@ -715,12 +744,12 @@ int main(){
      padx(0x2);assert(scroll==10);
      chat_feed("H\tc\t555\t#raid-night\tNight Shift\t\t0\t110\n",(many+men2).c_str());assert(scroll==10);} // the same focus does not pull it back
     // Open chat with the Chat tab not answering: after a few seconds it shows what the core has.
-    step(40);padx(0x400);step(40);padx(0x400);assert(page==2);padx(0x80);assert(pend_chan[0]&&page==1);
+    step(40);padx(0x400);step(40);padx(0x400);step(40);padx(0x400);assert(page==2);padx(0x80);assert(pend_chan[0]&&page==1);
     chat_feed("H\tc\t556\t#other\tSomewhere\t\t0\t\n",men2.c_str()); // the core still has another chat
     assert(!std::strcmp(w(empty_text)->text,"Loading\xe2\x80\xa6")&&!std::strcmp(w(head_title)->text,"#raid-night"));
     step(60*4+1);assert(!pend_chan[0]&&!std::strcmp(w(empty_text)->text,"No messages yet")&&!std::strcmp(w(head_title)->text,"#other"));
     // An oversized command is not sent (cmd.bin holds 47 bytes).
-    padx(0x400);step(40);padx(0x400);
+    padx(0x400);step(40);padx(0x400);step(40);padx(0x400);
     chat_feed("H\tc\t555\t#raid-night\tNight Shift\t\t0\t\n","N\t12345678901234567890123\t12345678901234567890123\tX\t\tA\t1m\tt\n");
     sent[0]=0;padx(0x80);assert(!sent[0]&&page==2);
     // No mentions.
@@ -757,6 +786,98 @@ int main(){
      on_chat(wide.c_str(),b);step(40);padx(0x800);assert(page==2);step(40);padx(0x400);}
     on_chat("H\t-\t\t\t\t\t0\t\n",b);
 
+    // The Voice tab (lists.bin): the server's voice channels, the servers, the friends in a call.
+    {on_text(kCall,b);
+     if(!open)on_gesture(oui::Gesture::Chord,b);
+     sent[0]=0;
+     while(page!=3){step(40);padx(0x800);}
+     assert(!lists_ok&&!std::strcmp(sent,"lists")); // nothing came yet: asked for once
+     assert(w(empty_text)->visible&&!std::strcmp(w(empty_text)->text,"Loading\xe2\x80\xa6")&&!w(hint_icon[0])->visible);
+     sent[0]=0;padx(kCross);assert(!sent[0]); // nothing to join while loading
+     const std::string kLists=std::string("L\t1\t1\t111\t222\tok\n")+
+         "V\t222\t2\t10\t64000\tGeneral\tMira, Theo\n"
+         "V\t223\t0\t0\t64000\tRaid night\t\n"
+         "V\t224\t1\t0\t64000\tAFK\tSam\n"
+         "V\t225\t0\t5\t64000\tStream room\t\n"
+         "V\t226\t3\t0\t96000\tOverflow\tA, B, C\n"
+         "G\t111\t\t3\tNight Shift\n"
+         "G\t112\t\t0\tCo-op Club\n"
+         "F\t900\t111\t222\t900_ab\tMira\tNight Shift \xc2\xb7 General\n"
+         "F\t901\t0\t777\t\tTheo\tDirect call\n";
+     auto lists_feed=[&](const std::string& f){on_lists(f.c_str(),b);};
+     lists_feed(kLists);
+     assert(lists_ok&&vlists.nv==5&&vlists.ng==2&&vlists.nf==2&&page==3&&vmode==0);
+     // The header names the server; four rows, the first one is ours (the coral row), the cursor on it.
+     assert(shows("Night Shift")&&shows("Voice channels")&&w(head_icon)->visible&&ends(w(head_icon)->path,"headphones.png"));
+     assert(shows("General")&&shows("Mira, Theo")&&shows("In call")&&shows("Raid night")&&shows("No one here")&&shows("Stream room"));
+     assert(!shows("Overflow")&&ends(w(mrow[0].bg)->path,"msg_row_me.png")&&ends(w(mrow[1].bg)->path,"msg_row.png"));
+     assert(!std::strcmp(w(mrow[2].time)->text,"1")&&!std::strcmp(w(mrow[3].time)->text,"0/5")); // people, people/limit
+     assert(w(men_focus)->visible&&w(men_focus)->r.y==kChatY&&w(men_focus)->r.h==kChatH&&!w(mrow[0].chip)->visible&&!w(in_field)->visible);
+     for(int i=0;i<kMsgRows;i++)assert(w(mrow[i].bg)->visible&&w(mrow[i].avatar)->visible&&!w(mrow[i].loc)->visible);
+     // Hints: Join, Close, Tabs, and Square's next list.
+     assert(w(hint_icon[0])->visible&&!std::strcmp(w(hint_text[0])->text,"Join")&&w(hint_icon[3])->visible&&!std::strcmp(w(hint_text[3])->text,"Servers"));
+     // Cross on the channel we are in: nothing to do.
+     sent[0]=0;padx(kCross);assert(!sent[0]);
+     // Down past the fourth row scrolls: the window follows the cursor.
+     padx(kDown);padx(kDown);padx(kDown);padx(kDown);padx(kDown); // the last stays the last
+     assert(vsel[0]==4&&vtop[0]==1&&shows("Overflow")&&shows("A, B, C")&&!shows("General")&&w(men_focus)->r.y==kChatY+kChatStep*3);
+     // Join: the core gets "join <guild> <channel>"; the row says Joining until the feed has us there.
+     padx(kCross);assert(!std::strcmp(sent,"join 111 226")&&!std::strcmp(vpend,"226")&&shows("Joining\xe2\x80\xa6"));
+     std::string moved=kLists;moved.replace(moved.find("\t222\tok"),7,"\t226\tok");
+     lists_feed(moved);assert(!vpend[0]&&vsel[0]==4&&!std::strcmp(w(mrow[3].time)->text,"In call"));
+     // A failure: the core went back; the header says why, the selection stays put (kept by id).
+     padx(kUp);padx(kUp);padx(kUp);assert(vsel[0]==1&&vtop[0]==1);
+     padx(kCross);assert(!std::strcmp(sent,"join 111 223")&&!std::strcmp(vpend,"223"));
+     std::string failed=moved;failed.replace(failed.find("\tok\n"),4,"\terror:This channel is full.\n");
+     failed.replace(failed.find("V\t223"),std::string("V\t223\t0\t0\t64000\tRaid night\t\n").size(),""); // and the room list changed
+     failed+="V\t223\t0\t0\t64000\tRaid night\t\n"; // now last
+     lists_feed(failed);
+     assert(!vpend[0]&&shows("Couldn't join: This channel is full.")&&vsel[0]==4&&!std::strcmp(vsel_id[0],"223"));
+     lists_feed(moved);assert(vsel[0]==1&&shows("Voice channels")); // back where it was; the error passed
+     // A join that never answers ends after 30 s: the row shows the core's view again.
+     padx(kDown);padx(kCross);assert(!std::strcmp(sent,"join 111 224")&&vpend[0]);
+     for(int i=0;i<6;i++)step(60*5+1); // the core beats meanwhile (a 30 s gap would be a dead core)
+     assert(!vpend[0]&&!shows("Joining\xe2\x80\xa6"));
+     // Servers: Square, the shown one marked; Cross shows another server's channels.
+     padx(kSquare);assert(vmode==1);assert(shows("Servers"));assert(shows("Co-op Club"));assert(shows("Shown"));assert(shows("3 in voice"));assert(shows("No one in voice"));
+     assert(!std::strcmp(w(hint_text[0])->text,"Show")&&!std::strcmp(w(hint_text[3])->text,"Friends")&&ends(w(mrow[0].avatar)->path,"hash_icon.png"));
+     padx(kDown);sent[0]=0;padx(kCross);
+     assert(!std::strcmp(sent,"guild 112")&&vmode==0&&vsel[0]==0&&!std::strcmp(gpend,"112"));
+     assert(!std::strcmp(w(empty_text)->text,"Loading\xe2\x80\xa6")&&w(empty_text)->visible&&shows("Co-op Club"));
+     lists_feed(std::string("L\t1\t2\t112\t226\tok\nV\t300\t0\t0\t64000\tLobby\t\nG\t111\t\t3\tNight Shift\nG\t112\t\t0\tCo-op Club\n"));
+     assert(!gpend[0]&&shows("Co-op Club")&&shows("Lobby")&&!shows("General")&&!w(empty_text)->visible);
+     sent[0]=0;padx(kCross);assert(!std::strcmp(sent,"join 112 300"));
+     // A server that never comes: after a few seconds, what the core shows.
+     padx(kSquare);assert(vsel[1]==1);padx(kUp);padx(kCross);assert(!std::strcmp(sent,"guild 111")&&gpend[0]); // the selection was kept
+     step(60*4+1);assert(!gpend[0]&&shows("Lobby"));
+     // Friends in a call: avatar, where; Cross joins their channel, a DM call with guild 0.
+     lists_feed(kLists);vpend[0]=0;
+     padx(kSquare);padx(kSquare);assert(vmode==2&&shows("Friends in a call")&&shows("2 friends")&&shows("Mira")&&shows("Direct call"));
+     assert(ends(w(mrow[0].avatar)->path,"/av/900_ab.png")&&ends(w(mrow[1].avatar)->path,"avatar_none.png")&&shows("Night Shift \xc2\xb7 General"));
+     sent[0]=0;padx(kCross);assert(!sent[0]); // Mira is in our call
+     padx(kDown);padx(kCross);assert(!std::strcmp(sent,"join 0 777"));
+     padx(kSquare);assert(vmode==0&&!std::strcmp(w(hint_text[3])->text,"Servers"));
+     // No friends, no channels: the empty states.
+     lists_feed("L\t1\t3\t111\t\tok\n");
+     assert(w(empty_text)->visible&&!std::strcmp(w(empty_text)->text,"No voice channels")&&!w(men_focus)->visible&&!w(hint_icon[0])->visible);
+     assert(shows("Joining\xe2\x80\xa6")); // the friend's call asked for above has not answered yet
+     vpend[0]=0;
+     padx(kSquare);padx(kSquare);assert(vmode==2&&!std::strcmp(w(empty_text)->text,"No friends in a call")&&shows("0 friends"));
+     padx(kSquare);
+     // cmd.bin holds 47 characters: a join that would not fit is not sent.
+     lists_feed("L\t1\t4\t12345678901234567890123\t\tok\nV\t12345678901234567890123\t0\t0\t0\tLong\t\n");
+     sent[0]=0;padx(kCross);assert(!sent[0]&&!vpend[0]);
+     // Not a lists feed, or a damaged one: nothing changes, nothing breaks.
+     lists_feed(kLists);
+     on_lists(nullptr,b);on_lists("",b);on_lists("H\tc\t5\n",b);on_lists("L\t2\t9\t1\t\tok\n",b);on_lists("L",b);
+     assert(vlists.nv==5&&vlists.rev==1);
+     on_lists("L\t1\t9\t111\t\tok\nV\nV\t\nG\t\t\t\t\nF\t1\t0\t\t\t\t\nV\t5\tx\ty\tz\tOdd\t\n",b);
+     assert(vlists.nv==1&&vlists.v[0].users==0&&vlists.ng==0&&vlists.nf==0&&shows("Odd"));
+     // L1/R1 leave it like any tab: the call page has none of its rows.
+     step(40);padx(0x800);assert(page==0&&w(tile[0])->visible&&!w(mrow[0].bg)->visible&&!w(men_focus)->visible&&!shows("Odd"));
+     sent[0]=0;step(40);padx(0x400);assert(page==3&&shows("Odd")&&!sent[0]); // lists came: not asked again
+     step(40);padx(0x400);step(40);padx(0x400);assert(page==1);} // on Chat, as the next part expects
+
     // The core quits: everything closes, the keyboard too, wherever it was.
     on_text(kCall,b);
     chat_feed(kHead,kConvo);
@@ -768,7 +889,7 @@ int main(){
     // Not beating for ten seconds: inert too, from the Mentions tab.
     on_text(kCall,b);
     chat_feed(kHead,kMentions);
-    on_gesture(oui::Gesture::Chord,b);assert(page==0);step(40);padx(0x400);assert(page==2&&w(men_focus)->visible);
+    on_gesture(oui::Gesture::Chord,b);assert(page==0);step(40);padx(0x400);assert(page==3);step(40);padx(0x400);assert(page==2&&w(men_focus)->visible);
     on_tick(frame+1000,b);
     assert(!capturing&&!w(dock)->visible&&!strip_on()&&!w(men_focus)->visible&&!w(mrow[0].bg)->visible);
     on_text(kCall,b);
@@ -964,6 +1085,127 @@ int main(){
     // Core disappearance always releases game capture, even during recording.
     fake_held=kCross;on_pad(kCross,0,0,b);assert(recording);
     on_text("3|x|o|0||0|||||0~~|",b);assert(!recording&&!recorder_active&&!capturing);
+
+    // ---- call media status (docs/OVERLAY-VIDEO-STATUS.md) ----------------------------------------
+    // Unit: the people flags. flags[0] as before; L Go Live, C camera, any order, unknown skipped.
+    {
+        MediaFlags f=decode_person_flags("t");assert(f.base=='t'&&!f.live&&!f.cam);
+        f=decode_person_flags("mLC");assert(f.base=='m'&&f.live&&f.cam);
+        f=decode_person_flags("-C");assert(f.base=='-'&&!f.live&&f.cam);
+        f=decode_person_flags("dXL");assert(f.base=='d'&&f.live&&!f.cam);
+        f=decode_person_flags("");assert(f.base=='-'&&!f.live&&!f.cam);
+        f=decode_person_flags(nullptr);assert(f.base=='-');
+        const char bases[]={'t','m','d','-'};
+        for(char base:bases)for(int l=0;l<2;l++)for(int c=0;c<2;c++){
+            char out[4];const int n=encode_person_flags(base,l,c,out,sizeof out);
+            assert(n==1+l+c&&int(std::strlen(out))==n);
+            const MediaFlags g=decode_person_flags(out);
+            assert(g.base==base&&g.live==bool(l)&&g.cam==bool(c));}
+        char small[3];assert(encode_person_flags('t',true,true,small,sizeof small)==0);
+        char out[4];encode_person_flags('x',false,false,out,sizeof out);assert(!std::strcmp(out,"-"));
+        // Wire cost: at most two bytes a person; eight people (the core's cap) at most 16 bytes.
+        char none[4],both[4];encode_person_flags('t',false,false,none,4);encode_person_flags('t',true,true,both,4);
+        assert(std::strlen(both)-std::strlen(none)==2);
+        // The core line: an old one-character flag means no media; the new markers parse.
+        State s;
+        assert(parse("3|c|o|1||0|Call||720p||1~~|11~~Mira~t,12~~Kenji~-",s)&&s.count==2);
+        assert(s.people[0].flag=='t'&&!s.people[0].live&&!s.people[0].cam&&!s.people[1].live);
+        assert(parse("3|c|o|1||0|Call||720p||1~~|11~~Mira~tL,12~~Kenji~-C,13~~Ana~mLC,14~~Theo~",s)&&s.count==4);
+        assert(s.people[0].flag=='t'&&s.people[0].live&&!s.people[0].cam);
+        assert(s.people[1].flag=='-'&&!s.people[1].live&&s.people[1].cam);
+        assert(s.people[2].flag=='m'&&s.people[2].live&&s.people[2].cam);
+        assert(s.people[3].flag=='-'&&!s.people[3].live&&!s.people[3].cam);
+        assert(!std::strcmp(media_badge(s.people[0]),"LIVE")&&!std::strcmp(media_badge(s.people[1]),"CAM")&&
+               !std::strcmp(media_badge(s.people[2]),"LIVE \xc2\xb7 CAM")&&!media_badge(s.people[3])[0]);
+        assert(s.set[kOverlayVideo]==0); // the pref's default: off
+        assert(parse("3|c|o|1||0|Call||720p|0.5.5.1.0.3.1.1.1.0.0.1.1.10.0.0.0.100.1|1~~|",s)&&s.set[kOverlayVideo]==1);
+    }
+    // Unit: the frame's path, staleness and the 1 Hz poll (no file access while off).
+    {
+        char p[160];
+        assert(frame_path("11",p,sizeof p)&&!std::strcmp(p,"/user/data/dcord/overlay/video-11.png"));
+        assert(!frame_path("",p,sizeof p)&&!frame_path("../x",p,sizeof p)&&!frame_path("12a",p,sizeof p)&&!frame_path(nullptr,p,sizeof p));
+        assert(!frame_path("123456789012345678901234",p,sizeof p)); // 24 digits: not an id of ours
+        assert(classify_frame(false,0,100)==Frame::missing);
+        assert(classify_frame(true,100,100)==Frame::fresh&&classify_frame(true,97,100)==Frame::fresh);
+        assert(classify_frame(true,96,100)==Frame::stale);   // older than 3 s
+        assert(classify_frame(true,103,100)==Frame::fresh&&classify_frame(true,104,100)==Frame::stale); // clock skew bound
+        frame_stat=fake_stat;frame_wall=fake_wall_s;fake_stats=0;fake_frame_exists=false;
+        FramePoll fp;
+        for(int i=0;i<50;i++)assert(!poll_frame(fp,false,"11",1000+std::uint64_t(i)*1000)); // off: never looks
+        assert(fake_stats==0&&fp.state==Frame::off&&fp.stats==0);
+        for(int i=0;i<50;i++)poll_frame(fp,true,nullptr,1000);
+        assert(fake_stats==0); // nobody focused: never looks
+        assert(poll_frame(fp,true,"11",5000)&&fake_stats==1&&fp.state==Frame::missing);
+        assert(!std::strcmp(fake_stat_path,"/user/data/dcord/overlay/video-11.png"));
+        fake_frame_exists=true;fake_frame_mtime=fake_wall;
+        assert(!poll_frame(fp,true,"11",5999)&&fake_stats==1); // throttled: one stat a second
+        assert(poll_frame(fp,true,"11",6000)&&fake_stats==2&&fp.state==Frame::fresh&&fp.mtime==fake_wall);
+        assert(!poll_frame(fp,true,"11",7000)&&fake_stats==3); // same frame: nothing to redraw
+        fake_wall+=1;fake_frame_mtime=fake_wall;
+        assert(poll_frame(fp,true,"11",8000)&&fp.mtime==fake_wall); // a newer frame
+        fake_wall+=4; // the writer stopped: older than 3 s
+        assert(poll_frame(fp,true,"11",9000)&&fp.state==Frame::stale&&fp.mtime==-1);
+        assert(poll_frame(fp,true,"12",9100)&&fp.state==Frame::missing&&fake_stats==5); // another person: status until its poll
+        assert(poll_frame(fp,false,"12",9200)&&fp.state==Frame::off&&fake_stats==5);    // off again: no look
+        frame_stat=real_frame_stat;frame_wall=real_wall_s;
+    }
+    // The panel: LIVE / CAM badges, the focus reaching those people, "Watch in app" (a hint and a log
+    // line, never a command), and the experimental frame only with the pref on and a fresh file.
+    {
+        reset();used=0;fake_held=0;assert(build(b));
+        assert(used==220&&used<=224);
+        frame_stat=fake_stat;frame_wall=fake_wall_s;fake_stats=0;fake_frame_exists=false;fake_wall=1'800'000'000;
+        std::uint64_t fr_no=10;
+        const char* call="3|c|o|1||0|Raid|1:00|720p|0.5.5.1.0.3.1.1.1.0.0.1.1|1~~|11~~Mira~tL,12~~Kenji~-C,13~~Ana~m";
+        on_tick(fr_no,b);on_text(call,b);
+        on_gesture(oui::Gesture::Chord,b);assert(open&&page==0&&focus==0);
+        assert(w(row_badge[0])->visible&&!std::strcmp(w(row_badge[0])->text,"LIVE"));
+        assert(w(row_badge[1])->visible&&!std::strcmp(w(row_badge[1])->text,"CAM"));
+        assert(!w(row_badge[2])->visible&&w(row_icon[2])->visible&&ends(w(row_icon[2])->path,"mic_off.png")); // the mute mark as before
+        assert(shows("Select")&&!shows("Watch in app")&&!w(row_focus)->visible&&w(tile_focus)->visible);
+        for(int i=0;i<4;i++)on_pad(kRight,0,0,b);
+        assert(focus==4&&focused_row()==0&&shows("Watch in app")&&w(row_focus)->visible&&!w(tile_focus)->visible);
+        sent[0]=0;logs=0;
+        on_pad(kCross,0,0,b);
+        assert(!sent[0]); // nothing goes to the core: no command, nothing played
+        assert(logs==1&&std::strstr(logged,"WATCH in app: user=11 live=1 cam=0 overlay_video=0"));
+        assert(shows("Open Discord to watch")&&!w(row_badge[0])->visible);
+        fake_now+=kWatchMs;on_tick(++fr_no,b);
+        assert(!shows("Open Discord to watch")&&w(row_badge[0])->visible);
+        on_pad(kRight,0,0,b);assert(focus==5&&focused_row()==1&&shows("Watch in app"));
+        on_pad(kCross,0,0,b);assert(std::strstr(logged,"user=12 live=0 cam=1")&&!sent[0]);
+        // Pref off (default): focused on a camera for a while, the frame file is never looked at.
+        for(int i=0;i<10;i++){fake_now+=1000;on_tick(++fr_no,b);}
+        assert(fake_stats==0&&!w(frame_img)->visible);
+        on_pad(kRight,0,0,b);assert(focus==0&&shows("Select")); // past the last person: the Mute tile
+        on_pad(kCross,0,0,b);assert(!std::strcmp(sent,"mute"));
+        on_pad(kLeft,0,0,b);assert(focus==5); // and back the other way
+        // Pref on: a fresh frame shows left of the panel; stale or missing falls back to the badge.
+        const char* call_video="3|c|o|1||0|Raid|1:00|720p|0.5.5.1.0.3.1.1.1.0.0.1.1.10.0.0.0.100.1|1~~|11~~Mira~tL,12~~Kenji~-C,13~~Ana~m";
+        on_text(call_video,b);assert(overlay_video_on()&&focus==5);
+        fake_now+=1000;on_tick(++fr_no,b);
+        assert(fake_stats==1&&!w(frame_img)->visible&&w(row_badge[1])->visible); // missing: status only
+        fake_frame_exists=true;fake_frame_mtime=fake_wall;
+        fake_now+=500;on_tick(++fr_no,b);assert(fake_stats==1); // throttled
+        fake_now+=500;on_tick(++fr_no,b);assert(fake_stats==2);
+        assert(w(frame_img)->visible&&!std::strcmp(w(frame_img)->path,"/user/data/dcord/overlay/video-12.png"));
+        assert(w(frame_img)->r.w==kFrameW&&w(frame_img)->r.h==kFrameH&&w(frame_img)->r.x+kFrameW<kDockX);
+        fake_wall+=4;fake_now+=1000;on_tick(++fr_no,b);
+        assert(fake_stats==3&&!w(frame_img)->visible&&w(row_badge[1])->visible); // stale: the badge again
+        // Kenji turns his camera off: the focus falls back to the tiles and nothing is polled.
+        on_text("3|c|o|1||0|Raid|1:00|720p|0.5.5.1.0.3.1.1.1.0.0.1.1.10.0.0.0.100.1|1~~|11~~Mira~tL,12~~Kenji~-,13~~Ana~m",b);
+        assert(focus==0&&!w(row_focus)->visible&&!w(row_badge[1])->visible);
+        const unsigned before=fake_stats;
+        for(int i=0;i<5;i++){fake_now+=1000;on_tick(++fr_no,b);}
+        assert(fake_stats==before&&!w(frame_img)->visible);
+        // An old core (one-character flags): the four tiles only, as before.
+        on_text("3|c|o|1||0|Raid|1:00|720p|0.5.5.1.0.3.1.1.1.0.0.1.1|1~~|11~~Mira~t,12~~Kenji~-",b);
+        for(int i=0;i<4;i++)on_pad(kRight,0,0,b);
+        assert(focus==0&&!w(row_badge[0])->visible&&!w(row_badge[1])->visible);
+        frame_stat=real_frame_stat;frame_wall=real_wall_s;
+        on_gesture(oui::Gesture::ForcedClose,b);
+    }
     // Bounded removal of this test's own flat temporary cache .
     DIR* dir=opendir(temp_dir);assert(dir);
     for(unsigned i=0;i<256;i++){

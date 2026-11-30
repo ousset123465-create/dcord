@@ -14,7 +14,7 @@ audio transport live in [the engine](../core/README.md).
 
 ## Callback contract
 
-The engine calls six UI callbacks on the console's UI thread:
+The engine calls seven UI callbacks on the console's UI thread:
 
 ```cpp
 namespace oui { namespace app {
@@ -22,6 +22,7 @@ bool build(Builder& b);
 void on_gesture(Gesture g, Builder& b);
 void on_text(const char* line, Builder& b);
 void on_chat(const char* feed, Builder& b);
+void on_lists(const char* feed, Builder& b);
 void on_pad(std::uint32_t down, float lx, float ly, Builder& b);
 void on_tick(std::uint64_t frame, Builder& b);
 }}
@@ -35,6 +36,7 @@ Keep per-frame `on_tick` work small. `reset()` is a separate host-test helper.
 
 `on_text` receives changed `text.bin` content from the core.
 `on_chat` receives the changed `chat.bin` feed, up to 16 KiB.
+`on_lists` receives the changed `lists.bin` feed (v1, `src/overlay_lists.h`), up to 12 KiB.
 `Builder::send` writes short actions to `cmd.bin` (one command at a time).
 `set_open` configures the opening mask; `set_recording` suppresses gestures while
 `held_buttons` and monotonic `now_ms` drive the two-second recorder. The recorder

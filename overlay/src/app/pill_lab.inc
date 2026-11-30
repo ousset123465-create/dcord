@@ -236,9 +236,10 @@ bool build(Builder& b){
     if(!background||!live_icon||!time_label||!eye||!count_label||!mic||!editor||!selection||!title||!range_label||!hint||!status_label)return false;
     b.set_hold(600);render(b,true);b.set_capture(true);return true;
 }
-void on_gesture(Gesture,Builder& b){captured=true;b.set_capture(true);render_editor(b);}
+void on_gesture(Gesture g,Builder& b){if(g==Gesture::Mute)return;captured=true;b.set_capture(true);render_editor(b);}
 void on_text(const char*,Builder&){}
 void on_chat(const char*,Builder&){}
+void on_lists(const char*,Builder&){}
 void on_pad(std::uint32_t down,float,float,Builder& b){
     if(!captured)return;
     const bool repeat=(down&kPadRepeat)!=0;
