@@ -15,6 +15,7 @@
 #include "core/input.hpp"
 #include "core/save_file.hpp"
 #include "core/settings.hpp"
+#include "core/startup_timing.hpp"
 #include "core/version.hpp"
 #include "app/art.hpp"
 #include "app/text_engine.hpp"
@@ -228,12 +229,14 @@ int main()
 {
     using namespace hui;
     sys::log("[HUI] entry");
+    StartupTiming startup(sys::monotonic_us()); // logged once, at the first presented frame
     sys::log("[HUI] storage dir=%d", save::ensure_directory(kDataRoot) ? 1 : 0);
     screens::EmojiPicker::set_store(std::string(kDataRoot) + "/emoji-recent.txt");
 
     // First, before anything that can fail: a half-updated folder must still start the core
     // that finishes the swap (or rolls it back).
     discord::ensure_core();
+    startup.mark("core-probe", sys::monotonic_us());
 
     // The display opens at the saved resolution (1080p if that fails).
     const Settings saved = app::Shell::load_settings(kDataRoot);
@@ -245,6 +248,7 @@ int main()
         sys::quit(); // ends this launch, so a broken build counts as a failed one
     }
 
+    startup.mark("display", sys::monotonic_us());
     gfx::Renderer renderer;
     gfx::Font regular;
     gfx::Font semibold;
@@ -264,10 +268,13 @@ int main()
         sys::log("[HUI] fatal: renderer init failed");
         sys::quit();
     }
+    startup.mark("renderer+baked-fonts", sys::monotonic_us());
     gfx::Shaper shaper;
     app::attach_text_engine(shaper, renderer, std::string(kAssets) + "/fonts",
                             {&regular, &semibold, &display_font, &mono, &pixel, &hand});
+    startup.mark("fallback-fonts", sys::monotonic_us());
     app::ArtSet art = app::load_art(renderer, std::string(kAssets) + "/art");
+    startup.mark("art", sys::monotonic_us());
     // The account comes from the core payload over loopback (discord::Client);
     // a sample account stands in only for the scripted tour run.
     discord::Snapshot snapshot;
@@ -289,6 +296,19 @@ int main()
         const auto found = remote_textures.find(url);
         if (found == remote_textures.end())
         {
+            // An avatar or icon a past launch fetched: decoded from disk now, so the first
+            // frame that asks for it already shows it. A new avatar is a new URL (its hash),
+            // so this never shows a stale one; anything not on disk is downloaded as before.
+            discord::Image cached;
+            if (client.cached_image(url, cached))
+            {
+                RemoteTexture t{{renderer.batch().create_texture(cached.w, cached.h, cached.rgba.data()), cached.w,
+                                 cached.h},
+                                now};
+                t.bytes = static_cast<std::size_t>(cached.w) * cached.h * 4;
+                texture_bytes += t.bytes;
+                return remote_textures.emplace(url, t).first->second.art;
+            }
             remote_textures.emplace(url, RemoteTexture{{}, now});
             client.want_image(url);
             return {};
@@ -331,6 +351,7 @@ int main()
         }
     };
 
+    startup.mark("client-setup", sys::monotonic_us());
     ps5::Pad pad;
     pad.open();
     InputTracker tracker;
@@ -371,6 +392,11 @@ int main()
         client.submit(r);
     };
     app::Shell shell(fonts, snapshot, art, submit, kDataRoot, renderer.glass_texture());
+    startup.mark("audio+sounds", sys::monotonic_us());
+    // Avatars and the people last seen, kept across launches (a crash and relaunch included).
+    const std::string avatar_dir = std::string(kDataRoot) + "/avatars";
+    if (save::ensure_directory(avatar_dir))
+        client.set_cache_dir(avatar_dir);
     client.start();
     const std::string version = read_content_version("/app0/sce_sys/param.json");
     shell.set_version(version);
@@ -637,6 +663,8 @@ int main()
         {
             sys::log("[HUI] first-swap ok shapes=%zu draws=%zu", renderer.last_instances(),
                      renderer.last_draw_calls());
+            startup.mark("shell+first-frame", presented);
+            sys::log("[HUI] %s", startup.summary(presented).c_str());
             const bool hidden = sys::hide_splash_screen();
             sys::log("[HUI] ready splash_hidden=%d", hidden ? 1 : 0);
             log_heap(frames);

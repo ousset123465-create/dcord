@@ -27,11 +27,12 @@ static void early_recovery()
     check({Reply::failed, Reply::refused}, 1, 200);
     check({Reply::state}, 0, 0);
     check({Reply::responding}, 0, 0);
-    check(std::vector<Reply>(76, Reply::quitting), 0, 15000);
-    check(std::vector<Reply>(76, Reply::failed), 0, 15000);
-    auto busy = std::vector<Reply>(76, Reply::responding);
+    // Pre-display cap is 4 s (startup-time change): 20 waits of 200 ms, then the 21st probe gives up.
+    check(std::vector<Reply>(21, Reply::quitting), 0, 4000);
+    check(std::vector<Reply>(21, Reply::failed), 0, 4000);
+    auto busy = std::vector<Reply>(21, Reply::responding);
     busy[0] = Reply::quitting;
-    check(busy, 0, 15000);
+    check(busy, 0, 4000);
 }
 
 int main()

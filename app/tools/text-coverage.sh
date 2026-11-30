@@ -5,7 +5,7 @@
 # usage: tools/text-coverage.sh [out.png]
 #
 # Needs HarfBuzz in .deps/src (make libs, or tools/build-deps.sh) and, for the
-# CJK sample, tools/fetch-cjk-font.sh. Exits non-zero if any glyph is missing.
+# CJK sample, tools/fetch-cjk-font.sh. Exits non-zero if any check fails.
 
 set -euo pipefail
 root=$(cd -- "$(dirname -- "${BASH_SOURCE[0]}")/.." && pwd)
@@ -21,4 +21,19 @@ mkdir -p "$build"
     -I"$root/src" -isystem "$hb" \
     "$root/tools/text-coverage/text_coverage.cpp" "$root/src/gfx/font.cpp" "$root/src/gfx/shaper.cpp" \
     "$build/truetype.o" "$build/harfbuzz.o" -o "$build/text_coverage"
-"$build/text_coverage" "$root/assets" "$@"
+# Never let a failed check pass silently: run without errexit, keep the log,
+# and fail on the program's status OR any "[FAIL]" line OR a missing "OK:" summary.
+log="$build/last-run.log"
+set +e
+"$build/text_coverage" "$root/assets" "$@" 2>&1 | tee "$log"
+status=${PIPESTATUS[0]}
+set -e
+fails=$(grep -c '^  \[FAIL\]' "$log" || true)
+echo
+echo "== text-coverage summary: exit=$status, FAIL lines=$fails =="
+echo "   PASS lines=$(grep -c '^  \[PASS\]' "$log" || true)  FAIL lines=$fails"
+if [[ $status -ne 0 || $fails -ne 0 ]] || ! grep -q '^OK: 0 failure(s)' "$log"; then
+    echo "text-coverage: FAILED" >&2
+    exit 1
+fi
+echo "text-coverage: OK"

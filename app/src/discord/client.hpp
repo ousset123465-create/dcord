@@ -12,6 +12,7 @@
 #include <atomic>
 #include <cstdint>
 #include <deque>
+#include <map>
 #include <mutex>
 #include <string>
 #include <vector>
@@ -57,6 +58,13 @@ class Client
     // Queues a CDN image (avatar, icon) for download; take_images hands back the results.
     void want_image(const std::string &url);
     std::vector<Image> take_images();
+    // The on-disk avatar cache (before start()): avatars and server icons fetched once are kept
+    // there as PNGs named by user id + avatar hash, and the people last seen (id, name, avatar
+    // URL) beside them, so a relaunch draws faces at once instead of blank placeholders.
+    void set_cache_dir(const std::string &dir);
+    // A cached avatar or icon for url, decoded now (false: none on disk). The UI thread calls it
+    // before the first paint of a picture; a miss goes through want_image as before.
+    bool cached_image(const std::string &url, Image &out) const;
     // Keys typed on the console's keyboard since the last call, oldest first.
     // Development: raises a notice as if a DM had arrived (the toast's path, from the PC).
     void test_notice(const std::string &text);
@@ -78,6 +86,9 @@ class Client
     void run_images();
     void run_events();
     void publish(); // marks the snapshot changed (lock held by caller)
+    // Fills names and avatars the tree lacks (people in voice the core has no user object for
+    // yet) from the people cache, and records what it has. Client thread.
+    void remember_people(Snapshot &s);
 
     const int port_;
     pthread_t thread_{};
@@ -123,6 +134,14 @@ class Client
     bool voice_known_ = false;   // /api/voice answered once: "not in a call" is the core's word
     bool prefetched_ = false; // recent conversations' history asked for once after sign-in
     std::atomic<bool> ready_{false}; // read by the image thread too
+    std::string cache_dir_; // set before start(), read-only after: "" no disk cache
+    struct Person
+    {
+        std::string name, avatar_url;
+    };
+    std::map<std::string, Person> people_; // the people cache by user id (client thread)
+    bool people_loaded_ = false, people_dirty_ = false;
+    std::int64_t people_saved_ms_ = 0;
 };
 
 // Starts the bundled core if nothing answers on its port. For main(), before the display and

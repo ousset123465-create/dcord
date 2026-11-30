@@ -2,8 +2,10 @@
 // SPDX-License-Identifier: AGPL-3.0-or-later
 
 #include "discord/client.hpp"
+#include "discord/custom_build.hpp"
 #include "discord/emoji.hpp"
 #include "discord/stickers.hpp"
+#include "discord/order.hpp"
 #include "third_party/stb/stb_image.h"
 
 #include <arpa/inet.h>
@@ -83,6 +85,79 @@ std::int64_t snowflake_ms(const std::string &id)
     const std::uint64_t v = snowflake(id);
     return v ? static_cast<std::int64_t>(v >> 22) + kDiscordEpochMs : 0;
 }
+
+// ---- the on-disk avatar cache (Client::set_cache_dir) ----
+// The file a CDN picture is kept in, by what makes it unique: a user's avatar by user id and
+// avatar hash (a new avatar is a new hash, so a stale one is never shown), Discord's default
+// picture by its number, a server icon by server id and icon hash. "" for anything else
+// (attachments, emoji, stickers stay in memory only).
+std::string image_cache_key(const std::string &url)
+{
+    static const struct
+    {
+        const char *prefix, *tag;
+    } kinds[] = {{"https://cdn.discordapp.com/avatars/", "a_"},
+                 {"https://cdn.discordapp.com/embed/avatars/", "e_"},
+                 {"https://cdn.discordapp.com/icons/", "i_"}};
+    for (const auto &k : kinds)
+    {
+        const std::size_t n = std::strlen(k.prefix);
+        if (url.compare(0, n, k.prefix) != 0)
+            continue;
+        const std::size_t end = url.find(".png", n);
+        if (end == std::string::npos || end - n > 96)
+            return {};
+        std::string key = k.tag;
+        for (std::size_t i = n; i < end; ++i)
+        {
+            const char c = url[i];
+            if (c == '/')
+                key += '_';
+            else if (std::isalnum(static_cast<unsigned char>(c)) || c == '_')
+                key += c;
+            else
+                return {}; // nothing that could leave the folder
+        }
+        return key;
+    }
+    return {};
+}
+
+bool read_whole(const std::string &path, std::string &out, std::size_t max_bytes)
+{
+    std::FILE *f = std::fopen(path.c_str(), "rb");
+    if (!f)
+        return false;
+    out.clear();
+    char buf[16384];
+    std::size_t n;
+    while ((n = std::fread(buf, 1, sizeof buf, f)) > 0 && out.size() <= max_bytes)
+        out.append(buf, n);
+    std::fclose(f);
+    return !out.empty() && out.size() <= max_bytes;
+}
+
+// Through path.tmp and a rename, so a crash mid-write never leaves half a file under path.
+bool write_whole(const std::string &path, const std::string &data)
+{
+    static std::atomic<unsigned> serial{0}; // the image threads may write the same picture at once
+    const std::string tmp = path + ".tmp" + std::to_string(serial++);
+    std::FILE *f = std::fopen(tmp.c_str(), "wb");
+    if (!f)
+        return false;
+    const bool ok = std::fwrite(data.data(), 1, data.size(), f) == data.size();
+    if (std::fclose(f) != 0 || !ok || (std::rename(tmp.c_str(), path.c_str()) != 0 &&
+                                       (std::remove(path.c_str()), std::rename(tmp.c_str(), path.c_str()) != 0)))
+    {
+        std::remove(tmp.c_str());
+        return false;
+    }
+    return true;
+}
+
+// The people cache's file: one "id <tab> avatar_url <tab> name" per line.
+constexpr const char *kPeopleFile = "/people.txt";
+constexpr std::size_t kPeopleMax = 4000; // a busy account's friends, DMs and voice neighbours
 
 // A stable placeholder scene per id.
 int art_for(const std::string &id, int count)
@@ -187,7 +262,10 @@ void start_core()
         return;
     last = now;
     FILE *f = nullptr;
-    if (++sends >= 4) {
+    // A custom build sends only its own bundled core: a *.prev.elf is whatever an updater
+    // kept from before, an upstream core that would drop this build's features
+    // (docs/CUSTOM-BUILD.md).
+    if (++sends >= 4 && !custom_build().custom) {
         f = std::fopen("/app0/assets/dcord.prev.elf", "rb");
         // ponytail: a pre-Dcord fallback core runs without overlay or Go Live (it asks for the old
         // asset names); it only has to get the user back in to update or roll back.
@@ -683,9 +761,11 @@ void apply_tree(Snapshot &s, const json &t)
         return out;
     };
 
+    std::map<std::string, std::pair<double, std::string>> category_of; // the guild's categories, for its rooms
     if (t.contains("guilds") && t["guilds"].is_array())
         for (const json &g : t["guilds"])
         {
+            category_of.clear();
             Guild guild;
             guild.id = text(g, "id");
             guild.name = text(g, "name");
@@ -730,7 +810,11 @@ void apply_tree(Snapshot &s, const json &t)
                 std::map<std::string, std::pair<double, std::string>> categories;
                 for (const json &c : g["channels"])
                     if (clamp_num(num(c, "type", 0.0), 0) == 4)
+                    {
                         categories[text(c, "id")] = {num(c, "position", 0.0), text(c, "name")};
+                        guild.categories.push_back({text(c, "id"), text(c, "name"), num(c, "position", 0.0)});
+                    }
+                category_of = categories;
                 std::vector<std::pair<std::pair<double, double>, Channel>> ordered;
                 for (const json &c : g["channels"])
                 {
@@ -748,7 +832,12 @@ void apply_tree(Snapshot &s, const json &t)
                     const auto parent = categories.find(text(c, "parent_id"));
                     const double category_pos = parent == categories.end() ? -1.0 : parent->second.first;
                     if (parent != categories.end())
+                    {
                         ch.category = parent->second.second;
+                        ch.category_id = parent->first;
+                        ch.category_pos = category_pos;
+                    }
+                    ch.position = num(c, "position", 0.0);
                     const auto [has_unread, mentions] = read_of(ch.id, last);
                     ch.has_unread = has_unread;
                     ch.unread = mentions;
@@ -769,10 +858,8 @@ void apply_tree(Snapshot &s, const json &t)
                     }
                     ordered.emplace_back(std::make_pair(category_pos, num(c, "position", 0.0)), ch);
                 }
-                std::stable_sort(ordered.begin(), ordered.end(),
-                                 [](const auto &a, const auto &b) { return a.first < b.first; });
                 for (auto &[pos, ch] : ordered)
-                    guild.channels.push_back(std::move(ch));
+                    guild.channels.push_back(std::move(ch)); // ordered below (order_channels)
             }
             if (g.contains("rooms"))
                 for (const json &r : g["rooms"])
@@ -783,6 +870,14 @@ void apply_tree(Snapshot &s, const json &t)
                     room.guild_id = guild.id;
                     room.guild_name = guild.name;
                     room.art = art_for(room.id, kSceneArt);
+                    room.position = num(r, "position", 0.0);
+                    room.user_limit = clamp_num(num(r, "user_limit", 0.0), 0);
+                    if (const auto parent = category_of.find(text(r, "parent_id")); parent != category_of.end())
+                    {
+                        room.category_id = parent->first;
+                        room.category = parent->second.second;
+                        room.category_pos = parent->second.first;
+                    }
                     rooms[room.id] = {guild.id, guild.name, room.name};
                     const auto states = voice.find(room.id);
                     if (states != voice.end() && states->is_array() && !states->empty())
@@ -792,19 +887,50 @@ void apply_tree(Snapshot &s, const json &t)
                         room.member_count = static_cast<int>(room.member_ids.size());
                         s.live_rooms.push_back(room);
                     }
-                    guild.rooms.push_back(room);
+                    guild.rooms.push_back(room); // every room, empty ones too (the channel list shows them)
                 }
+            order_channels(guild);
             s.guilds.push_back(std::move(guild));
         }
+    // The server list as the account arranged it (core: settings guild_folders).
+    s.folders.clear();
+    if (t.contains("folders") && t["folders"].is_array())
+        for (const json &f : t["folders"])
+        {
+            GuildFolder folder;
+            folder.id = text(f, "id");
+            folder.name = text(f, "name");
+            if (f.contains("color") && f["color"].is_number())
+            {
+                folder.has_color = true;
+                folder.color = static_cast<std::uint32_t>(clamp_num(num(f, "color", 0.0), 0)) & 0xffffffu;
+            }
+            if (f.contains("guilds") && f["guilds"].is_array())
+                for (const json &id : f["guilds"])
+                    if (id.is_string())
+                        folder.guild_ids.push_back(id.get<std::string>());
+            s.folders.push_back(folder);
+        }
+    std::vector<std::string> guild_positions;
+    if (t.contains("guild_positions") && t["guild_positions"].is_array())
+        for (const json &id : t["guild_positions"])
+            if (id.is_string())
+                guild_positions.push_back(id.get<std::string>());
+    order_guilds(s.guilds, s.folders, guild_positions);
     std::sort(s.live_rooms.begin(), s.live_rooms.end(),
               [](const Room &a, const Room &b) { return a.member_count > b.member_count; });
 
     // Friends with presence and the room they are in.
     std::map<std::string, std::string> in_room;
+    std::set<std::string> live; // sharing their screen (Go Live) where they are
     for (const auto &[channel, states] : voice.items())
         if (states.is_array())
             for (const json &st : states)
+            {
                 in_room[text(st, "user_id")] = channel;
+                if (flag(st, "self_stream", false))
+                    live.insert(text(st, "user_id"));
+            }
     s.friends.clear();
     s.friends_online = 0;
     if (t.contains("friends") && t["friends"].is_array())
@@ -819,17 +945,38 @@ void apply_tree(Snapshot &s, const json &t)
             if (p != presence.end())
             {
                 u.presence = presence_of(text(*p, "status"));
-                u.activity = text(*p, "activity");
-                if (!u.activity.empty())
-                    u.activity = "Playing " + u.activity;
+                // An older core sends no activity_type: its activity is a game.
+                u.activity = activity_text(clamp_num(num(*p, "activity_type", 0.0), 0), text(*p, "activity"));
+                u.custom_status = text(*p, "custom");
+                // The same activity unworded, for Home's Active Now (core set_presence).
+                u.activity_name = text(*p, "activity");
+                u.activity_type = u.activity_name.empty() ? -1 : clamp_num(num(*p, "activity_type", 0.0), 0);
+                u.activity_details = text(*p, "activity_details");
             }
             const auto room = in_room.find(id);
-            if (room != in_room.end() && rooms.count(room->second))
-                u.voice_room = rooms[room->second].name;
+            if (room != in_room.end())
+            {
+                u.voice_channel_id = room->second; // a server room, or a DM call
+                u.streaming = live.count(id) > 0;
+                if (rooms.count(room->second))
+                {
+                    u.voice_room = rooms[room->second].name;
+                    u.voice_guild_id = rooms[room->second].guild_id;
+                    u.voice_guild_name = rooms[room->second].guild_name;
+                }
+            }
             if (u.presence != Presence::offline)
                 ++s.friends_online;
             s.friends.push_back(u);
         }
+    s.requests_in.clear();
+    s.requests_out.clear();
+    for (const auto &[key, into] : {std::pair<const char *, std::set<std::string> *>{"requests_in", &s.requests_in},
+                                    {"requests_out", &s.requests_out}})
+        if (t.contains(key) && t[key].is_array())
+            for (const json &id : t[key])
+                if (id.is_string())
+                    into->insert(id.get<std::string>());
     // Other people seen in rooms or DMs, so avatars and names resolve.
     for (const auto &[id, u] : users)
     {
@@ -878,7 +1025,11 @@ void apply_tree(Snapshot &s, const json &t)
         if (d.unread > 0)
             recent.push_back(d);
     std::sort(recent.begin(), recent.end(), [](const auto &a, const auto &b) { return a.time_ms > b.time_ms; });
-    std::sort(dms.begin(), dms.end(), [](const auto &a, const auto &b) { return a.time_ms > b.time_ms; });
+    // Latest activity first, as the clients list DMs; ties by id so a refresh never swaps them.
+    std::sort(dms.begin(), dms.end(), [](const auto &a, const auto &b) {
+        return a.time_ms != b.time_ms ? a.time_ms > b.time_ms : id_before(b.channel_id, a.channel_id);
+    });
+    s.dms = dms;
     for (const Conversation &d : dms)
         if (d.unread == 0 && recent.size() < 8)
             recent.push_back(d);
@@ -1044,6 +1195,118 @@ void Client::test_notice(const std::string &text)
     publish();
 }
 
+void Client::set_cache_dir(const std::string &dir)
+{
+    cache_dir_ = dir;
+}
+
+bool Client::cached_image(const std::string &url, Image &out) const
+{
+    const std::string key = cache_dir_.empty() ? std::string() : image_cache_key(url);
+    std::string bytes;
+    if (key.empty() || !read_whole(cache_dir_ + "/" + key + ".png", bytes, 1u << 20))
+        return false;
+    int w = 0, h = 0, n = 0;
+    std::uint8_t *px = stbi_load_from_memory(reinterpret_cast<const std::uint8_t *>(bytes.data()),
+                                             static_cast<int>(bytes.size()), &w, &h, &n, 4);
+    if (!px)
+    {
+        std::remove((cache_dir_ + "/" + key + ".png").c_str()); // damaged: fetched again
+        return false;
+    }
+    out.url = url;
+    out.w = w, out.h = h;
+    out.rgba.assign(px, px + static_cast<std::size_t>(w) * h * 4);
+    stbi_image_free(px);
+    return true;
+}
+
+void Client::remember_people(Snapshot &s)
+{
+    if (cache_dir_.empty())
+        return;
+    const std::string path = cache_dir_ + kPeopleFile;
+    if (!people_loaded_)
+    {
+        people_loaded_ = true;
+        std::string data;
+        if (read_whole(path, data, 2u << 20))
+        {
+            std::size_t at = 0;
+            while (at < data.size() && people_.size() < kPeopleMax)
+            {
+                std::size_t end = data.find('\n', at);
+                if (end == std::string::npos)
+                    end = data.size();
+                const std::string line = data.substr(at, end - at);
+                at = end + 1;
+                const std::size_t t1 = line.find('\t'), t2 = t1 == std::string::npos ? t1 : line.find('\t', t1 + 1);
+                if (t2 == std::string::npos || t1 == 0)
+                    continue;
+                people_[line.substr(0, t1)] = {line.substr(t2 + 1), line.substr(t1 + 1, t2 - t1 - 1)};
+            }
+            hui::sys::log("[CLIENT] people cache: %zu", people_.size());
+        }
+    }
+    auto known = [&](const std::string &id) {
+        return id == s.me.id ||
+               std::any_of(s.friends.begin(), s.friends.end(), [&](const User &u) { return u.id == id; });
+    };
+    // People in a call the core has no user object for (yet): last launch's name and face.
+    for (const auto &[channel, seats] : s.seats)
+        for (const VoiceSeat &seat : seats)
+            if (!seat.user_id.empty() && !known(seat.user_id))
+                if (const auto p = people_.find(seat.user_id); p != people_.end())
+                {
+                    User u;
+                    u.id = seat.user_id;
+                    u.name = p->second.name;
+                    u.avatar_url = p->second.avatar_url;
+                    u.art = art_for(u.id, kAvatarArt);
+                    s.friends.push_back(u); // offline, not a friend: lookups only (as apply_tree's others)
+                }
+    // Gaps in what the tree has (a friend whose user object has not come), and what to keep.
+    auto take = [&](User &u) {
+        if (u.id.empty())
+            return;
+        const auto p = people_.find(u.id);
+        if (p != people_.end())
+        {
+            if (u.name.empty())
+                u.name = p->second.name;
+            if (u.avatar_url.empty())
+                u.avatar_url = p->second.avatar_url;
+        }
+        if (u.name.empty() || u.avatar_url.empty())
+            return;
+        if (p == people_.end() && people_.size() >= kPeopleMax)
+            return;
+        Person &kept = people_[u.id];
+        if (kept.name != u.name || kept.avatar_url != u.avatar_url)
+        {
+            kept = {u.name, u.avatar_url};
+            people_dirty_ = true;
+        }
+    };
+    take(s.me);
+    for (User &u : s.friends)
+        take(u);
+    if (!people_dirty_ || now_ms() - people_saved_ms_ < 5000)
+        return; // at most every few seconds: presence churn must not rewrite the file each poll
+    std::string data;
+    for (const auto &[id, p] : people_)
+    {
+        std::string name = p.name;
+        for (char &c : name)
+            if (c == '\t' || c == '\n' || c == '\r')
+                c = ' ';
+        data += id + "\t" + p.avatar_url + "\t" + name + "\n";
+    }
+    if (write_whole(path, data))
+        people_dirty_ = false;
+    people_saved_ms_ = now_ms();
+}
+
 void Client::want_image(const std::string &url)
 {
     std::lock_guard<std::mutex> lock(mutex_);
@@ -1112,6 +1375,10 @@ void Client::fetch_images()
             {
                 image.rgba.assign(px, px + static_cast<std::size_t>(image.w) * image.h * 4);
                 stbi_image_free(px);
+                // Kept on disk for the next launch (cached_image): the bytes as Discord sent them.
+                if (const std::string key = cache_dir_.empty() ? std::string() : image_cache_key(image.url);
+                    !key.empty() && reply.body.size() <= (1u << 20))
+                    write_whole(cache_dir_ + "/" + key + ".png", reply.body);
             }
             else
                 image.w = image.h = 0;
@@ -1193,7 +1460,16 @@ void Client::poll_state()
     const bool quitting = state.is_object() && flag(state, "quitting", false);
     using CoreReply = CoreConnection::Reply;
     const CoreReply kind = core_reply(reply, state);
+    // Launch timing: how long the first state took, and why (client thread only).
+    static const std::int64_t polling_since = steady_ms();
+    static bool handshake_logged = false;
     const auto decision = core_connection_.observe(kind, steady_ms());
+    if (decision.accept_state && !handshake_logged)
+    {
+        handshake_logged = true;
+        hui::sys::log("[CLIENT] startup: core handshake %lld ms after the first poll (%s)",
+                      static_cast<long long>(steady_ms() - polling_since), sends > 0 ? "core had to be started" : "core already running");
+    }
     if (reply.status > 0)
         sends = 0;
     if (kind == CoreReply::responding && !core_connection_.quitting())
@@ -1238,6 +1514,8 @@ void Client::poll_state()
         update.error = text(u, "error");
         update.check_error = text(u, "check_error");
         update.previous = text(u, "previous");
+        update.custom = flag(u, "custom", false);
+        update.build_id = text(u, "build_id");
         update.done = clamp_num<std::int64_t>(num(u, "done", 0.0), 0);
         update.total = clamp_num<std::int64_t>(num(u, "total", 0.0), 0);
     }
@@ -1254,7 +1532,8 @@ void Client::poll_state()
     {
         update_checked_ = true;
         const std::string &mine = bundled_version();
-        if (!mine.empty() && mine.find("-dev") == std::string::npos)
+        // A custom build never asks upstream (docs/CUSTOM-BUILD.md).
+        if (!mine.empty() && mine.find("-dev") == std::string::npos && !custom_build().custom)
         {
             Request check;
             check.kind = Request::Kind::update_check;
@@ -1424,6 +1703,7 @@ void Client::poll_chat()
         chat_version_ = clamp_num<long long>(num(tree, "version", -1.0), -1);
     }
     apply_tree(next, tree);
+    remember_people(next);
     refresh_mentions(next);
     std::lock_guard<std::mutex> lock(mutex_);
     // What the events thread changed meanwhile is newer than the copy: carry it over.
@@ -1521,6 +1801,12 @@ void Client::poll_voice()
                                                   text(u, "console"),
                                                   clamp_num<std::int64_t>(num(u, "since", 0.0), 0)});
         }
+        // Per-participant playback on this console (core: user_audio.h); absent on older cores.
+        voice.user_audio.clear();
+        if (v.contains("user_audio") && v["user_audio"].is_object())
+            for (const auto &[id, a] : v["user_audio"].items())
+                if (a.is_object())
+                    voice.user_audio[id] = {clamp_num(num(a, "volume", 100.0), 100, 0, 200), flag(a, "muted", false)};
         if (v.contains("prefs") && v["prefs"].is_object())
         {
             const json &p = v["prefs"];
@@ -1533,6 +1819,7 @@ void Client::poll_voice()
             prefs.call_volume = clamp_num(num(p, "call_volume", 5.0), 5, 0, 10);
             prefs.headset_volume = clamp_num(num(p, "headset_volume", 10.0), 10, 0, 10);
             prefs.call_game_audio = clamp_num(num(p, "call_game_audio", 1.0), 1, 0, 2);
+            prefs.discord_audio_target = clamp_num(num(p, "discord_audio_target", 0.0), 0, 0, 1);
             prefs.controller_audio = num(p, "controller_audio", 0.0) != 0.0;
             prefs.mute_tv = num(p, "mute_tv", 1.0) != 0.0;
             prefs.speaker = clamp_num(num(p, "speaker", 0.0), 0, 0, 4);
@@ -1843,6 +2130,16 @@ void Client::poll_mentions()
 
 void Client::handle(const Request &request)
 {
+    // A custom build: nothing upstream is asked for, staged or swapped in, whatever the
+    // core or a stale screen asks (docs/CUSTOM-BUILD.md).
+    if (custom_build().custom &&
+        (request.kind == Request::Kind::update_check || request.kind == Request::Kind::update_start ||
+         request.kind == Request::Kind::update_apply || request.kind == Request::Kind::update_restore))
+    {
+        hui::sys::log("[CLIENT] custom build %s: update request not sent (upstream updates disabled)",
+                      custom_build().id.c_str());
+        return;
+    }
     switch (request.kind)
     {
     case Request::Kind::browser_login:
@@ -2114,6 +2411,48 @@ void Client::handle(const Request &request)
         if (reply.status != 202)
             hui::sys::log("[CLIENT] /api/prefs answered %d", reply.status);
         last_voice_ms_ = 0;
+        break;
+    }
+    case Request::Kind::voice_user: {
+        // One participant, on this console only: shown at once, then the core mixes them so.
+        const UserAudio audio{std::clamp(request.value, 0, 200), request.mute};
+        {
+            std::lock_guard<std::mutex> lock(mutex_);
+            if (audio == UserAudio{})
+                snapshot_.voice.user_audio.erase(request.user_id);
+            else
+                snapshot_.voice.user_audio[request.user_id] = audio;
+            publish();
+        }
+        const Reply reply = http(port_, "POST", "/api/voice/user",
+                                 json{{"user", request.user_id}, {"volume", audio.volume}, {"muted", audio.muted}}.dump());
+        if (reply.status != 202)
+            hui::sys::log("[CLIENT] /api/voice/user answered %d", reply.status);
+        last_voice_ms_ = 0;
+        break;
+    }
+    case Request::Kind::add_friend: {
+        {
+            std::lock_guard<std::mutex> lock(mutex_); // "Request sent" at once
+            snapshot_.requests_out.insert(request.user_id);
+            snapshot_.friend_error.clear();
+            publish();
+        }
+        const Reply reply = http(port_, "POST", "/api/friend", json{{"user", request.user_id}}.dump());
+        const json r = json::parse(reply.body, nullptr, false);
+        const int status = !r.is_discarded() && r.is_object() ? clamp_num(num(r, "status", 0.0), 0) : 0;
+        if (reply.status != 200 || status < 200 || status > 299)
+        {
+            // Discord refused (a captcha, their privacy settings, already friends): say so.
+            std::lock_guard<std::mutex> lock(mutex_);
+            snapshot_.requests_out.erase(request.user_id);
+            const std::string why = !r.is_discarded() && r.contains("body") && r["body"].is_object()
+                                        ? text(r["body"], "message") : std::string();
+            snapshot_.friend_error = why.empty() ? "Discord did not send the friend request." : why;
+            publish();
+            hui::sys::log("[CLIENT] /api/friend answered %d/%d", reply.status, status);
+        }
+        last_chat_ms_ = 0;
         break;
     }
     case Request::Kind::reconnect:

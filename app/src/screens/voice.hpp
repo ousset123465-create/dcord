@@ -49,7 +49,21 @@ class VoiceRoom
     std::uint64_t relay_seen_ = 0, relay_reply_ = 0;
     float relay_notice_ = 0.0f;
     int audio_row_ = 0, audio_at_ = 0;
+    // The people in the call (Up from the controls): a focused face, and its sheet of actions
+    // for this console only (mute for me, volume 0-200 %) plus Add friend.
+    int person_ = -1;        // focused face; -1: the controls have the focus
+    bool sheet_ = false;     // the person's sheet is open
+    int sheet_row_ = 0;      // 0 mute for me, 1 volume, 2 add friend
+    std::string sheet_user_; // whose sheet (a face may move as people come and go)
 };
+
+// One participant's friend action, as the sheet offers it (exposed for the host test).
+struct PersonActions
+{
+    bool can_add_friend = false;   // not us, not a friend, no request either way
+    const char *friend_label = ""; // "Add friend", "Friends", "Request sent", "Wants to be friends", "You"
+};
+PersonActions person_actions(const discord::Snapshot &snapshot, const std::string &user_id);
 
 // The incoming call over whatever is on screen: the caller, Cross to answer, Circle to decline.
 void draw_incoming(DrawList &list, const Ink &ink, const discord::Snapshot &snapshot, const discord::Call &call);

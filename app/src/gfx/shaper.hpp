@@ -43,6 +43,10 @@ class Shaper
     // letters against the baked fonts (1: same em). False if the data is not
     // a font.
     bool add_face(std::string data, float scale = 1.0f);
+    // A face read from path the first time a code point for which wanted
+    // (null: any) is true reaches it in the chain. Keeps a 16 MB CJK font
+    // off the startup path. The read happens on the draw thread.
+    void add_lazy_face(std::string path, bool (*wanted)(std::uint32_t), float scale = 1.0f);
     int face_count() const
     {
         return static_cast<int>(faces_.size());
@@ -94,8 +98,10 @@ class Shaper
     // a mark, a joiner, or a letter after a virama belongs to the cluster.
     static bool joins(std::uint32_t previous, std::uint32_t next);
 
+  public:
+    struct Face; // opaque; public only for the file-local helpers in shaper.cpp
+
   private:
-    struct Face;
     struct Placed
     {
         std::uint32_t glyph;

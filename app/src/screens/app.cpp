@@ -14,6 +14,7 @@
 #include "screens/draw.hpp"
 #include "screens/chat.hpp"
 #include "screens/home.hpp"
+#include "screens/hub.hpp"
 #include "screens/server.hpp"
 #include "screens/signin.hpp"
 #include "screens/style.hpp"
@@ -302,7 +303,7 @@ class DiscordApp final : public app::Concept
 {
   public:
     explicit DiscordApp(app::Context &context)
-        : context_(context), ink_{context.fonts, context.art}, home_(ink_), server_(ink_), chat_(ink_), voice_(ink_),
+        : context_(context), ink_{context.fonts, context.art}, home_(ink_), hub_(ink_), server_(ink_), chat_(ink_), voice_(ink_),
           settings_(ink_), update_(ink_)
     {
     }
@@ -463,7 +464,7 @@ class DiscordApp final : public app::Concept
                 feedback.play(hui::audio::Cue::modal_close);
             }
         }
-        else if (route_ == Route::home && input.is_pressed(Action::back)) // Circle on Home: quit?
+        else if (route_ == Route::home && input.is_pressed(Action::back) && hub_.on_rail()) // Circle on the rail: quit?
         {
             quitting_ = true;
             feedback.play(hui::audio::Cue::modal_open);
@@ -472,8 +473,8 @@ class DiscordApp final : public app::Concept
             open_settings(feedback);
         else if (route_ == Route::home)
         {
-            home_.update(context_.snapshot, input, dt, feedback);
-            std::optional<HomeOpen> open = home_.take_open();
+            hub_.update(context_.snapshot, input, dt, feedback);
+            std::optional<HomeOpen> open = hub_.take_open();
             if (open && open->join)
             {
                 join_voice(context_.snapshot, open->guild_id, open->channel_id, requests);
@@ -577,6 +578,8 @@ class DiscordApp final : public app::Concept
             }
             else if (!stay)
             {
+                if (!from_server_)
+                    hub_.show(chat_.dm() ? std::string() : hub_.selected()); // the list the chat was opened from
                 route_ = from_server_ ? Route::server : Route::home; // Back returns where the chat was opened from
                 fade_.snap(0.0f);
             }
@@ -646,7 +649,7 @@ class DiscordApp final : public app::Concept
         else if (context_.snapshot.connection != discord::Connection::ready && !reconnecting)
             draw_waiting(frame.scene, ink_, context_.snapshot, time_);
         else if (route_ == Route::home)
-            home_.draw(context_.snapshot, frame.scene);
+            hub_.draw(context_.snapshot, frame.scene);
         else if (route_ == Route::server)
             server_.draw(context_.snapshot, frame.scene);
         else if (route_ == Route::voice)
@@ -699,7 +702,8 @@ class DiscordApp final : public app::Concept
     };
     app::Context &context_;
     Ink ink_;
-    Home home_;
+    Home home_; // the earlier TV-rows Home, kept for its tour captures; the Hub is the main screen
+    Hub hub_;
     Server server_;
     Chat chat_;
     VoiceRoom voice_;

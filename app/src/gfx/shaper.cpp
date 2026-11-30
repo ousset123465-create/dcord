@@ -10,6 +10,7 @@
 
 #include <algorithm>
 #include <cmath>
+#include <cstdio>
 #include <cstring>
 #include <iterator>
 
@@ -74,6 +75,10 @@ void distance_2d(std::vector<float> &grid, int w, int h)
 
 struct Shaper::Face
 {
+    std::string path;                       // lazy faces: read from here on first use
+    bool (*wanted)(std::uint32_t) = nullptr; // lazy faces: code points worth loading for
+    bool loaded = false;
+    bool failed = false;
     std::string data;
     float scale = 1.0f;
     stbtt_fontinfo info{};
@@ -91,25 +96,67 @@ Shaper::Shaper() = default;
 
 Shaper::~Shaper() = default;
 
+namespace
+{
+
+// Parses a face's bytes into f (stb_truetype and HarfBuzz hold pointers into f.data).
+bool init_face(Shaper::Face &f)
+{
+    const auto *bytes = reinterpret_cast<const unsigned char *>(f.data.data());
+    const int offset = stbtt_GetFontOffsetForIndex(bytes, 0);
+    if (offset < 0 || !stbtt_InitFont(&f.info, bytes, offset))
+        return false;
+    f.raster_scale = stbtt_ScaleForMappingEmToPixels(&f.info, kPixels);
+    hb_blob_t *blob = hb_blob_create(f.data.data(), static_cast<unsigned>(f.data.size()),
+                                     HB_MEMORY_MODE_READONLY, nullptr, nullptr);
+    hb_face_t *hb_face = hb_face_create(blob, 0);
+    f.font = hb_font_create(hb_face);
+    f.upem = static_cast<float>(hb_face_get_upem(hb_face));
+    hb_face_destroy(hb_face);
+    hb_blob_destroy(blob);
+    f.loaded = true;
+    return true;
+}
+
+// One fread of the whole file (the 4 KiB read loop of save::read_file costs
+// thousands of syscalls on a 16 MB face).
+bool read_all(const std::string &path, std::string *out)
+{
+    std::FILE *file = std::fopen(path.c_str(), "rb");
+    if (file == nullptr)
+        return false;
+    bool ok = std::fseek(file, 0, SEEK_END) == 0;
+    const long size = ok ? std::ftell(file) : -1;
+    ok = ok && size > 0 && size <= (64l << 20) && std::fseek(file, 0, SEEK_SET) == 0;
+    if (ok)
+    {
+        out->resize(static_cast<std::size_t>(size));
+        ok = std::fread(out->data(), 1, out->size(), file) == out->size();
+    }
+    std::fclose(file);
+    return ok;
+}
+
+} // namespace
+
 bool Shaper::add_face(std::string data, float scale)
 {
     auto face = std::make_unique<Face>();
     face->data = std::move(data);
     face->scale = scale;
-    const auto *bytes = reinterpret_cast<const unsigned char *>(face->data.data());
-    const int offset = stbtt_GetFontOffsetForIndex(bytes, 0);
-    if (offset < 0 || !stbtt_InitFont(&face->info, bytes, offset))
+    if (!init_face(*face))
         return false;
-    face->raster_scale = stbtt_ScaleForMappingEmToPixels(&face->info, kPixels);
-    hb_blob_t *blob = hb_blob_create(face->data.data(), static_cast<unsigned>(face->data.size()),
-                                     HB_MEMORY_MODE_READONLY, nullptr, nullptr);
-    hb_face_t *hb_face = hb_face_create(blob, 0);
-    face->font = hb_font_create(hb_face);
-    face->upem = static_cast<float>(hb_face_get_upem(hb_face));
-    hb_face_destroy(hb_face);
-    hb_blob_destroy(blob);
     faces_.push_back(std::move(face));
     return true;
+}
+
+void Shaper::add_lazy_face(std::string path, bool (*wanted)(std::uint32_t), float scale)
+{
+    auto face = std::make_unique<Face>();
+    face->path = std::move(path);
+    face->wanted = wanted;
+    face->scale = scale;
+    faces_.push_back(std::move(face));
 }
 
 void Shaper::set_cache(int page_size, int max_pages)
@@ -165,8 +212,21 @@ int Shaper::face_for(std::uint32_t codepoint) const
 
 bool Shaper::covers(int face, std::uint32_t codepoint) const
 {
-    return stbtt_FindGlyphIndex(&faces_[static_cast<std::size_t>(face)]->info,
-                                static_cast<int>(codepoint)) != 0;
+    Face &f = *faces_[static_cast<std::size_t>(face)];
+    if (!f.loaded)
+    {
+        // A lazy face is read the first time a code point it is meant for
+        // reaches it; a failed read is not retried.
+        if (f.path.empty() || f.failed || (f.wanted != nullptr && !f.wanted(codepoint)))
+            return false;
+        if (!read_all(f.path, &f.data) || !init_face(f))
+        {
+            f.failed = true;
+            f.data = std::string();
+            return false;
+        }
+    }
+    return stbtt_FindGlyphIndex(&f.info, static_cast<int>(codepoint)) != 0;
 }
 
 bool Shaper::joins(std::uint32_t previous, std::uint32_t next)

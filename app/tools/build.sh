@@ -293,6 +293,18 @@ make -C "$root/.." capture
     exit 1
 }
 mkdir -p "$app/assets"
+# The custom-build marker (docs/CUSTOM-BUILD.md): ../BUILD-ID, normalised to LF, into
+# assets/BUILD-ID. With CUSTOM=1 the app and core refuse upstream updates. A tree without
+# the file (stock upstream) packages no marker and keeps the stock updater.
+if [[ -f $root/../BUILD-ID ]]; then
+    build_id_text=$(tr -d '\r' < "$root/../BUILD-ID")
+    grep -Eq '^BUILD_ID=[A-Za-z0-9._+-]{1,47}$' <<< "$build_id_text" || {
+        echo "BUILD-ID needs a line BUILD_ID=<1-47 of A-Z a-z 0-9 . _ + ->" >&2
+        exit 1
+    }
+    printf '%s\n' "$build_id_text" > "$app/assets/BUILD-ID"
+    echo "custom build marker: $(grep -E '^(BUILD_ID|CUSTOM)=' "$app/assets/BUILD-ID" | tr '\n' ' ')"
+fi
 cp "$root/../capture/build/dcord-capture.elf" "$app/assets/dcord-capture.elf"
 cp "$root/../capture/LICENSE" "$app/assets/dcord-capture-LICENSE.txt"
 # The core payload, which the app starts when it is not running (build it first: make at the repo root).

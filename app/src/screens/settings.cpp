@@ -18,6 +18,7 @@
 
 #include "core/save_file.hpp"
 #include "core/version.hpp"
+#include "discord/custom_build.hpp"
 #include "screens/style.hpp"
 
 namespace screens
@@ -115,6 +116,8 @@ constexpr const char *kUsbHelp[] = {"Uses devices the PS5 can't.", "Takes PS5-su
                                     "Uses saved device; takes PS5-supported devices during calls. Experimental.", "USB audio is off; devices stay listed."};
 // Prefs::call_game_audio: game sound on external headsets during calls.
 constexpr const char *kCallGameAudio[] = {"Off", "Lowered while talking", "Full"};
+// Prefs::discord_audio_target: which PS5 audio port the call plays on.
+constexpr const char *kAudioTarget[] = {"Console output", "Controller"};
 // Prefs::overlay_glance.
 constexpr const char *kGlance[] = {"Off", "While someone talks", "Always"};
 constexpr const char *kCorners[] = {"Top left", "Top right", "Bottom left", "Bottom right"};
@@ -213,6 +216,8 @@ std::vector<Row> build_rows(int section, const discord::Snapshot &s, const hui::
         headphones.key = "headset_volume";
         return {mic, sensitivity, heard, headphones,
                 choice_row("Game sound during calls", "", "call_game_audio", kCallGameAudio, s.prefs.call_game_audio),
+                choice_row("Discord audio", "Controller plays the call on its speaker or headphone jack; the game stays on the TV.",
+                           "discord_audio_target", kAudioTarget, s.prefs.discord_audio_target),
                 toggle_row("Mute TV when using a headset", "", "mute_tv", s.prefs.mute_tv)};
     }
     case 3: {
@@ -340,7 +345,12 @@ std::vector<Row> build_rows(int section, const discord::Snapshot &s, const hui::
         const discord::Update &u = s.update;
         // An older core has no update object: no row.
         std::vector<Row> rows{{Kind::value, "Version", "", version.empty() ? "development" : version}};
-        if (!u.state.empty())
+        // A custom build (the app's marker or the core's word): no button that would fetch an
+        // upstream build over it, and no roll back to whatever an updater kept.
+        const discord::CustomBuild &mine = discord::custom_build();
+        if (mine.custom || u.custom)
+            rows.push_back({Kind::info, "Updates", discord::custom_build_line(mine.custom ? mine.id : u.build_id), ""});
+        else if (!u.state.empty())
         {
             const bool open = u.state == "available" || u.state == "ready" || u.state == "downloading" ||
                               u.state == "unpacking";

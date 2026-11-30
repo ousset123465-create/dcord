@@ -270,8 +270,8 @@ int main()
     assert(focused.section_width == 96 && focused.row_width > preview.row_width);
     auto voice_rows = screens::rows_for(1, s, app, "test");
     const char *voice[] = {"Microphone volume", "Microphone sensitivity", "Call volume", "Headset volume",
-                          "Game sound during calls", "Mute TV when using a headset"};
-    assert(voice_rows.size()==6);
+                          "Game sound during calls", "Discord audio", "Mute TV when using a headset"};
+    assert(voice_rows.size()==7);
     for (unsigned i=0;i<voice_rows.size();++i) {
         assert(voice_rows[i].title==voice[i] && voice_rows[i].desc.empty());
         assert(voice_rows[i].help_id==voice_rows[i].key);

@@ -9,6 +9,7 @@
 
 #include <algorithm>
 #include <cstring>
+#include <vector>
 
 namespace hui::gfx
 {
@@ -25,8 +26,20 @@ std::size_t g_missing_count = 0;
 // draw), so a missing letter is visible as missing rather than as text.
 constexpr std::uint32_t kTofu = 0x25a1;
 
+// A glyph is laid out again every frame, so the same missing code point is met
+// over and over. Report each distinct one once (count and hook), otherwise the
+// count means "frames drawn" and the log is flooded. The set is bounded: when
+// full it is cleared, so a flood of distinct code points still cannot grow it.
+constexpr std::size_t kReportedMax = 512;
+std::vector<std::uint32_t> g_reported;
+
 void report_missing(std::uint32_t codepoint)
 {
+    if (std::find(g_reported.begin(), g_reported.end(), codepoint) != g_reported.end())
+        return;
+    if (g_reported.size() >= kReportedMax)
+        g_reported.clear();
+    g_reported.push_back(codepoint);
     ++g_missing_count;
     if (g_missing_hook != nullptr)
         g_missing_hook(codepoint);

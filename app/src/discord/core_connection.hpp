@@ -65,7 +65,9 @@ template <class Probe, class Launch, class Clock, class Wait>
 void ensure_core_started(Probe probe, Launch launch, Clock now, Wait wait)
 {
     using Reply = CoreConnection::Reply;
-    const auto deadline = now() + 15000;
+    // Hard cap: this blocks the launch before the display opens; the Client thread keeps
+    // starting and waiting for the core after the UI is up.
+    const auto deadline = now() + 4000;
     bool saw_quitting = false;
     for (;;)
     {

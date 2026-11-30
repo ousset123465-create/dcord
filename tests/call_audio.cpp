@@ -4,6 +4,20 @@
 #include <cassert>
 #include <cstdio>
 
+// The call view resolves faces through find_user (the app links sample.cpp's or the real one).
+namespace discord
+{
+const User *find_user(const Snapshot &snapshot, const std::string &id)
+{
+    if (snapshot.me.id == id)
+        return &snapshot.me;
+    for (const User &user : snapshot.friends)
+        if (user.id == id)
+            return &user;
+    return nullptr;
+}
+} // namespace discord
+
 int main()
 {
     hui::ui::Fonts fonts;

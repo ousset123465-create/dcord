@@ -228,7 +228,17 @@ int main(int argc, char **argv)
     for (const hui::app::FallbackFont &font : hui::app::fallback_chain())
     {
         std::string bytes;
-        const bool ok = read(assets + "/fonts/" + font.file, &bytes) && shaper.add_face(std::move(bytes));
+        bool ok;
+        if (font.lazy != nullptr) // as the app does: not read until a code point it is for is drawn
+        {
+            ok = read(assets + "/fonts/" + font.file, &bytes);
+            if (ok)
+                shaper.add_lazy_face(assets + "/fonts/" + font.file, font.lazy);
+            bytes.clear();
+            bytes.shrink_to_fit();
+        }
+        else
+            ok = read(assets + "/fonts/" + font.file, &bytes) && shaper.add_face(std::move(bytes));
         std::printf("  %-32s %s\n", font.file, ok ? "loaded" : font.optional ? "absent (optional)" : "FAILED");
         if (ok)
             names.push_back(font.file);

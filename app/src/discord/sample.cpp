@@ -139,6 +139,14 @@ Snapshot sample_snapshot()
         {"clips", "nightshift", "#clips", "Kenji posted a clip", "", kNow - 120 * kMinute, 12, false},
     };
     s.unread_total = 23;
+    // The Hub's DM column: every DM, latest first.
+    s.dms = {
+        {"dm-theo", "", "Theo", "Direct message", "theo", kNow - 42 * kMinute, 3, false},
+        {"dm-squad", "", "Squad", "Direct message", "", kNow - 95 * kMinute, 0, false},
+        {"dm-mira", "", "Mira", "Direct message", "mira", kNow - 300 * kMinute, 0, false},
+    };
+    // The server list as arranged: a coloured folder of two servers; the rest outside it.
+    s.folders = {{"weekend", "Weekend", true, 0x6c8cff, {"coop", "kitchen"}}};
 
     auto guild = [](const char *id, const char *name, ArtIndex art, int online, int members, int unread) {
         Guild g;

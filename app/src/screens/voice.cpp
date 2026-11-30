@@ -206,6 +206,26 @@ void draw_face(DrawList &list, const Ink &ink, const Face &f, float cx, float cy
 
 } // namespace
 
+PersonActions person_actions(const discord::Snapshot &s, const std::string &user_id)
+{
+    PersonActions a;
+    const discord::User *u = discord::find_user(s, user_id);
+    if (user_id == s.me.id)
+        a.friend_label = "You";
+    else if (u && u->is_friend)
+        a.friend_label = "Friends";
+    else if (s.requests_out.count(user_id))
+        a.friend_label = "Request sent";
+    else if (s.requests_in.count(user_id))
+        a.friend_label = "Wants to be friends"; // accepting stays Discord's own screen for now
+    else
+    {
+        a.friend_label = "Add friend";
+        a.can_add_friend = true;
+    }
+    return a;
+}
+
 std::string room_title(const discord::Snapshot &s, const std::string &channel)
 {
     if (s.voice.active() && s.voice.channel_id == channel && !s.voice.room_name.empty())
@@ -228,6 +248,8 @@ void VoiceRoom::open(const std::string &channel_id)
     channel_ = channel_id;
     focus_ = kMute;
     audio_open_ = audio_list_ = relay_prompt_ = false;
+    person_ = -1;
+    sheet_ = false;
 }
 
 bool VoiceRoom::update(const discord::Snapshot &s, const hui::InputFrame &input, float dt, hui::ui::Feedback &feedback,
@@ -377,6 +399,132 @@ bool VoiceRoom::update(const discord::Snapshot &s, const hui::InputFrame &input,
         requests.push_back(r);
         feedback.play(hui::audio::Cue::toggle);
     };
+    // The people: Up from the controls. Faces in the grid's order (kCols a row, at most
+    // kMaxCells - 1 when the "+N" chip shows). Cross opens a person's sheet.
+    const std::string shown = v.active() ? v.channel_id : channel_;
+    const std::vector<Face> people = faces_in(s, shown);
+    const int reachable = static_cast<int>(people.size() > kMaxCells ? kMaxCells - 1 : people.size());
+    if (sheet_)
+    {
+        const discord::UserAudio audio = v.audio_of(sheet_user_);
+        const PersonActions actions = person_actions(s, sheet_user_);
+        auto send = [&](int volume, bool muted) {
+            discord::Request r;
+            r.kind = discord::Request::Kind::voice_user;
+            r.user_id = sheet_user_;
+            r.value = std::clamp(volume, 0, 200);
+            r.mute = muted;
+            requests.push_back(r);
+        };
+        if (input.is_pressed(Action::back) ||
+            std::none_of(people.begin(), people.end(), [&](const Face &f) { return f.user.id == sheet_user_; }))
+        {
+            sheet_ = false; // closed, or they left the call
+            feedback.play(hui::audio::Cue::modal_close);
+        }
+        else if (input.nav == Direction::up || input.nav == Direction::down)
+        {
+            const int next = sheet_row_ + (input.nav == Direction::down ? 1 : -1);
+            if (next >= 0 && next < 3)
+            {
+                sheet_row_ = next;
+                feedback.play(hui::audio::Cue::focus);
+            }
+            else
+                feedback.play(hui::audio::Cue::error, 1.0f, 0.0f, 0.5f);
+        }
+        else if (sheet_row_ == 1 && (input.nav == Direction::left || input.nav == Direction::right))
+        {
+            // 10 % a press; 0 and 200 are the ends.
+            const int next = std::clamp(audio.volume + (input.nav == Direction::right ? 10 : -10), 0, 200);
+            if (next != audio.volume)
+            {
+                send(next, audio.muted);
+                feedback.play(hui::audio::Cue::focus, 0.8f + static_cast<float>(next) / 400.0f);
+            }
+            else
+                feedback.play(hui::audio::Cue::error, 1.0f, 0.0f, 0.5f);
+        }
+        else if (input.is_pressed(Action::confirm))
+        {
+            if (sheet_row_ == 0)
+            {
+                send(audio.volume, !audio.muted);
+                feedback.play(hui::audio::Cue::toggle);
+            }
+            else if (sheet_row_ == 1 && audio.volume != 100) // Cross on the slider: back to 100 %
+            {
+                send(100, audio.muted);
+                feedback.play(hui::audio::Cue::toggle);
+            }
+            else if (sheet_row_ == 2 && actions.can_add_friend)
+            {
+                discord::Request r;
+                r.kind = discord::Request::Kind::add_friend;
+                r.user_id = sheet_user_;
+                requests.push_back(r);
+                feedback.play(hui::audio::Cue::select);
+            }
+            else
+                feedback.play(hui::audio::Cue::error, 1.0f, 0.0f, 0.5f);
+        }
+        return true;
+    }
+    if (person_ >= 0)
+    {
+        person_ = std::min(person_, reachable - 1);
+        if (person_ < 0 || input.is_pressed(Action::back) ||
+            (input.nav == Direction::down && person_ + kCols >= reachable))
+        {
+            person_ = -1; // back to the controls
+            feedback.play(hui::audio::Cue::focus, 0.96f);
+            return true;
+        }
+        int next = person_;
+        if (input.nav == Direction::left)
+            next = person_ - 1;
+        else if (input.nav == Direction::right)
+            next = person_ + 1;
+        else if (input.nav == Direction::up)
+            next = person_ - kCols;
+        else if (input.nav == Direction::down)
+            next = std::min(person_ + kCols, reachable - 1);
+        if (next != person_)
+        {
+            if (next >= 0 && next < reachable)
+            {
+                person_ = next;
+                feedback.play(hui::audio::Cue::focus, 1.0f + 0.02f * static_cast<float>(next % kCols));
+            }
+            else
+                feedback.play(hui::audio::Cue::error, 1.0f, 0.0f, 0.5f);
+        }
+        if (input.is_pressed(Action::confirm))
+        {
+            const Face &f = people[static_cast<std::size_t>(person_)];
+            if (f.user.id == s.me.id || f.ringing) // nothing to do to ourselves or a ring
+                feedback.play(hui::audio::Cue::error, 1.0f, 0.0f, 0.5f);
+            else
+            {
+                sheet_ = true;
+                sheet_row_ = 0;
+                sheet_user_ = f.user.id;
+                feedback.play(hui::audio::Cue::modal_open);
+            }
+        }
+        if (input.is_pressed(Action::west) && live)
+            set(!(v.muted || v.system_mute), v.deafened);
+        if (input.is_pressed(Action::north) && live)
+            set(v.muted || v.system_mute, !v.deafened);
+        return true;
+    }
+    if (input.nav == Direction::up && reachable > 0)
+    {
+        // Into the faces: the last row, nearest the controls.
+        person_ = (reachable - 1) / kCols * kCols;
+        feedback.play(hui::audio::Cue::focus, 1.04f);
+        return true;
+    }
     if (input.is_pressed(Action::back))
     {
         feedback.play(hui::audio::Cue::back);
@@ -527,6 +675,27 @@ void VoiceRoom::draw(const discord::Snapshot &s, DrawList &list) const
         const float cx = kMargin + kFaceR + static_cast<float>(i % kCols) * kCellW;
         const float cy = kRowY + static_cast<float>(i / kCols) * kRowGap;
         draw_face(list, ink_, people[i], cx, cy);
+        // This console's own playback of them: muted for me, or their volume when not 100 %.
+        const discord::UserAudio audio = v.audio_of(people[i].user.id);
+        if (audio.muted)
+        {
+            list.circle(cx - kFaceR * 0.72f, cy - kFaceR * 0.72f, 25.0f, kGround);
+            list.circle(cx - kFaceR * 0.72f, cy - kFaceR * 0.72f, 20.0f, kCoral);
+            speaker(list, cx - kFaceR * 0.72f, cy - kFaceR * 0.72f, 22.0f, kOnCoral);
+            list.line(cx - kFaceR * 0.72f - 12.0f, cy - kFaceR * 0.72f - 12.0f, cx - kFaceR * 0.72f + 12.0f,
+                      cy - kFaceR * 0.72f + 12.0f, 3.0f, kOnCoral);
+        }
+        else if (audio.volume != 100)
+        {
+            const std::string pct = std::to_string(audio.volume) + "%";
+            const float pw = ink_.fonts.semibold.measure(pct, 19.0f) + 20.0f;
+            const Rect tag{cx - kFaceR * 0.72f - pw * 0.5f, cy - kFaceR * 0.72f - 15.0f, pw, 30.0f};
+            list.rounded_rect(tag, 15.0f, kRaisedHigh);
+            ui::text(list, ink_.fonts.semibold, pct, tag.cx(), tag.cy() + 7.0f, 19.0f, kText, gfx::Align::center);
+        }
+        if (person_ == static_cast<int>(i))
+            focus_outline(list, {cx - kFaceR - 10.0f, cy - kFaceR - 10.0f, 2 * kFaceR + 20.0f, 2 * kFaceR + 20.0f},
+                          kFaceR + 10.0f, 1.0f);
     }
     if (chip)
     {
@@ -592,16 +761,17 @@ void VoiceRoom::draw(const discord::Snapshot &s, DrawList &list) const
                           kCtrlR + 6.0f, 1.0f);
     }
 
-    const ui::Hint hints[] = {{ui::Button::cross, "Select"},
+    const ui::Hint hints[] = {{ui::Button::cross, person_ >= 0 ? "Person" : "Select"},
                               {ui::Button::circle, "Back"},
                               {ui::Button::square, "Mute"},
-                              {ui::Button::triangle, "Deafen"}};
+                              {ui::Button::triangle, "Deafen"},
+                              {ui::Button::dpad, person_ >= 0 ? "People" : "Up: people"}};
     ui::HintLayout layout;
     layout.size = 34.0f;
     layout.text_size = 23.0f;
     layout.cy = kHintsBaseline;
     layout.item_gap = 38.0f;
-    ui::draw_hints(list, ink_.fonts, hint_glyphs(), hints, 4, right, true, layout);
+    ui::draw_hints(list, ink_.fonts, hint_glyphs(), hints, people.empty() ? 4 : 5, right, true, layout);
 
     if (audio_open_)
     {
@@ -647,6 +817,60 @@ void VoiceRoom::draw(const discord::Snapshot &s, DrawList &list) const
         }
     }
 
+    // A participant's sheet: this console's own playback of them, and Add friend.
+    if (sheet_)
+    {
+        const discord::User who = person_for(s, sheet_user_);
+        const discord::UserAudio audio = v.audio_of(sheet_user_);
+        const PersonActions actions = person_actions(s, sheet_user_);
+        list.rounded_rect({0, 0, 1920, 1080}, 0.0f, Color::rgb(0x0d0e12, 0.6f));
+        const Rect card{560.0f, 250.0f, 800.0f, 560.0f};
+        list.shadow(card, 26.0f, 50.0f, Color::rgb(0, 0.5f));
+        list.rounded_rect(card, 26.0f, kRaised);
+        discord::User face = who;
+        face.voice_room.clear();
+        avatar(list, ink_, face, card.x + 90.0f, card.y + 92.0f, 52.0f);
+        ui::text(list, ink_.fonts.display, fit(ink_.fonts.display, who.name, 44.0f, card.w - 200.0f), card.x + 168.0f,
+                 card.y + 96.0f, 44.0f, kText);
+        ui::text(list, ink_.fonts.regular, "Only you hear these changes", card.x + 168.0f, card.y + 134.0f, 21.0f, kDim);
+        const char *labels[] = {"Mute for me", "Volume", actions.friend_label};
+        for (int i = 0; i < 3; ++i)
+        {
+            const Rect r{card.x + 32.0f, card.y + 176.0f + static_cast<float>(i) * 104.0f, card.w - 64.0f, 88.0f};
+            const bool focused = sheet_row_ == i;
+            list.rounded_rect(r, 16.0f, focused ? kRaisedHigh : Color::rgb(0x1d2026));
+            const bool dim = i == 2 && !actions.can_add_friend;
+            ui::text(list, ink_.fonts.semibold, labels[i], r.x + 28.0f, r.cy() + 9.0f, 27.0f, dim ? kFaint : kText);
+            if (i == 0) // a switch
+            {
+                const Rect sw{r.x + r.w - 104.0f, r.cy() - 20.0f, 76.0f, 40.0f};
+                list.rounded_rect(sw, 20.0f, audio.muted ? kCoral : kLine);
+                list.circle(audio.muted ? sw.x + sw.w - 20.0f : sw.x + 20.0f, sw.cy(), 15.0f, kText);
+            }
+            else if (i == 1) // a 0-200 % slider, 100 % marked
+            {
+                const float sx = r.x + 200.0f, sw = r.w - 360.0f;
+                list.rounded_rect({sx, r.cy() - 4.0f, sw, 8.0f}, 4.0f, kLine);
+                list.rounded_rect({sx, r.cy() - 4.0f, sw * static_cast<float>(audio.volume) / 200.0f, 8.0f}, 4.0f,
+                                  audio.muted ? kFaint : kCoral);
+                list.rounded_rect({sx + sw * 0.5f - 1.5f, r.cy() - 14.0f, 3.0f, 28.0f}, 1.5f, kDim);
+                list.circle(sx + sw * static_cast<float>(audio.volume) / 200.0f, r.cy(), 14.0f, kText);
+                ui::text(list, ink_.fonts.semibold, std::to_string(audio.volume) + "%", r.x + r.w - 28.0f,
+                         r.cy() + 9.0f, 25.0f, kText, gfx::Align::right);
+            }
+            if (focused)
+                focus_outline(list, r, 16.0f, 1.0f);
+        }
+        if (!s.friend_error.empty())
+            ui::text(list, ink_.fonts.regular, fit(ink_.fonts.regular, s.friend_error, 20.0f, card.w - 64.0f),
+                     card.x + 32.0f, card.y + card.h - 26.0f, 20.0f, kDnd);
+        const ui::Hint sheet_hints[] = {{ui::Button::cross, sheet_row_ == 1 ? "100%" : "Select"},
+                                        {ui::Button::dpad, sheet_row_ == 1 ? "Volume" : "Move"},
+                                        {ui::Button::circle, "Close"}};
+        ui::HintLayout l = layout;
+        l.cy = card.y + card.h + 50.0f;
+        ui::draw_hints(list, ink_.fonts, hint_glyphs(), sheet_hints, 3, card.x + card.w, true, l);
+    }
     if (relay_wait_ || s.overlay_pick.result == "pending")
         ui::text(list, ink_.fonts.regular, "Loading the overlay…", right, 150.0f, 24.0f, kDim, gfx::Align::right);
     else if (relay_notice_ > 0.0f)

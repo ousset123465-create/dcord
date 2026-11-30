@@ -36,8 +36,20 @@ struct User
     std::string avatar_url; // empty: themed placeholder with the initial
     ArtIndex art = 0;
     Presence presence = Presence::offline;
-    std::string activity;   // "Playing a game", empty when none
+    std::string activity;   // "Playing a game", "Listening to Spotify", empty when none
+    std::string custom_status; // their custom status text, shown first under the name
     std::string voice_room; // room name when in voice, else empty
+    // Where they are in voice (friends; from the tree's voice states): the channel, or the DM
+    // whose call they are in; its server ("" for a DM call). Home's Active Now joins it.
+    std::string voice_channel_id;
+    std::string voice_guild_id;
+    std::string voice_guild_name;
+    bool streaming = false; // Go Live in that channel (the voice state's self_stream)
+    // Their activity as the core decoded it (presence activity / activity_type /
+    // activity_details): -1 none, 0 playing, 1 streaming, 2 listening, 3 watching, 5 competing.
+    int activity_type = -1;
+    std::string activity_name;    // "Spotify", a game's name
+    std::string activity_details; // listening / watching: what ("Song title")
     bool speaking = false;
     bool muted = false;
     bool is_friend = false; // on the friends list (others are kept so names and faces resolve)
@@ -52,6 +64,12 @@ struct Room // a voice channel
     ArtIndex art = 0;
     std::vector<std::string> member_ids; // first few, for avatar stacks
     int member_count = 0;
+    // Where Discord lists it: its category (parent_id, "" at the top) and position in it.
+    std::string category_id;
+    std::string category;
+    double category_pos = -1.0; // the category's own position; -1 above every category
+    double position = 0.0;
+    int user_limit = 0; // 0: no limit
 };
 
 enum class ChannelKind : std::uint8_t
@@ -73,6 +91,28 @@ struct Channel
     bool can_send = true; // false: read-only for this account (announcements, rules)
     std::string category; // the category it sits under, empty at the top
     std::int64_t last_ms = 0; // when its newest message was sent
+    std::string category_id;    // its parent_id, empty at the top
+    double category_pos = -1.0; // the category's own position; -1 above every category
+    double position = 0.0;      // its position within the category
+};
+
+// A category of a server's channel list (type 4), in Discord's order by position.
+struct Category
+{
+    std::string id;
+    std::string name;
+    double position = 0.0;
+};
+
+// The server list as the account arranged it (settings guild_folders). A folder without an id
+// is a lone server; with one it is a folder of its servers, named or not, maybe coloured.
+struct GuildFolder
+{
+    std::string id; // empty: a lone server
+    std::string name;
+    bool has_color = false;
+    std::uint32_t color = 0; // 0xRRGGBB
+    std::vector<std::string> guild_ids;
 };
 
 // A sticker sent in a message. format: 1 PNG, 2 APNG, 3 Lottie, 4 GIF.
@@ -120,6 +160,7 @@ struct Guild
     ArtIndex art = 0;
     std::vector<Channel> channels;
     std::vector<Room> rooms;
+    std::vector<Category> categories; // by position
     int online = 0;
     int members = 0;
     int unread = 0;
@@ -264,6 +305,14 @@ struct UsbAudioDevice
     bool active_out = false, active_in = false;
 };
 
+// This console's own playback of one participant (/api/voice "user_audio"): Discord is not told.
+struct UserAudio
+{
+    int volume = 100; // 0..200 %
+    bool muted = false; // muted for me
+    bool operator==(const UserAudio &) const = default;
+};
+
 struct Voice
 {
     VoiceState state = VoiceState::idle;
@@ -299,6 +348,13 @@ struct Voice
     std::int64_t pair_since = 0;
     std::vector<RemotePlayUser> rp_users;
     std::string rp_use; // the user Go Live runs as, "" when nobody is paired
+    std::map<std::string, UserAudio> user_audio; // by user id; absent = 100 %, not muted
+
+    UserAudio audio_of(const std::string &user_id) const
+    {
+        const auto it = user_audio.find(user_id);
+        return it == user_audio.end() ? UserAudio{} : it->second;
+    }
 
     bool active() const
     {
@@ -385,6 +441,7 @@ struct Prefs
     int call_volume = 5;    // 0..10, the voices heard: 5 = as received
     int headset_volume = 10; // 0 = mute; 1..10 = (step - 10) * 4 dB
     int call_game_audio = 1; // 0 off, 1 lowered while people talk, 2 full (Bluetooth)
+    int discord_audio_target = 0; // 0 console output (MAIN), 1 controller (PERSONAL)
     bool controller_audio = false; // Automatically use USB controller mic/speaker in calls.
     bool mute_tv = true;   // TV silent while a Bluetooth or USB-audio headset has the game sound
     int speaker = 0, microphone = 0; // Automatic, TV / Controller, USB controller, Bluetooth, USB audio
@@ -426,6 +483,8 @@ struct Prefs
             headset_volume = value;
         else if (key == "call_game_audio")
             call_game_audio = value;
+        else if (key == "discord_audio_target")
+            discord_audio_target = value;
         else if (key == "controller_audio")
             controller_audio = value != 0;
         else if (key == "mute_tv")
@@ -490,6 +549,8 @@ struct Update
     std::string version, installed, notes, error;
     std::string check_error; // why the last check found nothing
     std::string previous;    // the version Settings can go back to
+    bool custom = false;     // the core found the custom-build marker (docs/CUSTOM-BUILD.md)
+    std::string build_id;    // its BUILD_ID
     std::int64_t done = 0, total = 0; // bytes
     bool operator==(const Update &) const = default;
 };
@@ -513,7 +574,12 @@ struct Snapshot
     std::vector<User> friends; // everyone the Home rows can show
     std::vector<Room> live_rooms;
     std::vector<Conversation> recent;
-    std::vector<Guild> guilds;
+    std::vector<Conversation> dms; // every DM and group DM, latest activity first
+    std::vector<Guild> guilds; // in the account's server-list order (folders flattened)
+    std::vector<GuildFolder> folders; // the server list as arranged; empty when Discord sent none
+    std::set<std::string> requests_in;  // friend requests to us
+    std::set<std::string> requests_out; // ours, not answered yet
+    std::string friend_error; // why the last friend request failed, "" when it did not
     std::vector<Mention> mentions;
     // Loaded history by channel id, oldest first (DM channels included). Shared,
     // copy on write: handing the UI a snapshot copies pointers, not every message.
