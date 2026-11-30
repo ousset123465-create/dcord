@@ -29,11 +29,17 @@ static const struct SettingHelp kSettingHelp[] = {
      "background noise. Start in the middle; raise it if others miss your first words."},
     {"call_volume", "Call volume",
      "How loud other people sound in calls, on every output."},
+    {"discord_volume", "Discord volume",
+     "Turns down only the people in your call, on every output. The game's sound stays as it is; "
+     "use the PS5's volume for that."},
     {"headset_volume", "Headset volume",
      "Volume of USB and Bluetooth headsets. For TV / Controller, use the PS5's own volume."},
     {"call_game_audio", "Game sound during calls",
      "Game sound in a USB or Bluetooth headset while you are in a call. Lowered while talking turns "
      "the game down whenever someone speaks. Off plays only the call."},
+    {"discord_audio_target", "Discord audio",
+     "Console output follows Settings > Sound. Controller plays the call on the controller's speaker "
+     "or headphone jack so the game can stay on the TV. Without a controller it falls back to the console."},
     {"mute_tv", "Mute TV when using a headset",
      "Keeps the TV silent while a USB or Bluetooth headset plays the game. Turn it off to hear the "
      "game on both."},
@@ -68,6 +74,9 @@ static const struct SettingHelp kSettingHelp[] = {
     {"overlay_open", "Overlay button",
      "How you open the overlay menu in a game: hold Options, or a combo of 2 or more buttons. "
      "Record a combo in the overlay: Settings, Overlay, Record button combo."},
+    {"overlay_mute_chord", "Mute buttons",
+     "Hold these together for a moment while the overlay menu is closed to mute or unmute your mic. "
+     "The game still gets the buttons, so pick ones it does not mind. The DualSense mute button works too."},
     {"overlay_hold", "Button hold time",
      "How long to hold the overlay button before the menu opens. Longer avoids opening it by accident."},
     {"overlay_glance", "Speaker card",
@@ -114,7 +123,8 @@ static const struct SettingHelp kSettingHelp[] = {
 
     // Privacy
     {"share_game", "Share game activity",
-     "Shows the PS5 game you are playing on your Discord profile, with its cover. Covers come from "
+     "Shows the PS5 game you are playing on your Discord profile, with its cover and time played, "
+     "and \"Playing PS5\" while Dcord is open. Only the game's name goes out. Covers come from "
      "prosperopatches.com."},
     {"privacy_data", "Data on this console",
      "Dcord keeps your sign-in (encrypted, per PS5 user), your settings and its logs in /data/dcord. "

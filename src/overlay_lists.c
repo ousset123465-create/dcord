@@ -1,0 +1,248 @@
+// SPDX-License-Identifier: AGPL-3.0-or-later
+// lists.bin v1, the overlay's join-with-rollback and its command arguments (overlay_lists.h).
+// Pure C: no other part of the core, so tests/overlay_lists.c builds it alone.
+#include "overlay_lists.h"
+
+#include <stdio.h>
+#include <string.h>
+
+// At most n bytes of src (whole UTF-8 characters) at out[at]; control characters become spaces.
+// Returns the new length, or -1 when it does not fit in cap (one byte kept for the NUL).
+static int put_text(char *out, int cap, int at, const char *src, int n)
+{
+    if (at < 0)
+        return -1;
+    int len = (int)strlen(src);
+    if (len > n) {
+        len = n;
+        while (len > 0 && ((unsigned char)src[len] & 0xc0) == 0x80)
+            len--; // src[len] begins the first character left out
+    }
+    if (at + len >= cap)
+        return -1;
+    for (int i = 0; i < len; i++)
+        out[at++] = (unsigned char)src[i] < 0x20 || src[i] == 0x7f ? ' ' : src[i];
+    out[at] = 0;
+    return at;
+}
+
+static int put_char(char *out, int cap, int at, char c)
+{
+    if (at < 0 || at + 1 >= cap)
+        return -1;
+    out[at++] = c;
+    out[at] = 0;
+    return at;
+}
+
+// A record's kind and its tab at the start of out.
+static int put_kind(char *out, int cap, char kind)
+{
+    return put_char(out, cap, put_char(out, cap, 0, kind), '	');
+}
+
+static int put_int(char *out, int cap, int at, int v)
+{
+    char n[16];
+    snprintf(n, sizeof n, "%d", v < 0 ? 0 : v);
+    return put_text(out, cap, at, n, 15);
+}
+
+// A record built in one[] goes after out[at] when it fits whole (with its newline). Once one does
+// not fit, *full stops the rest: the order of the records is their priority.
+static int append(char *out, int cap, int at, const char *one, int n, int *full)
+{
+    if (*full || n < 0 || at + n + 1 >= cap) {
+        *full = 1;
+        return at; // dropped whole, and everything after it
+    }
+    memcpy(out + at, one, (size_t)n);
+    out[at + n] = '\n';
+    out[at + n + 1] = 0;
+    return at + n + 1;
+}
+
+int ovl_lists_encode(char *out, int cap, const ovl_lists *l)
+{
+    if (cap > OVL_LISTS_MAX)
+        cap = OVL_LISTS_MAX;
+    if (cap <= 0)
+        return 0;
+    out[0] = 0;
+    char one[512];
+    const int oc = (int)sizeof one;
+    int n = put_kind(one, oc, 'L');
+    n = put_int(one, oc, n, OVL_LISTS_VERSION);
+    n = put_char(one, oc, n, '\t');
+    n = put_int(one, oc, n, l->rev);
+    n = put_char(one, oc, n, '\t');
+    n = put_text(one, oc, n, l->guild, 23);
+    n = put_char(one, oc, n, '\t');
+    n = put_text(one, oc, n, l->current, 23);
+    n = put_char(one, oc, n, '\t');
+    n = put_text(one, oc, n, l->status[0] ? l->status : "ok", 63);
+    int full = 0;
+    int at = append(out, cap, 0, one, n, &full);
+    if (full) {
+        out[0] = 0;
+        return 0; // not even the header
+    }
+    for (int i = 0; !full && i < l->nv && i < OVL_MAX_CHANNELS; i++) {
+        const ovl_channel *c = &l->v[i];
+        n = put_kind(one, oc, 'V');
+        n = put_text(one, oc, n, c->id, 23);
+        n = put_char(one, oc, n, '\t');
+        n = put_int(one, oc, n, c->users);
+        n = put_char(one, oc, n, '\t');
+        n = put_int(one, oc, n, c->limit);
+        n = put_char(one, oc, n, '\t');
+        n = put_int(one, oc, n, c->bitrate);
+        n = put_char(one, oc, n, '\t');
+        n = put_text(one, oc, n, c->name, 48);
+        n = put_char(one, oc, n, '\t');
+        n = put_text(one, oc, n, c->who, 64);
+        at = append(out, cap, at, one, n, &full);
+    }
+    for (int i = 0; !full && i < l->ng && i < OVL_MAX_GUILDS; i++) {
+        const ovl_guild *g = &l->g[i];
+        n = put_kind(one, oc, 'G');
+        n = put_text(one, oc, n, g->id, 23);
+        n = put_char(one, oc, n, '\t');
+        n = put_text(one, oc, n, g->icon, 39);
+        n = put_char(one, oc, n, '\t');
+        n = put_int(one, oc, n, g->in_voice);
+        n = put_char(one, oc, n, '\t');
+        n = put_text(one, oc, n, g->name, 48);
+        at = append(out, cap, at, one, n, &full);
+    }
+    for (int i = 0; !full && i < l->nf && i < OVL_MAX_FRIENDS; i++) {
+        const ovl_friend *f = &l->f[i];
+        n = put_kind(one, oc, 'F');
+        n = put_text(one, oc, n, f->user, 23);
+        n = put_char(one, oc, n, '\t');
+        n = put_text(one, oc, n, f->guild[0] ? f->guild : "0", 23);
+        n = put_char(one, oc, n, '\t');
+        n = put_text(one, oc, n, f->channel, 23);
+        n = put_char(one, oc, n, '\t');
+        n = put_text(one, oc, n, f->avatar, 63);
+        n = put_char(one, oc, n, '\t');
+        n = put_text(one, oc, n, f->name, 48);
+        n = put_char(one, oc, n, '\t');
+        n = put_text(one, oc, n, f->where, 64);
+        at = append(out, cap, at, one, n, &full);
+    }
+    return at;
+}
+
+// A Discord id: 1..23 digits.
+static int is_id(const char *s, size_t n)
+{
+    if (n == 0 || n > 23)
+        return 0;
+    for (size_t i = 0; i < n; i++)
+        if (s[i] < '0' || s[i] > '9')
+            return 0;
+    return 1;
+}
+
+// The next space-separated word of *p: its start and length; *p moves past it.
+static size_t word(const char **p, const char **start)
+{
+    while (**p == ' ')
+        (*p)++;
+    *start = *p;
+    while (**p && **p != ' ')
+        (*p)++;
+    return (size_t)(*p - *start);
+}
+
+int ovl_parse_guild(const char *args, char *guild, size_t cap)
+{
+    const char *p = args ? args : "", *w, *extra;
+    const size_t n = word(&p, &w);
+    if (!is_id(w, n) || n >= cap || word(&p, &extra) != 0)
+        return 0;
+    memcpy(guild, w, n);
+    guild[n] = 0;
+    return 1;
+}
+
+int ovl_parse_join(const char *args, char *guild, size_t gcap, char *channel, size_t ccap)
+{
+    const char *p = args ? args : "", *g, *c, *extra;
+    const size_t gn = word(&p, &g), cn = word(&p, &c);
+    if (!is_id(g, gn) || !is_id(c, cn) || gn >= gcap || cn >= ccap || word(&p, &extra) != 0)
+        return 0;
+    const int dm = gn == 1 && g[0] == '0';
+    memcpy(guild, g, dm ? 0 : gn);
+    guild[dm ? 0 : gn] = 0;
+    memcpy(channel, c, cn);
+    channel[cn] = 0;
+    return 1;
+}
+
+static void copy(char *out, size_t cap, const char *s)
+{
+    snprintf(out, cap, "%s", s ? s : "");
+}
+
+int ovl_join_begin(ovl_join *j, const char *prev_guild, const char *prev_channel, const char *guild,
+                   const char *channel, uint64_t now_ms)
+{
+    if (!channel || !is_id(channel, strlen(channel)))
+        return -1;
+    if (prev_channel && strcmp(prev_channel, channel) == 0)
+        return 1; // already there (a rollback in flight is left as it is)
+    memset(j, 0, sizeof *j);
+    copy(j->guild, sizeof j->guild, guild);
+    copy(j->channel, sizeof j->channel, channel);
+    copy(j->prev_guild, sizeof j->prev_guild, prev_guild);
+    copy(j->prev_channel, sizeof j->prev_channel, prev_channel);
+    j->deadline = now_ms + OVL_JOIN_TIMEOUT_MS;
+    j->phase = OVL_JOIN_WAIT;
+    return 0;
+}
+
+ovl_join_action ovl_join_step(ovl_join *j, const char *state, const char *channel, const char *error,
+                              uint64_t now_ms)
+{
+    if (j->phase == OVL_JOIN_IDLE)
+        return OVL_ACT_NONE;
+    state = state ? state : "";
+    channel = channel ? channel : "";
+    const char *want = j->phase == OVL_JOIN_WAIT ? j->channel : j->prev_channel;
+    const int there = strcmp(channel, want) == 0;
+    if (there && strcmp(state, "connected") == 0) {
+        const ovl_join_action done = j->phase == OVL_JOIN_WAIT ? OVL_ACT_DONE : OVL_ACT_RESTORED;
+        j->phase = OVL_JOIN_IDLE;
+        return done;
+    }
+    const int failed = strcmp(state, "error") == 0;
+    // voice.c's own fallback for a switch Discord never confirmed: still in the previous call.
+    if (j->phase == OVL_JOIN_WAIT && j->prev_channel[0] && strcmp(channel, j->prev_channel) == 0 &&
+        strcmp(state, "connected") == 0) {
+        copy(j->why, sizeof j->why, "Discord did not confirm the switch");
+        j->phase = OVL_JOIN_IDLE;
+        return OVL_ACT_RESTORED;
+    }
+    // Another call (the app joined elsewhere), or left meanwhile (voice_leave clears the channel):
+    // no longer ours to watch. An error is ours whatever channel it names.
+    if (!failed && !there) {
+        j->phase = OVL_JOIN_IDLE;
+        return OVL_ACT_CANCELLED;
+    }
+    if (!failed && now_ms < j->deadline)
+        return OVL_ACT_NONE; // joining, connecting, securing
+    if (j->phase == OVL_JOIN_WAIT) {
+        copy(j->why, sizeof j->why, failed ? (error && error[0] ? error : "the join failed") : "timed out");
+        if (j->prev_channel[0]) {
+            j->phase = OVL_JOIN_ROLLBACK;
+            j->deadline = now_ms + OVL_JOIN_TIMEOUT_MS;
+            return OVL_ACT_ROLLBACK;
+        }
+    } else
+        copy(j->why, sizeof j->why,
+             failed ? (error && error[0] ? error : "rejoining failed") : "rejoining timed out");
+    j->phase = OVL_JOIN_IDLE;
+    return OVL_ACT_FAILED;
+}

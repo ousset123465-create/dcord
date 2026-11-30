@@ -1,0 +1,382 @@
+// SPDX-License-Identifier: AGPL-3.0-or-later
+// The core data behind the app's server rail, friends list and call actions:
+//   - user_audio.c: per-user volume 0..200 % and "mute for me", the gain the mixer applies,
+//     persistence;
+//   - guild_folders.c: PreloadedUserSettings.guild_folders out of base64 protobuf;
+//   - chat.c: READY relationships (friends, requests in/out), folders from user_settings_proto
+//     and the legacy JSON, RELATIONSHIP_ADD/REMOVE, presence activity types and custom status,
+//     USER_SETTINGS_PROTO_UPDATE (partial and full), and empty voice channels kept with their
+//     position and category.
+#include <assert.h>
+#include <stdio.h>
+#include <stdlib.h>
+#include <string.h>
+#include <unistd.h>
+
+#include <cJSON.h>
+
+#include "chat.h"
+#include "guild_folders.h"
+#include "user_audio.h"
+
+// main.c's, which this test does not link (as tests/gateway.c).
+int core_sign_out(void)
+{
+    return -1;
+}
+void core_quit(int forget_token)
+{
+    (void)forget_token;
+}
+void core_end_calls(void)
+{
+}
+void app_alert(const char *context, const char *text, const char *icon, int urgent)
+{
+    (void)context, (void)text, (void)icon, (void)urgent;
+}
+
+// ---- a tiny protobuf writer for fixtures ----
+typedef struct {
+    uint8_t b[4096];
+    size_t n;
+} buf;
+
+static void put_byte(buf *o, uint8_t v)
+{
+    assert(o->n < sizeof o->b);
+    o->b[o->n++] = v;
+}
+static void put_varint(buf *o, uint64_t v)
+{
+    while (v >= 0x80) {
+        put_byte(o, (uint8_t)(v | 0x80));
+        v >>= 7;
+    }
+    put_byte(o, (uint8_t)v);
+}
+static void put_key(buf *o, unsigned field, unsigned wire)
+{
+    put_varint(o, (uint64_t)field << 3 | wire);
+}
+static void put_bytes(buf *o, unsigned field, const void *p, size_t n)
+{
+    put_key(o, field, 2);
+    put_varint(o, n);
+    for (size_t i = 0; i < n; i++)
+        put_byte(o, ((const uint8_t *)p)[i]);
+}
+static void put_fixed64_raw(buf *o, uint64_t v)
+{
+    for (int i = 0; i < 8; i++)
+        put_byte(o, (uint8_t)(v >> (8 * i)));
+}
+static void put_packed_fixed64(buf *o, unsigned field, const uint64_t *v, int n)
+{
+    buf inner = {0};
+    for (int i = 0; i < n; i++)
+        put_fixed64_raw(&inner, v[i]);
+    put_bytes(o, field, inner.b, inner.n);
+}
+static void put_wrapped_varint(buf *o, unsigned field, uint64_t v)
+{
+    buf inner = {0};
+    put_key(&inner, 1, 0);
+    put_varint(&inner, v);
+    put_bytes(o, field, inner.b, inner.n);
+}
+static void put_wrapped_string(buf *o, unsigned field, const char *s)
+{
+    buf inner = {0};
+    put_bytes(&inner, 1, s, strlen(s));
+    put_bytes(o, field, inner.b, inner.n);
+}
+
+static char *base64(const uint8_t *p, size_t n)
+{
+    static const char *abc = "ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789+/";
+    char *out = malloc(n * 4 / 3 + 8), *o = out;
+    for (size_t i = 0; i < n; i += 3) {
+        const uint32_t v = (uint32_t)p[i] << 16 | (i + 1 < n ? (uint32_t)p[i + 1] << 8 : 0) | (i + 2 < n ? p[i + 2] : 0);
+        *o++ = abc[v >> 18 & 63];
+        *o++ = abc[v >> 12 & 63];
+        *o++ = i + 1 < n ? abc[v >> 6 & 63] : '=';
+        *o++ = i + 2 < n ? abc[v & 63] : '=';
+    }
+    *o = 0;
+    return out;
+}
+
+// PreloadedUserSettings with an unrelated field, then guild_folders: a named, coloured folder
+// of 111 and 222, a lone server 333, and the legacy guild_positions.
+static char *settings_b64(int with_folders, uint64_t lone)
+{
+    buf folder = {0}, lone_folder = {0}, folders = {0}, top = {0};
+    const uint64_t pair[] = {111, 222}, positions[] = {333, 111, 222};
+    put_packed_fixed64(&folder, 1, pair, 2);
+    put_wrapped_varint(&folder, 2, 4242);
+    put_wrapped_string(&folder, 3, "Games");
+    put_wrapped_varint(&folder, 4, 0x33aa55);
+    put_key(&lone_folder, 1, 1); // unpacked fixed64: also valid protobuf
+    put_fixed64_raw(&lone_folder, lone);
+    put_bytes(&folders, 1, lone_folder.b, lone_folder.n);
+    put_bytes(&folders, 1, folder.b, folder.n);
+    put_packed_fixed64(&folders, 2, positions, 3);
+    put_key(&top, 3, 0); // some other setting (a varint)
+    put_varint(&top, 1);
+    if (with_folders)
+        put_bytes(&top, 14, folders.b, folders.n);
+    put_bytes(&top, 21, "x", 1); // and another after it
+    return base64(top.b, top.n);
+}
+
+static void test_user_audio(void)
+{
+    char dir[] = "/tmp/core-data-XXXXXX";
+    assert(mkdtemp(dir));
+    ua_init(dir);
+    int v, m;
+    ua_get("1001", &v, &m);
+    assert(v == 100 && m == 0 && ua_gain_q8("1001") == 256);
+    assert(ua_set("1001", 150, -1) == 0);
+    ua_get("1001", &v, &m);
+    assert(v == 150 && m == 0 && ua_gain_q8("1001") == 384);
+    assert(ua_set("1001", -1, 1) == 0); // mute keeps the volume
+    ua_get("1001", &v, &m);
+    assert(v == 150 && m == 1 && ua_gain_q8("1001") == 0);
+    assert(ua_set("2002", 200, 0) == 0 && ua_gain_q8("2002") == 512);
+    assert(ua_set("3003", 0, 0) == 0 && ua_gain_q8("3003") == 0);
+    // Bad input is refused and changes nothing.
+    assert(ua_set("12ab", 50, 0) == -1 && ua_set("", 50, 0) == -1 && ua_set(NULL, 50, 0) == -1);
+    assert(ua_set("1001", 201, -1) == -1 && ua_set("1001", -2, -1) == -1 && ua_set("1001", -1, 2) == -1);
+    ua_entry list[8];
+    assert(ua_list(list, 8) == 3);
+    // Kept across a restart.
+    ua_init(dir);
+    assert(ua_list(list, 8) == 3);
+    ua_get("1001", &v, &m);
+    assert(v == 150 && m == 1);
+    // Back at the defaults: dropped (and from the file).
+    assert(ua_set("1001", 100, 0) == 0 && ua_list(list, 8) == 2);
+    ua_init(dir);
+    assert(ua_list(list, 8) == 2);
+    ua_clear();
+    assert(ua_list(list, 8) == 0);
+    char file[64];
+    snprintf(file, sizeof file, "%s/user_audio", dir);
+    unlink(file);
+    rmdir(dir);
+    ua_init(NULL);
+
+    // The mix: 100 % is a plain add, 200 % doubles, 50 % halves, 0 adds nothing.
+    int32_t acc[4] = {0};
+    const int16_t pcm[4] = {1000, -1000, 32767, -32768};
+    ua_mix_add(acc, pcm, 4, 256);
+    assert(acc[0] == 1000 && acc[1] == -1000 && acc[2] == 32767 && acc[3] == -32768);
+    memset(acc, 0, sizeof acc);
+    ua_mix_add(acc, pcm, 4, 512);
+    assert(acc[0] == 2000 && acc[2] == 65534 && acc[3] == -65536);
+    memset(acc, 0, sizeof acc);
+    ua_mix_add(acc, pcm, 4, 128);
+    assert(acc[0] == 500 && acc[1] == -500);
+    memset(acc, 0, sizeof acc);
+    ua_mix_add(acc, pcm, 4, 0);
+    assert(acc[0] == 0 && acc[3] == 0);
+    puts("user audio: defaults, 0-200 % gain, mute for me keeps the volume, bad input refused, saved and reloaded, "
+         "defaults dropped, mix at 0/50/100/200 % passed");
+}
+
+static void test_folders(void)
+{
+    gf_settings *s = malloc(sizeof *s);
+    char *b64 = settings_b64(1, 333);
+    assert(gf_parse_base64(b64, s) == 1);
+    assert(s->nfolders == 2);
+    assert(!s->folders[0].has_id && s->folders[0].count == 1 && strcmp(s->guilds[0], "333") == 0);
+    const gf_folder *f = &s->folders[1];
+    assert(f->has_id && f->id == 4242 && f->has_name && strcmp(f->name, "Games") == 0);
+    assert(f->has_color && f->color == 0x33aa55 && f->count == 2);
+    assert(strcmp(s->guilds[f->first], "111") == 0 && strcmp(s->guilds[f->first + 1], "222") == 0);
+    assert(s->npositions == 3 && strcmp(s->positions[0], "333") == 0);
+    cJSON *j = gf_json(s);
+    char *text = cJSON_PrintUnformatted(j);
+    assert(strstr(text, "{\"id\":null,\"name\":null,\"color\":null,\"guilds\":[\"333\"]}"));
+    assert(strstr(text, "{\"id\":\"4242\",\"name\":\"Games\",\"color\":3385941,\"guilds\":[\"111\",\"222\"]}"));
+    free(text);
+    cJSON_Delete(j);
+    free(b64);
+    // A message without guild_folders (a partial update about something else): 0.
+    b64 = settings_b64(0, 333);
+    assert(gf_parse_base64(b64, s) == 0);
+    free(b64);
+    // Malformed: a bad base64 character, a length past the end, a group wire type.
+    assert(gf_parse_base64("AA*A", s) == -1);
+    const uint8_t past[] = {0x72, 0x10, 0x01};      // field 14, length 16, one byte
+    const uint8_t group[] = {0x0b};                 // field 1, wire 3
+    const uint8_t packed_odd[] = {0x72, 0x04, 0x0a, 0x02, 0x0a, 0x01}; // folder ids not a multiple of 8
+    assert(gf_parse(past, sizeof past, s) == -1 && gf_parse(group, sizeof group, s) == -1);
+    assert(gf_parse(packed_odd, sizeof packed_odd, s) == -1);
+    // base64 without padding and URL-safe letters decode too.
+    uint8_t out[8];
+    assert(gf_base64("_-8", out, sizeof out) == 2 && out[0] == 0xff && out[1] == 0xef);
+    free(s);
+    puts("guild folders: lone servers and named/coloured folders in order, legacy positions, partial update, "
+         "malformed input refused, base64 variants passed");
+}
+
+// The tree as the app gets it.
+static cJSON *tree_now(void)
+{
+    char *s = chat_tree_json();
+    assert(s);
+    cJSON *t = cJSON_Parse(s);
+    free(s);
+    assert(t);
+    return t;
+}
+
+static int has_id(cJSON *array, const char *id)
+{
+    cJSON *v;
+    cJSON_ArrayForEach(v, array)
+        if (cJSON_IsString(v) && strcmp(v->valuestring, id) == 0)
+            return 1;
+    return 0;
+}
+
+static cJSON *parse(const char *json)
+{
+    cJSON *d = cJSON_Parse(json);
+    assert(d);
+    return d;
+}
+
+static void dispatch(const char *type, const char *json)
+{
+    cJSON *d = parse(json);
+    chat_dispatch(type, d);
+    cJSON_Delete(d);
+}
+
+static void test_chat(void)
+{
+    char *proto = settings_b64(1, 900);
+    char ready[4096];
+    snprintf(ready, sizeof ready,
+             "{\"user\":{\"id\":\"1\",\"username\":\"me\"},"
+             "\"users\":[{\"id\":\"10\",\"username\":\"ana\"},{\"id\":\"11\",\"username\":\"ben\"},"
+             "{\"id\":\"12\",\"username\":\"cy\"}],"
+             "\"relationships\":[{\"id\":\"10\",\"type\":1},{\"id\":\"11\",\"type\":3},{\"id\":\"12\",\"type\":4},"
+             "{\"id\":\"13\",\"type\":2}],"
+             "\"user_settings_proto\":\"%s\","
+             "\"guilds\":[{\"id\":\"900\",\"owner_id\":\"1\",\"name\":\"Night\",\"roles\":[],"
+             "\"channels\":["
+             "{\"id\":\"50\",\"type\":4,\"name\":\"Voice\",\"position\":1},"
+             "{\"id\":\"51\",\"type\":2,\"name\":\"Empty room\",\"position\":3,\"parent_id\":\"50\",\"user_limit\":4},"
+             "{\"id\":\"52\",\"type\":2,\"name\":\"Busy room\",\"position\":2,\"parent_id\":\"50\"},"
+             "{\"id\":\"53\",\"type\":0,\"name\":\"general\",\"position\":0}],"
+             "\"voice_states\":[{\"user_id\":\"10\",\"channel_id\":\"52\"}]}],"
+             "\"private_channels\":[]}",
+             proto);
+    free(proto);
+    dispatch("READY", ready);
+    cJSON *t = tree_now();
+    assert(has_id(cJSON_GetObjectItem(t, "friends"), "10") && !has_id(cJSON_GetObjectItem(t, "friends"), "13"));
+    assert(has_id(cJSON_GetObjectItem(t, "requests_in"), "11"));
+    assert(has_id(cJSON_GetObjectItem(t, "requests_out"), "12"));
+    cJSON *folders = cJSON_GetObjectItem(t, "folders");
+    assert(cJSON_GetArraySize(folders) == 2);
+    assert(has_id(cJSON_GetObjectItem(cJSON_GetArrayItem(folders, 0), "guilds"), "900"));
+    assert(strcmp(cJSON_GetStringValue(cJSON_GetObjectItem(cJSON_GetArrayItem(folders, 1), "name")), "Games") == 0);
+    // Both voice channels are in rooms, the empty one too, with position, category and limit.
+    cJSON *rooms = cJSON_GetObjectItem(cJSON_GetArrayItem(cJSON_GetObjectItem(t, "guilds"), 0), "rooms"), *r;
+    int seen = 0;
+    cJSON_ArrayForEach(r, rooms)
+    {
+        const char *id = cJSON_GetStringValue(cJSON_GetObjectItem(r, "id"));
+        if (strcmp(id, "51") == 0) {
+            seen++;
+            assert(cJSON_GetObjectItem(r, "position")->valueint == 3);
+            assert(strcmp(cJSON_GetStringValue(cJSON_GetObjectItem(r, "parent_id")), "50") == 0);
+            assert(cJSON_GetObjectItem(r, "user_limit")->valueint == 4);
+        }
+        seen += strcmp(id, "52") == 0;
+    }
+    assert(seen == 2);
+    cJSON_Delete(t);
+    // The participant data the overlay panel reads: ana (a friend) in Busy room, at 50 % and
+    // muted for this console only.
+    assert(ua_set("10", 50, 1) == 0);
+    chat_person people[4];
+    char call[64];
+    assert(chat_call_people("52", call, sizeof call, people, 4) == 1 && strcmp(call, "Busy room") == 0);
+    assert(strcmp(people[0].id, "10") == 0 && people[0].volume == 50 && people[0].local_mute == 1);
+    assert(people[0].is_friend == 1 && people[0].request_out == 0);
+    ua_clear();
+
+    // Our request is accepted: friends now. Ben's request is withdrawn.
+    dispatch("RELATIONSHIP_ADD", "{\"id\":\"12\",\"type\":1,\"user\":{\"id\":\"12\",\"username\":\"cy\"}}");
+    dispatch("RELATIONSHIP_REMOVE", "{\"id\":\"11\",\"type\":3}");
+    dispatch("RELATIONSHIP_ADD", "{\"id\":\"14\",\"type\":4,\"user\":{\"id\":\"14\",\"username\":\"dee\"}}");
+    t = tree_now();
+    assert(has_id(cJSON_GetObjectItem(t, "friends"), "12") && !has_id(cJSON_GetObjectItem(t, "requests_out"), "12"));
+    assert(!has_id(cJSON_GetObjectItem(t, "requests_in"), "11"));
+    assert(has_id(cJSON_GetObjectItem(t, "requests_out"), "14"));
+    assert(cJSON_GetObjectItem(cJSON_GetObjectItem(t, "users"), "14")); // the name resolves
+    cJSON_Delete(t);
+
+    // Presence: the custom status and the listening activity with its details.
+    dispatch("PRESENCE_UPDATE",
+             "{\"user\":{\"id\":\"10\"},\"status\":\"dnd\",\"activities\":["
+             "{\"type\":4,\"name\":\"Custom Status\",\"state\":\"brb dinner\"},"
+             "{\"type\":2,\"name\":\"Spotify\",\"details\":\"Some Song\"},{\"type\":0,\"name\":\"Later game\"}]}");
+    t = tree_now();
+    cJSON *p = cJSON_GetObjectItem(cJSON_GetObjectItem(t, "presence"), "10");
+    assert(strcmp(cJSON_GetStringValue(cJSON_GetObjectItem(p, "status")), "dnd") == 0);
+    assert(strcmp(cJSON_GetStringValue(cJSON_GetObjectItem(p, "custom")), "brb dinner") == 0);
+    assert(strcmp(cJSON_GetStringValue(cJSON_GetObjectItem(p, "activity")), "Spotify") == 0);
+    assert(cJSON_GetObjectItem(p, "activity_type")->valueint == 2);
+    assert(strcmp(cJSON_GetStringValue(cJSON_GetObjectItem(p, "activity_details")), "Some Song") == 0);
+    cJSON_Delete(t);
+
+    // A settings update about something else keeps the folders; one with folders replaces them.
+    const long before = chat_tree_version();
+    char upd[2048];
+    char *other = settings_b64(0, 0);
+    snprintf(upd, sizeof upd, "{\"settings\":{\"type\":1,\"proto\":\"%s\"},\"partial\":true}", other);
+    free(other);
+    dispatch("USER_SETTINGS_PROTO_UPDATE", upd);
+    assert(chat_tree_version() == before); // nothing changed: no new version for the app
+    t = tree_now();
+    assert(cJSON_GetArraySize(cJSON_GetObjectItem(t, "folders")) == 2);
+    cJSON_Delete(t);
+    char *moved = settings_b64(1, 777);
+    snprintf(upd, sizeof upd, "{\"settings\":{\"type\":1,\"proto\":\"%s\"},\"partial\":true}", moved);
+    free(moved);
+    dispatch("USER_SETTINGS_PROTO_UPDATE", upd);
+    assert(chat_tree_version() > before);
+    t = tree_now();
+    assert(has_id(cJSON_GetObjectItem(cJSON_GetArrayItem(cJSON_GetObjectItem(t, "folders"), 0), "guilds"), "777"));
+    cJSON_Delete(t);
+
+    // A gateway without proto settings: the JSON guild_folders.
+    dispatch("READY", "{\"user\":{\"id\":\"1\"},\"relationships\":[],\"guilds\":[],\"private_channels\":[],"
+                      "\"user_settings\":{\"guild_folders\":[{\"id\":null,\"guild_ids\":[\"5\"]},"
+                      "{\"id\":99,\"name\":\"Work\",\"color\":255,\"guild_ids\":[\"6\",\"7\"]}]}}");
+    t = tree_now();
+    folders = cJSON_GetObjectItem(t, "folders");
+    assert(cJSON_GetArraySize(folders) == 2);
+    assert(strcmp(cJSON_GetStringValue(cJSON_GetObjectItem(cJSON_GetArrayItem(folders, 1), "id")), "99") == 0);
+    assert(has_id(cJSON_GetObjectItem(cJSON_GetArrayItem(folders, 1), "guilds"), "7"));
+    cJSON_Delete(t);
+    puts("chat data: friends/requests from READY and RELATIONSHIP_ADD/REMOVE, folders from user_settings_proto and "
+         "JSON, partial settings updates, presence custom status + activity type, empty voice channels kept, call people with local volume/mute and friend state passed");
+}
+
+int main(void)
+{
+    test_user_audio();
+    test_folders();
+    test_chat();
+    return 0;
+}

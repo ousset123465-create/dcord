@@ -18,7 +18,7 @@ static pref prefs[] = {
     {"golive_quality", 0, 3, 0, 0}, // broadcast.h bc_profile: 720p30, 720p60, 1080p30, 1080p60
     {"golive_method", 0, 1, 0, 0}, // parked: effective_value forces 0; restore it and broadcast.c to enable Remote Play
     {"golive_bitrate", 0, 19, 0, 0}, // broadcast.c bitrate_for: 0 recommended, n: n + 1 Mbit/s (wireless)
-    {"golive_keep_pad", 0, 1, 0, 0}, // broadcast.c: Go Live leaves the USB controller on the console (no pad takeover)
+    {"golive_keep_pad", 0, 1, 1, 0}, // broadcast.c: Go Live leaves the USB controller on the console (no pad takeover)
     {"golive_codec", 0, 2, 0, 0},    // Go Live video codec: 0 AVC/H.264 (Discord-decodable), 1 AVC forced, 2 HEVC (HDR, NOT Discord-decodable)
     {"golive_hdr", 0, 1, 0, 0},      // request HDR dynamic range: 0 SDR tone-mapped (console HDR may stay on), 1 HDR (HEVC only)
     {"mic_gain", 0, 10, 5, 5},      // 5 = as captured, 10 = twice
@@ -26,8 +26,10 @@ static pref prefs[] = {
     {"mic_agc", 0, 1, 1, 1},        // automatic mic level (mic_agc.h)
     {"mute_tv", 0, 1, 1, 1},        // TV silent while a Bluetooth or USB-audio headset has the game sound (game_audio.cpp)
     {"call_volume", 0, 10, 5, 5},   // the voices heard: 5 = as received, 10 = twice
+    {"discord_volume", 0, 100, 100, 100}, // Discord only (the call mix, voice_audio.c play), in %: never a boost; overlay steps by 5
     {"headset_volume", 0, 10, 10, 10}, // 0 = mute; 1..10 = (step - 10) * 4 dB, never boost
     {"call_game_audio", 0, 2, 1, 1}, // Bluetooth in calls: off, duck, full
+    {"discord_audio_target", 0, 1, 0, 0}, // call audio port: 0 MAIN (console output), 1 PERSONAL (controller speaker/jack); relay_worker.inc
     {"controller_audio", 0, 1, 0, 0}, // opt-in automatic USB mic/speaker capture during calls
     {"speaker", 0, 4, 0, 0},       // Automatic, console/app, USB controller, Bluetooth, USB audio
     {"microphone", 0, 4, 0, 0},
@@ -43,7 +45,7 @@ static pref prefs[] = {
     {"notify_system", 0, 1, 1, 1},  // PS5 alerts while the app is not on screen
     {"notify_live", 0, 1, 0, 0},    // ... and while Go Live is on (they would be on the stream)
     {"quiet_hours", 0, 4, 0, 0},    // notify.c: no sounds, no PS5 alerts
-    {"share_game", 0, 1, 1, 1},     // Discord shows the game in front on this console (gateway.c)
+    {"share_game", 0, 1, 1, 1},     // Discord shows the game in front on this console, or "PS5" for this app (presence.h)
     {"bt_handsfree", 0, 1, 0, 0},   // Bluetooth headset: hands-free for calls even on AirPods (src/bt)
     {"overlay_glance", 0, 2, 1, 1}, // in-game overlay's glance card: 0 off, 1 while someone talks, 2 always
     {"overlay_pill_corner", 0, 3, 1, 1}, // 0 top left, 1 top right, 2 bottom left, 3 bottom right
@@ -53,7 +55,14 @@ static pref prefs[] = {
     {"overlay_open", 0, 1, 0, 0}, // 0 hold Options, 1 custom buttons
     {"overlay_combo", 0, 1048575, 0, 0}, // ShellUI GamePadButtons mask
     {"overlay_hold", 0, 12, 3, 3},  // opening gesture: 0.3 s + this many tenths
+    {"overlay_mute_chord", 0, 3, 1, 1}, // panel closed, held 0.4 s toggles mute: 0 off, 1 Options + Square, 2 L3 + R3, 3 L1 + R1 + Square
     {"overlay_autoload", 0, 1, 0, 0}, // the core starts and the overlay is not loaded: reload the home screen
+    // video receive: 1 = negotiate H.264 video, 0 = audio-only. Default OFF until a decoder exists:
+    // it is enabled (default 1) when the in-app video player ships. Overlay LIVE/CAM badges do not need it.
+    {"video_receive", 0, 1, 0, 0},
+    // Debug only (video_dump.h): with video_receive on, write the first decrypted camera frames
+    // of the call to /data/dcord/video-dump for ffprobe on a PC. 0 off, 1 = 30 frames, 2..600 frames.
+    {"video_dump", 0, 600, 0, 0},
 };
 #define COUNT ((int)(sizeof prefs / sizeof *prefs))
 

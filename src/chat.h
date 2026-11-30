@@ -15,6 +15,11 @@ void chat_reset(void);        // the account is gone (another console user's is 
 // Every gateway dispatch: READY builds the account, the rest keep it current
 // (presence, voice states, read state, DMs) and feed the message event ring.
 void chat_dispatch(const char *type, cJSON *d);
+// Op 8 (Request Guild Members) bodies for people in a server voice channel whose user object
+// the tree lacks: [{"guild_id", "user_ids": [...], "presences": false}], one per server, at
+// most 100 ids each. Empty when everyone is known. The GUILD_MEMBERS_CHUNK answers fill users.
+// Caller frees.
+cJSON *chat_voice_member_requests(void);
 
 // {"me", "guilds", "dms", "users", "friends", "presence", "voice", "reads", "calls", "my_voice"}; caller frees
 char *chat_tree_json(void); // with "version": chat_tree_version() when it was made
@@ -30,8 +35,18 @@ typedef struct {
     char name[64];
     char avatar[40]; // the avatar hash, "" for Discord's default picture
     int muted, deaf; // self or server
+    // The participant actions (the app's call view and the overlay panel): this console's own
+    // playback of them (user_audio.h: ua_set changes it) and whether Add friend applies.
+    int volume;     // 0..200 %, 100 as received
+    int local_mute; // muted for me
+    int is_friend, request_out; // a friend already; our request waits for them
+    int live, cam; // their voice state's self_stream (Go Live) and self_video (camera on)
 } chat_person;
 int chat_call_people(const char *channel_id, char *name, size_t name_cap, chat_person *out, int max);
+// Go Live (self_stream) and camera (self_video) of user_id in our current voice channel (my_voice),
+// from the same voice state records chat_call_people reads. Returns 1 when user_id is in that
+// channel; 0 (and both 0) when not, or before READY. live or cam may be NULL.
+int chat_voice_media(const char *user_id, int *live, int *cam);
 // Where a message worth an alert goes (not quiet, not muted), and a ring: who and where,
 // what, the sender's avatar URL, urgent for a ring. main.c: app_alert (notify.h).
 void chat_set_alert(void (*sink)(const char *context, const char *text, const char *icon, int urgent));
@@ -57,3 +72,11 @@ typedef struct {
     int mine;
 } chat_msg;
 int chat_msg_read(cJSON *m, chat_msg *out);
+
+// The in-game overlay's Voice tab, in one pass under the lock (no JSON of the whole tree): the servers
+// (with how many people are in their voice), the voice channels of guild_id (the first server when
+// guild_id is NULL or not one of ours; its id into out->guild) in Discord's order with who is in each,
+// and the friends in a call we can see (avatar hashes in ahash). out->rev, current and status are the
+// caller's. 0 before READY.
+#include "overlay_lists.h"
+int chat_lists_snapshot(const char *guild_id, ovl_lists *out);

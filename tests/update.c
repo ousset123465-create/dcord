@@ -408,10 +408,12 @@ static struct {
     char *body;
     size_t len;
 } served[4]; // changed only while the thread waits: update_check's lock orders it
+static int fetches; // every request to the fake GitHub (custom_build(): none may happen)
 
 int fake_get_url(const char *url, int (*allowed)(const char *), unsigned long long limit, http_sink sink, void *user)
 {
     char host[256], path[3072];
+    fetches++;
     assert(http_split_url(url, host, path) == 0 && allowed(host));
     for (int i = 0; i < 4 && served[i].url; i++) {
         if (strcmp(served[i].url, url) != 0)
@@ -484,6 +486,120 @@ static void payload_names(void)
         }
     remove_tree(work);
     set_state("none", NULL);
+}
+
+// Whether the file at path holds text anywhere.
+static int contains(const char *path, const char *text)
+{
+    static char all[16384];
+    FILE *f = fopen(path, "rb");
+    size_t n = f ? fread(all, 1, sizeof all - 1, f) : 0;
+    if (f)
+        fclose(f);
+    all[n] = 0;
+    return n > 0 && strstr(all, text) != NULL;
+}
+
+// The marker (src/build_id.h): LF or CRLF, any order, a bad id ignored, no CUSTOM=1 no custom.
+static void build_ids(void)
+{
+    char id[BUILD_ID_MAX];
+    assert(build_id_parse("BUILD_ID=20261130-ovl11\nCUSTOM=1\n", id, sizeof id) == 1 && strcmp(id, "20261130-ovl11") == 0);
+    assert(build_id_parse("# a comment\r\nCUSTOM=1\r\nBUILD_ID=20261130-ovl11\r\n", id, sizeof id) == 1 &&
+           strcmp(id, "20261130-ovl11") == 0);
+    assert(build_id_parse("BUILD_ID=x\nCUSTOM=0\n", id, sizeof id) == 0 && strcmp(id, "x") == 0);
+    assert(build_id_parse("CUSTOM=10\nBUILD_ID=a/b\n", id, sizeof id) == 0 && id[0] == 0);
+    assert(build_id_parse("", id, sizeof id) == 0 && build_id_parse(NULL, id, sizeof id) == 0 && id[0] == 0);
+}
+
+// A custom build: no check reaches GitHub, nothing is offered, started, staged, swapped or
+// rolled back, and the installed files stay as they were.
+static void custom_build(void)
+{
+    char p[400], why[96];
+    remove_tree(app_dir);
+    remove_tree(work);
+    mkdir(app_dir, 0777);
+    snprintf(p, sizeof p, "%s/assets", app_dir), mkdir(p, 0777);
+    snprintf(p, sizeof p, "%s/assets/dcord.elf", app_dir), put_file(p, "custom core");
+    snprintf(p, sizeof p, "%s/version.txt", app_dir), put_file(p, "0.4.0-dev+gabc-ovl11");
+    snprintf(p, sizeof p, "%s/" BUILD_ID_FILE, app_dir), put_file(p, "BUILD_ID=20261130-ovl11\r\nCUSTOM=1\r\n");
+    const char *newer = "[{\"tag_name\":\"v9.0.0\",\"draft\":false,\"assets\":[]}]";
+    serve(0, RELEASES, 200, newer, strlen(newer));
+    fetches = 0;
+    set_state("none", NULL);
+    check(1);
+    assert(fetches == 0 && strcmp(u.state, "none") == 0 && !u.check_error[0] && !u.version[0]);
+    assert(u.custom && strcmp(u.build_id, "20261130-ovl11") == 0);
+    cJSON *j = update_json();
+    assert(cJSON_IsTrue(cJSON_GetObjectItem(j, "custom")) &&
+           strcmp(cJSON_GetStringValue(cJSON_GetObjectItem(j, "build_id")), "20261130-ovl11") == 0);
+    cJSON_Delete(j);
+    update_check(1); // not even queued
+    assert(!u.want_check && strcmp(u.state, "none") == 0);
+    // An offer left from before cannot be started, staged or applied.
+    u.state = "available", u.manifest.size = 10;
+    snprintf(u.zip_url, sizeof u.zip_url, "https://github.com/r/app.zip");
+    assert(update_start(why, sizeof why) != 0 && strcmp(why, CUSTOM_REFUSED) == 0);
+    assert(stage() != 0 && fetches == 0 && !exists(work));
+    u.state = "ready";
+    assert(update_apply() != 0);
+    mkdir(work, 0777);
+    snprintf(p, sizeof p, "%s/staged", work), mkdir(p, 0777);
+    snprintf(p, sizeof p, "%s/staged/eboot.bin", work), put_file(p, "upstream boot");
+    assert(journal_write("staged", "9.0.0", "0.4.0-dev+gabc-ovl11") == 0);
+    apply(); // straight on the thread's function: still refused, the download dropped
+    assert(!exists(work) && !app_has("eboot.bin", NULL) && app_has("assets/dcord.elf", "custom core"));
+    // No roll back either, even with previous/ and a done journal.
+    mkdir(work, 0777);
+    snprintf(p, sizeof p, "%s/previous", work), mkdir(p, 0777);
+    snprintf(p, sizeof p, "%s/previous/version.txt", work), put_file(p, "0.3.0");
+    assert(journal_write("done", "0.4.0-dev+gabc-ovl11", "0.3.0") == 0);
+    load_previous();
+    assert(!u.previous[0] && update_restore() != 0);
+    go_back();
+    assert(app_has("version.txt", "0.4.0-dev+gabc-ovl11") && app_has("assets/dcord.elf", "custom core"));
+    // Without the marker the stock updater is back.
+    snprintf(p, sizeof p, "%s/" BUILD_ID_FILE, app_dir), unlink(p);
+    assert(load_custom() == 0 && !u.custom && !u.build_id[0]);
+    j = update_json();
+    assert(!cJSON_GetObjectItem(j, "custom") && !cJSON_GetObjectItem(j, "build_id"));
+    cJSON_Delete(j);
+    remove_tree(work);
+    memset(&u.manifest, 0, sizeof u.manifest);
+    u.zip_url[0] = 0;
+    set_state("none", NULL);
+}
+
+// The record a replacement leaves (record_replacement): versions, marker and every entry.
+static void replace_record(void)
+{
+    char p[400], last[400], log_path[400];
+    remove_tree(app_dir);
+    remove_tree(work);
+    mkdir(app_dir, 0777);
+    snprintf(p, sizeof p, "%s/assets", app_dir), mkdir(p, 0777);
+    snprintf(p, sizeof p, "%s/version.txt", app_dir), put_file(p, "0.4.0");
+    snprintf(p, sizeof p, "%s/" BUILD_ID_FILE, app_dir), put_file(p, "BUILD_ID=rec-1\n");
+    mkdir(work, 0777);
+    snprintf(p, sizeof p, "%s/staged", work), mkdir(p, 0777);
+    snprintf(p, sizeof p, "%s/staged/assets", work), mkdir(p, 0777);
+    snprintf(p, sizeof p, "%s/staged/newfile", work), put_file(p, "x");
+    snprintf(p, sizeof p, "%s/added", work), put_file(p, "gone-name\n");
+    snprintf(record_dir, sizeof record_dir, "%s", tmp);
+    snprintf(p, sizeof p, "%s/staged", work);
+    char added[400];
+    snprintf(added, sizeof added, "%s/added", work);
+    record_replacement("update", "0.5.0", p, added);
+    snprintf(last, sizeof last, "%s/update-replace-last.txt", tmp);
+    snprintf(log_path, sizeof log_path, "%s/update-replace.log", tmp);
+    assert(has(last, "dcord-replace 1") && contains(last, "\naction update\n") && contains(last, "\ninstalled 0.4.0\n"));
+    assert(contains(last, "\nbuild_id rec-1\n") && contains(last, "\ncustom 0\n") && contains(last, "\nreplaced_by 0.5.0\n"));
+    assert(contains(last, "\nentry replace assets\n") && contains(last, "\nentry add newfile\n") &&
+           contains(last, "\nentry remove gone-name\n") && contains(last, "\nend\n"));
+    assert(contains(log_path, "\naction update\n"));
+    remove_tree(work);
+    unlink(last), unlink(log_path);
 }
 
 // Up to 15 s for the thread to get the updater into state (and its check_error set or not).
@@ -589,11 +705,18 @@ static void flow(void)
     assert(app_has("assets/dcord.elf", "new core") && app_has("assets/dcord.prev.elf", "old core"));
     assert(app_has("assets/ps5-discord.prev.elf", "old core"));
     assert(journal_read(state, version, from) == 0 && strcmp(state, "done") == 0 && strcmp(u.previous, "0.4.0") == 0);
+    // The swap was recorded beside bad_file before it began.
+    char rec[400];
+    snprintf(rec, sizeof rec, "%s/update-replace-last.txt", tmp);
+    assert(contains(rec, "\naction update\n") && contains(rec, "\ninstalled 0.4.0\n") &&
+           contains(rec, "\nreplaced_by 0.5.0\n") && contains(rec, "\nentry replace eboot.bin\n"));
     // Settings' Restore: 0.4.0 back, the zip kept off the launch check, offered by Check.
     assert(update_restore() == 0);
     wait_for("none", -1);
     assert(app_has("eboot.bin", "old boot") && app_has("version.txt", "0.4.0") && !exists(work) && !u.previous[0]);
     assert(app_has("assets/ps5-discord.elf", "old core") && !app_has("assets/dcord.elf", "new core"));
+    assert(contains(rec, "\naction rollback\n") && contains(rec, "\ninstalled 0.5.0\n") &&
+           contains(rec, "\nreplaced_by 0.4.0\n"));
     snprintf(p, sizeof p, "%s 0.5.0", hex);
     assert(has(bad_file, p));
     serve(1, "https://github.com/r/update.txt", 200, text, strlen(text));
@@ -624,8 +747,12 @@ int main(void)
     notes_and_urls();
     small_stack();
     payload_names();
+    build_ids();
+    custom_build();
+    replace_record();
     flow(); // last: its thread stays, waiting
     remove_tree(tmp);
-    puts("update: versions, manifest, signature, zip, swap and undo, restore, notes, URLs, the thread passed");
+    puts("update: versions, manifest, signature, zip, swap and undo, restore, notes, URLs, custom build, replace record, "
+         "the thread passed");
     return 0;
 }

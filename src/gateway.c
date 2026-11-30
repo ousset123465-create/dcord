@@ -17,6 +17,7 @@
 #include "log.h"
 #include "playing.h"
 #include "prefs.h"
+#include "presence.h"
 #include "props.h"
 #include "status.h"
 #include "voice.h"
@@ -30,7 +31,7 @@
 #define CAPABILITIES 1734653
 
 enum { OP_DISPATCH = 0, OP_HEARTBEAT = 1, OP_IDENTIFY = 2, OP_PRESENCE = 3, OP_VOICE_STATE = 4, OP_RESUME = 6, OP_RECONNECT = 7,
-       OP_INVALID_SESSION = 9, OP_HELLO = 10, OP_HEARTBEAT_ACK = 11, OP_GUILD_SUBSCRIPTIONS_BULK = 37 };
+       OP_REQUEST_GUILD_MEMBERS = 8, OP_INVALID_SESSION = 9, OP_HELLO = 10, OP_HEARTBEAT_ACK = 11, OP_GUILD_SUBSCRIPTIONS_BULK = 37 };
 
 typedef struct {
     const char *token;
@@ -50,7 +51,7 @@ typedef struct {
 } gateway;
 
 // READY: the user's linked PlayStation account already posts the game (Sony's own
-// integration), so this session sends none.
+// integration), so this session sends no game (only "PS5" while this app is in front).
 static int sony_shows_game;
 
 // All socket I/O stays on the gateway thread (an mbedTLS context is not safe for a
@@ -125,9 +126,28 @@ static void drop_session(gateway *g)
     g->seq = -1;
 }
 
+// After READY_SUPPLEMENTAL or GUILD_CREATE: the people already in a server voice channel whose
+// user object never came (their voice states carry only an id) are asked for with op 8, so
+// their names and avatars show instead of a blank placeholder. A send error surfaces on the
+// next read.
+static void request_voice_members(gateway *g)
+{
+    cJSON *reqs = chat_voice_member_requests(), *r;
+    int n = 0;
+    while ((r = cJSON_DetachItemFromArray(reqs, 0))) {
+        n += cJSON_GetArraySize(cJSON_GetObjectItem(r, "user_ids"));
+        send_json(g, op_msg(OP_REQUEST_GUILD_MEMBERS, r));
+    }
+    cJSON_Delete(reqs);
+    if (n)
+        LOG("gateway: asked for %d voice members", n);
+}
+
 static void on_dispatch(gateway *g, const char *t, cJSON *d)
 {
     chat_dispatch(t, d);
+    if (strcmp(t, "READY_SUPPLEMENTAL") == 0 || strcmp(t, "GUILD_CREATE") == 0)
+        request_voice_members(g);
     if (strcmp(t, "READY") == 0) {
         const char *sid = cJSON_GetStringValue(cJSON_GetObjectItem(d, "session_id"));
         const char *url = cJSON_GetStringValue(cJSON_GetObjectItem(d, "resume_gateway_url"));
@@ -358,51 +378,35 @@ static int send_voice_state(gateway *g, const voice_op4 *v)
     return send_json(g, op_msg(OP_VOICE_STATE, d));
 }
 
-// Discord's "Playing <game>": a look every 15 s, op 3 only on a change (Discord allows
-// about 5 presence updates a minute). A RESUME keeps the session's presence; READY starts none.
-// The cover arrives a look or two after the name, and is sent then.
+// Discord's "Playing <game>", or "Playing PS5" while this app is in front (presence.h): a
+// look every 15 s, op 3 only on a change (Discord allows about 5 presence updates a minute).
+// A RESUME keeps the session's presence; READY starts none. The cover arrives a look or two
+// after the name, and is sent then.
 static int send_game(gateway *g)
 {
     static char seen[128];
-    static int64_t since; // when the game in front was first seen: Discord shows the time played
+    static int64_t since; // when the text was first seen: Discord counts the time up from it
     int64_t now = now_ms();
     if (now < g->game_check)
         return 0;
     g->game_check = now + 15000;
-    char title[16], name[128] = "", cover[512] = "";
-    if (prefs_get("share_game") && !sony_shows_game)
+    char title[16] = "", name[128] = "", text[128], cover[512] = "";
+    int share = prefs_get("share_game");
+    if (share)
         playing_now(title, name, sizeof name);
-    if (name[0])
+    presence_text(share, sony_shows_game, title, name, share && !title[0] && presence_own_front(), text, sizeof text);
+    if (title[0] && text[0])
         playing_cover(title, g->token, cover, sizeof cover);
-    if (strcmp(name, seen) != 0) {
-        snprintf(seen, sizeof seen, "%s", name);
+    if (strcmp(text, seen) != 0) {
+        snprintf(seen, sizeof seen, "%s", text);
         since = (int64_t)time(NULL) * 1000;
     }
-    if (strcmp(name, g->game) == 0 && strcmp(cover, g->cover) == 0)
+    if (strcmp(text, g->game) == 0 && strcmp(cover, g->cover) == 0)
         return 0;
-    snprintf(g->game, sizeof g->game, "%s", name);
+    snprintf(g->game, sizeof g->game, "%s", text);
     snprintf(g->cover, sizeof g->cover, "%s", cover);
-    cJSON *d = cJSON_CreateObject();
-    cJSON_AddStringToObject(d, "status", "unknown"); // as IDENTIFY: the status set elsewhere stays
-    cJSON_AddNumberToObject(d, "since", 0);
-    cJSON *acts = cJSON_AddArrayToObject(d, "activities");
-    if (name[0]) {
-        cJSON *a = cJSON_CreateObject();
-        cJSON_AddNumberToObject(a, "type", 0);
-        cJSON_AddStringToObject(a, "name", name);
-        cJSON_AddNumberToObject(cJSON_AddObjectToObject(a, "timestamps"), "start", (double)since);
-        if (PLAYING_APP_ID[0]) // its icon when there is no cover
-            cJSON_AddStringToObject(a, "application_id", PLAYING_APP_ID);
-        if (cover[0]) {
-            cJSON *assets = cJSON_AddObjectToObject(a, "assets");
-            cJSON_AddStringToObject(assets, "large_image", cover);
-            cJSON_AddStringToObject(assets, "large_text", name);
-        }
-        cJSON_AddItemToArray(acts, a);
-    }
-    cJSON_AddFalseToObject(d, "afk");
-    LOG("gateway: playing %s", name[0] ? name : "nothing");
-    return send_json(g, op_msg(OP_PRESENCE, d));
+    LOG("gateway: playing %s", text[0] ? text : "nothing");
+    return send_json(g, op_msg(OP_PRESENCE, presence_update(text, since, PLAYING_APP_ID, cover)));
 }
 
 // Called on the gateway thread between reads.

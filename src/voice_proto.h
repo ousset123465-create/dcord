@@ -21,6 +21,11 @@ size_t voice_gcm_open(const uint8_t key[32], const uint8_t *pkt, size_t len, uin
 // RTCP from the media server (rtpsize): the first 8 bytes (header, sender SSRC) are the clear
 // additional data. Returns the plain length, 0 on bad tag or size.
 size_t voice_gcm_open_rtcp(const uint8_t key[32], const uint8_t *pkt, size_t len, uint8_t *out, size_t cap);
+// Our RTCP to the media server (PLI for video receive), the mirror of open_rtcp: 8 clear bytes,
+// then ciphertext | tag(16) | counter(4). The counter is the connection's one RTP counter.
+// HYPOTHESIS until Discord is seen honouring a sealed PLI. cap >= len + 20.
+size_t voice_gcm_seal_rtcp(const uint8_t key[32], uint32_t counter, const uint8_t *pkt, size_t len,
+                           uint8_t *out, size_t cap);
 
 // What viewers report about one sent SSRC, summed over the RTCP packets given to rtcp_parse.
 typedef struct {
@@ -73,6 +78,42 @@ char *voice_json_identify(const char *server_id, const char *user_id, const char
 char *voice_json_resume(const char *server_id, const char *session_id, const char *token, int64_t seq_ack);
 char *voice_json_heartbeat(int64_t nonce, int64_t seq_ack);
 char *voice_json_select_udp(const char *address, uint16_t port, const char *mode);
+
+// Video receive (docs/VIDEO-RECEIVE-PLAN.md section 2). With video 0 these are exactly the
+// functions above; with 1 identify adds video:true and streams [{type video, rid 100,
+// quality 100}], and select protocol adds codecs: opus PT 120 and H264 PT 101 / RTX 102 with
+// encode:false, decode:true.
+#define VOICE_PT_OPUS 120
+#define VOICE_PT_H264 101
+#define VOICE_PT_H264_RTX 102
+char *voice_json_identify_video(const char *server_id, const char *user_id, const char *session_id,
+                                const char *token, int dave_max_version, int video);
+char *voice_json_select_udp_video(const char *address, uint16_t port, const char *mode, int video);
+// Op 12 with our camera off: {audio_ssrc, video_ssrc:0, rtx_ssrc:0, streams:[]}. Discord
+// disconnects with "Invalid SSRC" if no op 12 was sent before video flows (userdoccers).
+char *voice_json_video_off(uint32_t audio_ssrc);
+// Op 15 MEDIA_SINK_WANTS {"any": quality}: 0..100, 0 disables every stream.
+char *voice_json_sink_wants_any(int quality);
+
+// Op 12 from the server: one user's video SSRCs. video_ssrc 0 means the camera is off.
+#define VOICE_VIDEO_STREAMS 4
+typedef struct {
+    uint32_t ssrc, rtx_ssrc;
+    char rid[8];
+    int quality; // -1 when absent
+    int active;  // 1, 0, or -1 when absent
+} voice_video_stream;
+typedef struct {
+    char user_id[32];
+    uint32_t audio_ssrc, video_ssrc, rtx_ssrc;
+    int n_streams; // streams with a nonzero ssrc, at most VOICE_VIDEO_STREAMS
+    voice_video_stream streams[VOICE_VIDEO_STREAMS];
+} voice_video_user;
+struct cJSON;
+// d is the op's "d" object. Returns 0, or -1 without a usable user_id.
+int voice_op12_parse(const struct cJSON *d, voice_video_user *out);
+// 1 when the user sends video: a nonzero video_ssrc or an active stream.
+int voice_video_user_on(const voice_video_user *u);
 // SPEAKING (op 5): {speaking: 1 voice | 2 soundshare | 0, delay: 0, ssrc}.
 char *voice_json_speaking(int speaking, uint32_t ssrc);
 // Any opcode with a {"transition_id":N} payload (op 23 ready, op 31 invalid commit).

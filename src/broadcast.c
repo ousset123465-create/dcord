@@ -87,6 +87,9 @@ void bc_set_sink(const bc_sink *s)
 static unsigned wl_frames, wl_keyframes, wl_first_idr_bytes;
 static int wl_last_nal = -1;
 
+// bc_diag.c, absent from the capture-test link: weak, skipped there.
+void bc_diag_audio(const char *when) __attribute__((weak));
+
 static void bc_diag(const char *fmt, ...)
 {
     (void)mkdir(BC_DIAG_DIR, 0755);
@@ -262,6 +265,8 @@ static const char *run_wireless(void)
                 hdr ? "HDR-requested(HEVC only)" : "SDR(tone-mapped; console HDR can stay on)",
                 prefs_get("golive_keep_pad"));
     }
+    if (bc_diag_audio)
+        bc_diag_audio("Go Live start");
     const char *why = capture_run(&p);
     bc_diag("=== Go Live end: frames=%u keyframes=%u first_idr_bytes=%u last_nal=%d why=%s ===",
             (unsigned)wl_frames, (unsigned)wl_keyframes, (unsigned)wl_first_idr_bytes, (int)wl_last_nal,

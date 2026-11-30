@@ -1,0 +1,245 @@
+// SPDX-License-Identifier: AGPL-3.0-or-later
+// src/overlay_lists.c alone (no core): lists.bin v1 round trip and limits, the command arguments,
+// the join-with-rollback machine (error, timeout, cancel, restore) and the Discord volume gain.
+// Build: cc -std=gnu11 -Wall -Wextra -Werror tests/overlay_lists.c src/overlay_lists.c
+#include "../src/overlay_lists.h"
+
+#include <assert.h>
+#include <stdio.h>
+#include <string.h>
+
+static ovl_lists in, out; // ~19 KB each: off the stack
+static char feed[OVL_LISTS_MAX + 64];
+
+static void sample(ovl_lists *l)
+{
+    memset(l, 0, sizeof *l);
+    l->rev = 7;
+    snprintf(l->guild, sizeof l->guild, "111");
+    snprintf(l->current, sizeof l->current, "222");
+    snprintf(l->status, sizeof l->status, "ok");
+    l->ng = 2;
+    snprintf(l->g[0].id, sizeof l->g[0].id, "111");
+    snprintf(l->g[0].icon, sizeof l->g[0].icon, "a_abc");
+    snprintf(l->g[0].name, sizeof l->g[0].name, "Night Shift");
+    l->g[0].in_voice = 3;
+    snprintf(l->g[1].id, sizeof l->g[1].id, "112");
+    snprintf(l->g[1].name, sizeof l->g[1].name, "Caf\xc3\xa9 \xc2\xb7 Club");
+    l->nv = 2;
+    snprintf(l->v[0].id, sizeof l->v[0].id, "222");
+    snprintf(l->v[0].name, sizeof l->v[0].name, "General");
+    snprintf(l->v[0].who, sizeof l->v[0].who, "Mira, Theo");
+    l->v[0].users = 2;
+    l->v[0].limit = 10;
+    l->v[0].bitrate = 64000;
+    snprintf(l->v[1].id, sizeof l->v[1].id, "223");
+    snprintf(l->v[1].name, sizeof l->v[1].name, "Raid\tnight\nlate"); // separators become spaces
+    l->nf = 2;
+    snprintf(l->f[0].user, sizeof l->f[0].user, "900");
+    snprintf(l->f[0].guild, sizeof l->f[0].guild, "111");
+    snprintf(l->f[0].channel, sizeof l->f[0].channel, "222");
+    snprintf(l->f[0].avatar, sizeof l->f[0].avatar, "900_hash");
+    snprintf(l->f[0].name, sizeof l->f[0].name, "Mira");
+    snprintf(l->f[0].where, sizeof l->f[0].where, "Night Shift \xc2\xb7 General");
+    snprintf(l->f[1].user, sizeof l->f[1].user, "901");
+    snprintf(l->f[1].channel, sizeof l->f[1].channel, "777"); // a DM call: guild ""
+    snprintf(l->f[1].name, sizeof l->f[1].name, "Theo");
+    snprintf(l->f[1].where, sizeof l->f[1].where, "Direct call");
+}
+
+static void round_trip(void)
+{
+    sample(&in);
+    const int n = ovl_lists_encode(feed, sizeof feed, &in);
+    assert(n > 0 && n == (int)strlen(feed) && feed[n - 1] == '\n');
+    assert(!strncmp(feed, "L\t1\t7\t111\t222\tok\n", 17));
+    assert(strstr(feed, "V\t222\t2\t10\t64000\tGeneral\tMira, Theo\n"));
+    assert(strstr(feed, "V\t223\t0\t0\t0\tRaid night late\t\n"));
+    assert(strstr(feed, "G\t111\ta_abc\t3\tNight Shift\n"));
+    assert(strstr(feed, "F\t901\t0\t777\t\tTheo\tDirect call\n"));
+    // Order: header, channels, servers, friends.
+    assert(strstr(feed, "\nV\t") < strstr(feed, "\nG\t") && strstr(feed, "\nG\t") < strstr(feed, "\nF\t"));
+    assert(ovl_lists_decode(feed, &out));
+    assert(out.rev == 7 && !strcmp(out.guild, "111") && !strcmp(out.current, "222") && !strcmp(out.status, "ok"));
+    assert(out.ng == 2 && out.nv == 2 && out.nf == 2);
+    assert(!strcmp(out.g[0].name, "Night Shift") && out.g[0].in_voice == 3 && !strcmp(out.g[0].icon, "a_abc"));
+    assert(!strcmp(out.g[1].name, "Caf\xc3\xa9 \xc2\xb7 Club"));
+    assert(!strcmp(out.v[0].who, "Mira, Theo") && out.v[0].users == 2 && out.v[0].limit == 10 && out.v[0].bitrate == 64000);
+    assert(!strcmp(out.v[1].name, "Raid night late") && !out.v[1].who[0]);
+    assert(!strcmp(out.f[0].guild, "111") && !strcmp(out.f[0].avatar, "900_hash") && !strcmp(out.f[0].where, "Night Shift \xc2\xb7 General"));
+    assert(!out.f[1].guild[0] && !strcmp(out.f[1].channel, "777")); // wire 0: a DM call
+    // Re-encoding the decoded lists gives the same bytes (ahash is core-only and was empty).
+    static char again[OVL_LISTS_MAX];
+    assert(ovl_lists_encode(again, sizeof again, &out) == n && !strcmp(again, feed));
+
+    // An empty status goes out as ok; error statuses keep their reason.
+    snprintf(in.status, sizeof in.status, "error:Channel is full");
+    ovl_lists_encode(feed, sizeof feed, &in);
+    assert(ovl_lists_decode(feed, &out) && !strcmp(out.status, "error:Channel is full"));
+}
+
+static void limits(void)
+{
+    // Long names are cut on whole characters: 48 bytes at most, no half "é".
+    sample(&in);
+    in.nv = 1;
+    memset(in.v[0].name, 0, sizeof in.v[0].name);
+    for (int i = 0; i < 31; i++)
+        memcpy(in.v[0].name + 2 * i, "\xc3\xa9", 2); // 62 bytes of é
+    ovl_lists_encode(feed, sizeof feed, &in);
+    assert(ovl_lists_decode(feed, &out) && strlen(out.v[0].name) == 48);
+
+    // Too many records: the feed stays under the cap, the header and the channels come first.
+    memset(&in, 0, sizeof in);
+    snprintf(in.guild, sizeof in.guild, "1");
+    in.ng = OVL_MAX_GUILDS;
+    in.nv = OVL_MAX_CHANNELS;
+    in.nf = OVL_MAX_FRIENDS;
+    for (int i = 0; i < OVL_MAX_GUILDS; i++) {
+        snprintf(in.g[i].id, sizeof in.g[i].id, "%d", 1000 + i);
+        memset(in.g[i].name, 'g', 63);
+    }
+    for (int i = 0; i < OVL_MAX_CHANNELS; i++) {
+        snprintf(in.v[i].id, sizeof in.v[i].id, "%d", 2000 + i);
+        memset(in.v[i].name, 'v', 63);
+        memset(in.v[i].who, 'w', 71);
+    }
+    for (int i = 0; i < OVL_MAX_FRIENDS; i++) {
+        snprintf(in.f[i].channel, sizeof in.f[i].channel, "%d", 3000 + i);
+        memset(in.f[i].name, 'f', 63);
+        memset(in.f[i].where, 'x', 79);
+    }
+    int n = ovl_lists_encode(feed, sizeof feed, &in);
+    assert(n > 0 && n < OVL_LISTS_MAX && ovl_lists_decode(feed, &out));
+    assert(out.nv == OVL_MAX_CHANNELS && out.ng == OVL_MAX_GUILDS && out.nf == OVL_MAX_FRIENDS); // all fit in 12 KB
+    n = ovl_lists_encode(feed, 4500, &in); // a smaller buffer: friends, then servers go
+    assert(n > 0 && n < 4500 && ovl_lists_decode(feed, &out));
+    assert(out.nv == OVL_MAX_CHANNELS && out.ng > 0 && out.ng < OVL_MAX_GUILDS && out.nf == 0);
+    n = ovl_lists_encode(feed, 2000, &in); // smaller still: the first channels only
+    assert(n > 0 && n < 2000 && ovl_lists_decode(feed, &out) && out.nv > 0 && out.nv < OVL_MAX_CHANNELS && !out.ng);
+    assert(ovl_lists_encode(feed, 8, &in) == 0 && feed[0] == 0); // not even the header
+
+    // The decoder: not a feed, wrong version, junk records, overflowing counts.
+    assert(!ovl_lists_decode(NULL, &out) && !ovl_lists_decode("", &out) && !ovl_lists_decode("H\tc\n", &out));
+    assert(!ovl_lists_decode("L\t2\t1\t\t\tok\n", &out));
+    out.rev = 99;
+    assert(!ovl_lists_decode("L\tx\n", &out) && out.rev == 99); // untouched
+    assert(ovl_lists_decode("L\t1\t3\t5\t\tok\nV\nV\t\t1\nX\t1\nG\t9\t\tnope\tName\nV\t8\t-1\t2\t3\tRoom\n\nF\t1\t0\t\nL\t1\t4\n", &out));
+    assert(out.rev == 3 && out.nv == 1 && out.v[0].users == 0 && out.v[0].limit == 2 && out.ng == 1 &&
+           out.g[0].in_voice == 0 && out.nf == 0); // second header ignored
+    static char many[OVL_LISTS_MAX * 2];
+    int at = snprintf(many, sizeof many, "L\t1\t1\t\t\tok\n");
+    for (int i = 0; i < 40; i++)
+        at += snprintf(many + at, sizeof many - (size_t)at, "V\t%d\t0\t0\t0\tRoom\t\n", i + 1);
+    assert(ovl_lists_decode(many, &out) && out.nv == OVL_MAX_CHANNELS);
+}
+
+static void commands(void)
+{
+    char g[24], c[24];
+    assert(ovl_parse_guild("123", g, sizeof g) && !strcmp(g, "123"));
+    assert(ovl_parse_guild("  42 ", g, sizeof g) && !strcmp(g, "42"));
+    assert(!ovl_parse_guild("", g, sizeof g) && !ovl_parse_guild("12a", g, sizeof g) && !ovl_parse_guild("1 2", g, sizeof g));
+    assert(!ovl_parse_guild("123456789012345678901234", g, sizeof g)); // 24 digits
+    assert(!ovl_parse_guild(NULL, g, sizeof g));
+    assert(ovl_parse_join("111 222", g, sizeof g, c, sizeof c) && !strcmp(g, "111") && !strcmp(c, "222"));
+    assert(ovl_parse_join("0 777", g, sizeof g, c, sizeof c) && !g[0] && !strcmp(c, "777"));
+    assert(!ovl_parse_join("111", g, sizeof g, c, sizeof c) && !ovl_parse_join("111 22x", g, sizeof g, c, sizeof c));
+    assert(!ovl_parse_join("111 222 333", g, sizeof g, c, sizeof c) && !ovl_parse_join("-1 2", g, sizeof g, c, sizeof c));
+    // The longest command still fits cmd.bin's 47 characters.
+    char cmd[64];
+    assert(snprintf(cmd, sizeof cmd, "join %s %s", "12345678901234567890", "12345678901234567890") <= 47);
+}
+
+static void join_machine(void)
+{
+    ovl_join j;
+    memset(&j, 0, sizeof j);
+    assert(ovl_join_step(&j, "connected", "1", "", 0) == OVL_ACT_NONE); // idle
+    assert(ovl_join_begin(&j, "10", "20", "10", "20", 0) == 1);         // already there
+    assert(ovl_join_begin(&j, "", "", "10", "2x", 0) == -1);
+
+    // Success.
+    assert(ovl_join_begin(&j, "10", "20", "10", "21", 1000) == 0 && j.phase == OVL_JOIN_WAIT);
+    assert(ovl_join_step(&j, "joining", "21", "", 1200) == OVL_ACT_NONE);
+    assert(ovl_join_step(&j, "securing", "21", "", 1500) == OVL_ACT_NONE);
+    assert(ovl_join_step(&j, "connected", "21", "", 2000) == OVL_ACT_DONE && j.phase == OVL_JOIN_IDLE);
+
+    // Rollback on error: the reason is voice.c's; then back in the previous channel.
+    assert(ovl_join_begin(&j, "10", "20", "10", "22", 0) == 0);
+    assert(ovl_join_step(&j, "error", "22", "This channel is full.", 500) == OVL_ACT_ROLLBACK);
+    assert(j.phase == OVL_JOIN_ROLLBACK && !strcmp(j.why, "This channel is full.") && !strcmp(j.prev_channel, "20"));
+    assert(ovl_join_step(&j, "joining", "20", "", 600) == OVL_ACT_NONE);
+    assert(ovl_join_step(&j, "connected", "20", "", 900) == OVL_ACT_RESTORED && j.phase == OVL_JOIN_IDLE);
+    assert(!strcmp(j.why, "This channel is full.")); // kept for the log
+
+    // Rollback on timeout: never connected within OVL_JOIN_TIMEOUT_MS.
+    assert(ovl_join_begin(&j, "10", "20", "11", "30", 0) == 0);
+    assert(ovl_join_step(&j, "joining", "30", "", OVL_JOIN_TIMEOUT_MS - 1) == OVL_ACT_NONE);
+    assert(ovl_join_step(&j, "connecting", "30", "", OVL_JOIN_TIMEOUT_MS) == OVL_ACT_ROLLBACK && !strcmp(j.why, "timed out"));
+    // ...and the rollback itself timing out ends it (no loop).
+    assert(ovl_join_step(&j, "joining", "20", "", OVL_JOIN_TIMEOUT_MS + 100) == OVL_ACT_NONE);
+    assert(ovl_join_step(&j, "joining", "20", "", 2 * OVL_JOIN_TIMEOUT_MS + 1) == OVL_ACT_FAILED);
+    assert(j.phase == OVL_JOIN_IDLE && !strcmp(j.why, "rejoining timed out"));
+
+    // Rollback failing with an error.
+    assert(ovl_join_begin(&j, "10", "20", "11", "31", 0) == 0);
+    assert(ovl_join_step(&j, "error", "31", NULL, 10) == OVL_ACT_ROLLBACK && !strcmp(j.why, "the join failed"));
+    assert(ovl_join_step(&j, "error", "20", "Lost the voice server.", 20) == OVL_ACT_FAILED && !strcmp(j.why, "Lost the voice server."));
+
+    // No previous call: a failure has nothing to go back to.
+    assert(ovl_join_begin(&j, "", "", "11", "32", 0) == 0);
+    assert(ovl_join_step(&j, "error", "32", "Discord did not confirm the voice channel.", 10) == OVL_ACT_FAILED);
+    assert(ovl_join_begin(&j, NULL, NULL, "", "777", 0) == 0 && !j.guild[0]); // a DM call
+    assert(ovl_join_step(&j, "joining", "777", "", OVL_JOIN_TIMEOUT_MS) == OVL_ACT_FAILED && !strcmp(j.why, "timed out"));
+
+    // The app moved the call elsewhere, or left: the overlay stops watching.
+    assert(ovl_join_begin(&j, "10", "20", "11", "33", 0) == 0);
+    assert(ovl_join_step(&j, "joining", "44", "", 10) == OVL_ACT_CANCELLED && j.phase == OVL_JOIN_IDLE);
+    assert(ovl_join_begin(&j, "10", "20", "11", "33", 0) == 0);
+    assert(ovl_join_step(&j, "idle", "", "", 10) == OVL_ACT_CANCELLED);
+    // voice.c kept the old call (an unconfirmed switch): reported as back in it.
+    assert(ovl_join_begin(&j, "10", "20", "11", "34", 0) == 0);
+    assert(ovl_join_step(&j, "connected", "20", "", 10) == OVL_ACT_RESTORED && j.why[0]);
+}
+
+static void gain(void)
+{
+    // 0 % is silence, 100 % leaves every sample as it is, at the int32 accumulator's extremes too.
+    const int32_t edges[] = {0, 1, -1, 32767, -32768, 1 << 20, INT32_MAX, INT32_MIN};
+    for (size_t i = 0; i < sizeof edges / sizeof *edges; i++) {
+        assert(ovl_gain_apply(edges[i], 0) == 0);
+        assert(ovl_gain_apply(edges[i], 100) == edges[i]);
+        assert(ovl_gain_apply(edges[i], 150) == edges[i]); // clamped: never a boost
+        assert(ovl_gain_apply(edges[i], -5) == 0);
+    }
+    assert(ovl_gain_apply(INT32_MAX, 50) == INT32_MAX / 2 && ovl_gain_apply(INT32_MIN, 50) == INT32_MIN / 2);
+    assert(ovl_gain_apply(30000, 25) == 7500 && ovl_gain_apply(-30000, 5) == -1500);
+    int32_t block[4] = {1000, -1000, 65536, -65536};
+    ovl_gain_block(block, 4, 100);
+    assert(block[0] == 1000 && block[3] == -65536);
+    ovl_gain_block(block, 4, 50);
+    assert(block[0] == 500 && block[1] == -500 && block[2] == 32768 && block[3] == -32768);
+    ovl_gain_block(block, 4, 0);
+    for (int i = 0; i < 4; i++)
+        assert(block[i] == 0);
+    // The panel's 5 % steps.
+    assert(ovl_volume_step(100, 1) == 100 && ovl_volume_step(100, -1) == 95);
+    assert(ovl_volume_step(0, -1) == 0 && ovl_volume_step(0, 1) == 5);
+    assert(ovl_volume_step(37, 1) == 40 && ovl_volume_step(37, -1) == 35);
+    assert(ovl_volume_step(40, 1) == 45 && ovl_volume_step(40, -1) == 35 && ovl_volume_step(40, 0) == 40);
+    assert(ovl_volume_step(250, -1) == 95 && ovl_volume_step(-9, 1) == 5);
+    assert(ovl_volume_clamp(101) == 100 && ovl_volume_clamp(-1) == 0 && ovl_volume_clamp(55) == 55);
+}
+
+int main(void)
+{
+    round_trip();
+    limits();
+    commands();
+    join_machine();
+    gain();
+    puts("overlay lists: lists.bin v1 round trip and limits, commands, join rollback (error, timeout, "
+         "cancel, restore) and Discord volume gain 0/100 passed");
+    return 0;
+}

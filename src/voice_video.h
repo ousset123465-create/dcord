@@ -1,0 +1,70 @@
+// SPDX-License-Identifier: AGPL-3.0-or-later
+// Video receive in the voice engine (docs/VIDEO-RECEIVE-PLAN.md Phases 0-1). Implemented in
+// voice_audio.c, which shares the call's UDP socket, transport key and RTP nonce counter:
+// rx() moves video datagrams (PT 101/102 or an SSRC op 12 announced) into a queue, and a
+// separate video thread opens, reorders and depacketizes them (video_rtp.h) and asks for
+// keyframes with a sealed RTCP PLI. Audio never waits on video: the video thread never takes
+// the engine mutex while it holds the queue's, and the audio budget of 64 datagrams a tick
+// is counted for audio only.
+//
+// DAVE (docs/INAPP-VIDEO-PLAYER-DESIGN.md, Phase 1): each reassembled Annex-B unit is
+// decrypted with the sender's own decryptor, the one their audio uses (one key ratchet and one
+// nonce counter per sender cover audio and video). Units before the first decrypted keyframe
+// are dropped; the rest go to the sink (today the debug dump, video_dump.h).
+#pragma once
+#include <stddef.h>
+#include <stdint.h>
+
+#include <dave/dave.h>
+
+#include "voice_proto.h"
+
+// The connection negotiated video receive (prefs video_receive). Call after vau_attach;
+// vau_attach and vau_detach turn it off and forget every mapping.
+void vau_video_enable(int on);
+// Op 12: the user's video, RTX and simulcast SSRCs (replaces their previous ones).
+void vau_video_map(const voice_video_user *u);
+void vau_video_forget(const char *user_id);
+// Complete H.264 access units reassembled for this user so far in the call (all their SSRCs).
+// Returns 1 when the user has any mapped SSRC.
+int vau_video_user_stats(const char *user_id, unsigned *frames, unsigned *keyframes);
+// Seals a plain RTCP packet with the call's key and shared counter and sends it. 0 on success.
+int vau_video_send_rtcp(const uint8_t *plain, size_t len);
+
+// ---- per-user counters (GET /api/voice video[]) ----------------------------------------
+#define VAU_VIDEO_ERR 48
+typedef struct {
+    unsigned packets;             // RTP packets that reached the reorder buffer (media and RTX)
+    unsigned frames, keyframes;   // access units reassembled, and how many carried an IDR
+    unsigned decrypted;           // units DAVE opened (or plain units of a non-E2EE call)
+    unsigned keyframes_decrypted;
+    unsigned decrypt_failures;    // refused by DAVE, or no peer / no key to try
+    unsigned invalid_nonce;       // failures with DAVE_DECRYPTOR_RESULT_CODE_INVALID_NONCE
+    unsigned dropped_before_key;  // decrypted, but no decrypted keyframe yet: not delivered
+    char last_error[VAU_VIDEO_ERR];
+} vau_video_counters;
+// Sums the user's SSRCs; last_error is the newest. Returns 1 when the user has any mapped SSRC.
+int vau_video_user_counters(const char *user_id, vau_video_counters *c);
+
+// ---- the decrypt step, pure (tests/dave_video.c) ---------------------------------------
+// Per-SSRC state, owned by the video thread.
+typedef struct {
+    unsigned frames, decrypted, keyframes, failed, invalid_nonce, before_key, delivered;
+    int have_key;            // a keyframe decrypted since the start or the last failure
+    int last_rc;             // the last DAVE result code that failed, 0 none
+    const char *last_error;  // a static string, NULL none
+} vau_video_rx;
+
+enum { VAU_VIDEO_DROP = 0, VAU_VIDEO_DELIVER = 1 };
+// One reassembled unit (Annex-B, 4-byte start codes, vrtp_frame). dec: the sender's decryptor,
+// or NULL when the call is not E2EE (the unit is plain already). *buf/*cap: a growable buffer
+// the caller owns. VAU_VIDEO_DELIVER: *out/*out_len is the plain unit, valid until the next
+// call. Never in passthrough: an unencrypted unit given with a decryptor is refused.
+int vau_video_open_unit(vau_video_rx *st, DAVEDecryptorHandle dec, const uint8_t *au, size_t n, int keyframe,
+                        uint8_t **buf, size_t *cap, const uint8_t **out, size_t *out_len);
+// A unit that could not be tried (no peer, no key): counted as a failure; the next unit must
+// be a keyframe again.
+void vau_video_rx_fail(vau_video_rx *st, const char *why);
+// The first SPS in an Annex-B unit (clear under DAVE): profile_idc, constraint flags, level_idc.
+// Returns 0, or -1 when the unit has no SPS.
+int vau_h264_sps_info(const uint8_t *au, size_t n, unsigned *profile, unsigned *constraints, unsigned *level);

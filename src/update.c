@@ -24,6 +24,7 @@
 #include <mbedtls/sha256.h>
 
 #include "broadcast.h"
+#include "build_id.h"
 #include "http.h"
 #include "log.h"
 #include "notify.h"
@@ -35,6 +36,8 @@
 #define MAX_UNPACKED (1ull << 30)
 
 static char app_dir[256], work[256], bad_file[256], sandbox_dir[64] = "/mnt/sandbox";
+// Where the record of a replacement goes (the folder of bad_file: DATA_DIR, /user/data/dcord).
+static char record_dir[256] = ".";
 static const char *registered[] = {"/user/appmeta/PPSA99072", "/user/app/PPSA99072/sce_sys"};
 // The keys a release must be signed by: the tests put their own in.
 static const unsigned char (*keys)[65] = update_keys;
@@ -54,7 +57,11 @@ static struct {
     // The release found: its manifest, checked, and where its zip is.
     update_manifest manifest;
     char zip_url[1024];
+    int custom;                  // the installed app is a custom build (BUILD_ID_FILE says CUSTOM=1)
+    char build_id[BUILD_ID_MAX]; // its id, "" when it has none
 } u = {.state = "none"};
+
+#define CUSTOM_REFUSED "Custom build: upstream updates disabled"
 
 static void set_state(const char *state, const char *error)
 {
@@ -85,6 +92,25 @@ static void installed_version(char *out, size_t cap)
     snprintf(path, sizeof path, "%s/version.txt", app_dir);
     if (read_line(path, out, cap) != 0)
         out[0] = 0;
+}
+
+// The custom-build marker of the installed app (docs/CUSTOM-BUILD.md), read again each time:
+// what counts is what is installed now. 1 when custom: nothing from GitHub may replace it.
+static int load_custom(void)
+{
+    char path[300], text[512], id[BUILD_ID_MAX];
+    snprintf(path, sizeof path, "%s/" BUILD_ID_FILE, app_dir);
+    FILE *f = fopen(path, "rb");
+    size_t n = f ? fread(text, 1, sizeof text - 1, f) : 0;
+    if (f)
+        fclose(f);
+    text[n] = 0;
+    int custom = build_id_parse(text, id, sizeof id);
+    pthread_mutex_lock(&lock);
+    u.custom = custom;
+    snprintf(u.build_id, sizeof u.build_id, "%s", id);
+    pthread_mutex_unlock(&lock);
+    return custom;
 }
 
 static int sync_dir(const char *path)
@@ -269,6 +295,73 @@ static int exists(const char *path)
 {
     struct stat st;
     return lstat(path, &st) == 0;
+}
+
+// ---- The record of a replacement (docs/CUSTOM-BUILD.md) ----
+
+// Before anything in the app folder is replaced: what is installed (version.txt and the
+// build marker), what replaces it, and each top-level entry that goes in (src) or out
+// (removed: a file of names, as "added"). Written to record_dir/update-replace-last.txt
+// and appended to update-replace.log (kept near 64 KB, the older half as .old). A
+// diagnosis aid only: nothing reads it back and nothing is rolled back from it.
+static void record_replacement(const char *action, const char *to_version, const char *src, const char *removed)
+{
+    char installed[64], last[300], tmp[320], log_path[300], old[320], id[BUILD_ID_MAX];
+    installed_version(installed, sizeof installed);
+    load_custom();
+    pthread_mutex_lock(&lock);
+    int custom = u.custom;
+    snprintf(id, sizeof id, "%s", u.build_id);
+    pthread_mutex_unlock(&lock);
+    snprintf(last, sizeof last, "%s/update-replace-last.txt", record_dir);
+    snprintf(tmp, sizeof tmp, "%s.new", last);
+    snprintf(log_path, sizeof log_path, "%s/update-replace.log", record_dir);
+    snprintf(old, sizeof old, "%s.old", log_path);
+    char **list = NULL;
+    int n = entries(src, &list);
+    FILE *f = fopen(tmp, "w");
+    if (f) {
+        fprintf(f, "dcord-replace 1\ntime %lld\naction %s\ninstalled %s\nbuild_id %s\ncustom %d\nreplaced_by %s\n"
+                   "app_dir %s\nsource %s\n",
+                (long long)time(NULL), action, installed[0] ? installed : "-", id[0] ? id : "-", custom,
+                to_version && to_version[0] ? to_version : "-", app_dir, src);
+        for (int i = 0; i < n; i++) {
+            char to[600];
+            snprintf(to, sizeof to, "%s/%s", app_dir, list[i]);
+            fprintf(f, "entry %s %s\n", exists(to) ? "replace" : "add", list[i]);
+        }
+        FILE *gone = removed ? fopen(removed, "r") : NULL;
+        for (char name[256]; gone && fgets(name, sizeof name, gone);) {
+            name[strcspn(name, "\r\n")] = 0;
+            if (name[0])
+                fprintf(f, "entry remove %s\n", name);
+        }
+        if (gone)
+            fclose(gone);
+        fprintf(f, "end\n");
+    }
+    int ok = f && fflush(f) == 0 && fsync(fileno(f)) == 0;
+    ok = f && fclose(f) == 0 && ok;
+    ok = ok && rename(tmp, last) == 0;
+    if (ok) {
+        struct stat st;
+        if (stat(log_path, &st) == 0 && st.st_size > 65536)
+            rename(log_path, old);
+        FILE *in = fopen(last, "r"), *out = fopen(log_path, "a");
+        for (char line[700]; in && out && fgets(line, sizeof line, in);)
+            fputs(line, out);
+        if (in)
+            fclose(in);
+        if (out)
+            fclose(out);
+    } else {
+        unlink(tmp);
+    }
+    LOG("update: %s: %s%s%s over %s (%d entries)%s%s", action, to_version && to_version[0] ? to_version : "-",
+        custom ? ", custom build " : "", custom ? (id[0] ? id : "?") : "", installed[0] ? installed : "-", n < 0 ? 0 : n,
+        ok ? "; recorded in " : "; NOT recorded in ", last);
+    if (n > 0)
+        free_entries(list, n);
 }
 
 // Moves the staged entries in; the replaced ones go to previous/, and the names that had
@@ -519,8 +612,20 @@ static void check(int force)
 {
     char installed[64], why[96] = "", staged[64] = "";
     installed_version(installed, sizeof installed);
+    if (load_custom()) { // a custom build: GitHub is never asked, nothing is offered
+        pthread_mutex_lock(&lock);
+        snprintf(u.installed, sizeof u.installed, "%s", installed);
+        u.check_error[0] = 0;
+        u.state = "none";
+        u.checked = time(NULL);
+        char id[BUILD_ID_MAX];
+        snprintf(id, sizeof id, "%s", u.build_id[0] ? u.build_id : "?");
+        pthread_mutex_unlock(&lock);
+        LOG("update: custom build %s: upstream check skipped (docs/CUSTOM-BUILD.md)", id);
+        return;
+    }
     pthread_mutex_lock(&lock);
-    const char *keep = strcmp(u.state, "available") == 0 || strcmp(u.state, "ready") == 0 ? u.state : "none";
+    const char *keep =strcmp(u.state, "available") == 0 || strcmp(u.state, "ready") == 0 ? u.state : "none";
     if (strcmp(keep, "ready") == 0)
         snprintf(staged, sizeof staged, "%s", u.version);
     if (strcmp(keep, "none") == 0)
@@ -597,6 +702,8 @@ static int stage(void)
 {
     update_manifest m;
     char url[1024], installed[64], path[300], staged[300], why[96] = "";
+    if (load_custom())
+        return set_state("none", CUSTOM_REFUSED), -1;
     pthread_mutex_lock(&lock);
     m = u.manifest;
     snprintf(url, sizeof url, "%s", u.zip_url);
@@ -717,6 +824,10 @@ static int ready_to_swap(const char *version)
 static void apply(void)
 {
     char state[16], version[64], from[64], staged[300];
+    if (load_custom()) { // whatever was staged came from upstream: it never goes in
+        remove_tree(work);
+        return set_state("none", CUSTOM_REFUSED);
+    }
     if (journal_read(state, version, from) != 0 || strcmp(state, "staged") != 0)
         return set_state("failed", "Nothing staged");
     set_state("applying", NULL);
@@ -728,6 +839,7 @@ static void apply(void)
     snprintf(staged, sizeof staged, "%s/staged", work);
     if (open_modes(staged, 1) != 0 || journal_write("swapping", version, from) != 0)
         return set_state("failed", "Staged files are not ready");
+    record_replacement("update", version, staged, NULL);
     if (swap_in(0) != 0) {
         journal_write("staged", version, from);
         return set_state("failed", "Could not replace the app's files; nothing changed");
@@ -761,7 +873,9 @@ static void mark_bad(const char *version)
 // Settings' Restore: previous/ back in place once the app has closed.
 static void go_back(void)
 {
-    char state[16], version[64], from[64];
+    char state[16], version[64], from[64], previous[300], added[300];
+    if (load_custom()) // previous/ is not this build: it would replace it
+        return set_state("none", CUSTOM_REFUSED);
     if (journal_read(state, version, from) != 0 || strcmp(state, "done") != 0)
         return set_state("none", "No previous version to roll back to");
     int r = ready_to_swap(version);
@@ -774,6 +888,9 @@ static void go_back(void)
     if (r != 0)
         return set_state("none", "The app is still open");
     journal_write("restoring", version, from);
+    snprintf(previous, sizeof previous, "%s/previous", work);
+    snprintf(added, sizeof added, "%s/added", work);
+    record_replacement("rollback", from, previous, added);
     if (restore() != 0) {
         LOG("update: restore of the previous version failed");
         return set_state("failed", "Rollback failed: install a release by FTP");
@@ -799,6 +916,8 @@ static void load_previous(void)
     installed_version(installed, sizeof installed);
     snprintf(path, sizeof path, "%s/previous", work);
     if (journal_read(state, version, from) != 0 || strcmp(state, "done") != 0)
+        return;
+    if (load_custom()) // no roll back offered: previous/ would replace this build
         return;
     if (strcmp(installed, version) != 0 || !exists(path) || strcmp(from, "-") == 0) {
         remove_tree(work); // another version came by FTP: previous/ is not what is behind it
@@ -845,15 +964,36 @@ void update_init(const char *app, const char *work_dir, const char *bad)
     snprintf(app_dir, sizeof app_dir, "%s", app);
     snprintf(work, sizeof work, "%s", work_dir);
     snprintf(bad_file, sizeof bad_file, "%s", bad);
-    char state[16], version[64], extra[64];
+    snprintf(record_dir, sizeof record_dir, "%s", bad);
+    char *slash = strrchr(record_dir, '/');
+    if (slash && slash != record_dir)
+        *slash = 0;
+    else
+        snprintf(record_dir, sizeof record_dir, "%s", slash ? "/" : ".");
+    char state[16], version[64], extra[64], src[300], added[300];
+    snprintf(added, sizeof added, "%s/added", work);
+    const int custom = load_custom();
+    if (custom)
+        LOG("update: custom build %s: upstream updates disabled (docs/CUSTOM-BUILD.md)", u.build_id[0] ? u.build_id : "?");
     if (journal_read(state, version, extra) != 0) {
         remove_tree(work); // a download a power cut ended
+    } else if (custom && (strcmp(state, "staged") == 0 || strcmp(state, "swapping") == 0)) {
+        // An upstream update that never reached this build (assets go first: with the marker
+        // still in place nothing was moved yet). It is dropped, not finished.
+        LOG("update: custom build: dropping the %s update to %s", state, version);
+        remove_tree(work);
+    } else if (custom && strcmp(state, "restoring") == 0) {
+        LOG("update: custom build: a rollback from %s was cut short; left in %s for diagnosis", version, work);
     } else if (strcmp(state, "swapping") == 0) {
         LOG("update: finishing the swap to %s", version);
+        snprintf(src, sizeof src, "%s/staged", work);
+        record_replacement("update (resumed)", version, src, NULL);
         if (swap_in(1) == 0 && journal_write("done", version, extra) == 0)
             refresh_registered();
     } else if (strcmp(state, "restoring") == 0) {
         LOG("update: finishing going back from %s", version);
+        snprintf(src, sizeof src, "%s/previous", work);
+        record_replacement("rollback (resumed)", extra, src, added);
         restore();
         refresh_registered();
         mark_bad(version);
@@ -880,6 +1020,10 @@ void update_init(const char *app, const char *work_dir, const char *bad)
 void update_check(int force)
 {
     pthread_mutex_lock(&lock);
+    if (u.custom) { // custom build: no check, not even "Checking..." (check() asks the file again)
+        pthread_mutex_unlock(&lock);
+        return;
+    }
     u.want_check = 1;
     u.force |= force;
     if (force && (strcmp(u.state, "none") == 0 || strcmp(u.state, "failed") == 0))
@@ -894,7 +1038,9 @@ int update_start(char *why, size_t cap)
     const char *no = NULL;
     pthread_mutex_lock(&lock);
     uint64_t size = u.manifest.size;
-    if ((strcmp(u.state, "available") != 0 && strcmp(u.state, "failed") != 0) || !size)
+    if (u.custom)
+        no = CUSTOM_REFUSED;
+    else if ((strcmp(u.state, "available") != 0 && strcmp(u.state, "failed") != 0) || !size)
         no = "No update to start";
     pthread_mutex_unlock(&lock);
     if (!no && statvfs(app_dir, &fs) == 0 && (uint64_t)fs.f_bavail * fs.f_frsize < 3 * size)
@@ -915,7 +1061,7 @@ int update_start(char *why, size_t cap)
 static int ask(int *want, const char *from, const char *state)
 {
     pthread_mutex_lock(&lock);
-    int ok = strcmp(u.state, from) == 0 && (want != &u.want_restore || u.previous[0]);
+    int ok = !u.custom && strcmp(u.state, from) == 0 && (want != &u.want_restore || u.previous[0]);
     if (ok) {
         *want = 1;
         u.state = state;
@@ -948,6 +1094,10 @@ cJSON *update_json(void)
     cJSON_AddStringToObject(o, "error", u.error);
     cJSON_AddStringToObject(o, "check_error", u.check_error);
     cJSON_AddStringToObject(o, "previous", u.previous);
+    if (u.custom) { // only a custom build says so: a stock build's object is as it was
+        cJSON_AddTrueToObject(o, "custom");
+        cJSON_AddStringToObject(o, "build_id", u.build_id);
+    }
     pthread_mutex_unlock(&lock);
     return o;
 }

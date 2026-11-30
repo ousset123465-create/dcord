@@ -23,6 +23,8 @@
 #include "pcm_clients.h"
 #include "voice_relay.h"
 #include "overlay.h"
+#include "overlay_lists.h"
+#include "user_audio.h"
 #include "controller_voice.h"
 #include "notify.h"
 #ifdef __PROSPERO__
@@ -30,6 +32,7 @@
 #endif
 #include "prefs.h"
 #include "voice_proto.h"
+#include "voice_video.h"
 #include "voice.h"
 
 #ifdef __PROSPERO__
@@ -581,7 +584,7 @@ static int relay_sent(void *context, uint8_t type, uint8_t flags, const uint8_t 
 {
     (void)context; (void)flags; (void)data;
     if (type == 'P') relay_play_bytes += n;
-    else if (type == 'C') LOG("voice relay: C sent play=%d mic=%d", flags & 1, !!(flags & 2));
+    else if (type == 'C') LOG("voice relay: C sent play=%d mic=%d personal=%d", flags & 1, !!(flags & 2), !!(flags & 4));
     return 1;
 }
 
@@ -618,7 +621,8 @@ static void relay_controls(void)
 {
     if (relay_client.fd < 0) return;
     int flags = (attached && !deaf && output_owner == ROUTE_APP && output_fd == relay_client.fd ? 1 : 0)
-              | (attached && !mute && !system_mute && !deaf && input_owner == ROUTE_APP && input_fd == relay_client.fd ? 2 : 0);
+              | (attached && !mute && !system_mute && !deaf && input_owner == ROUTE_APP && input_fd == relay_client.fd ? 2 : 0)
+              | (prefs_get("discord_audio_target") == 1 ? 4 : 0); // bit 2: PERSONAL port, else MAIN
     if (relay_control != flags && relay_queue('C', (uint8_t)flags, NULL, 0)) {
         relay_control = flags;
     }
@@ -1220,15 +1224,666 @@ static peer *identify(uint32_t ssrc, const uint8_t *pkt, size_t n, uint8_t *opus
     return NULL;
 }
 
+// ---- video receive (voice_video.h) ------------------------------------------------
+// The pure part is compiled into this file, so the core needs no Makefile change.
+#include "video_rtp.c"
+#include "video_dump.c" // the debug dump of decrypted units (video_dump.h), same build note
+
+#define VQ_SLOTS 1024        // queued datagrams between rx() and the video thread (~1.5 MB)
+#define VQ_PKT 1500
+#define VQ_BATCH 64
+#define VMAP_MAX 64          // video/RTX SSRCs we know a user for
+#define VRX_MAX 4            // streams reassembled at once (each ~0.7 MB of reorder slots)
+#define VIDEO_PER_TICK 2048  // video datagrams rx() moves per 20 ms tick, outside the audio 64
+
+
+typedef struct {
+    char user[VAU_ID];
+    uint32_t ssrc;   // media SSRC
+    uint32_t rtx;    // its RTX SSRC, 0 none
+    unsigned frames, keyframes;
+    // copied from the video thread's stream (vau_video_counters)
+    unsigned packets, decrypted, keyframes_decrypted, decrypt_failures, invalid_nonce, dropped_before_key;
+    char last_error[VAU_VIDEO_ERR];
+} vmap_entry;
+typedef struct {
+    uint16_t len;
+    uint8_t b[VQ_PKT];
+} vq_pkt;
+
+// vq_mu guards the queue, the map, the key copy and the generation. Order: mu, then vq_mu;
+// the video thread never takes mu while holding vq_mu.
+static pthread_mutex_t vq_mu = PTHREAD_MUTEX_INITIALIZER;
+static pthread_cond_t vq_cv = PTHREAD_COND_INITIALIZER;
+static vq_pkt *vq;
+static unsigned vq_head, vq_count, vq_gen;
+static uint8_t vq_key[32];
+static uint32_t vq_self_ssrc;
+static vmap_entry vmap[VMAP_MAX];
+static unsigned st_vq_in, st_vq_full;
+static int video_on; // mu: this connection negotiated video receive
+static pthread_once_t video_once = PTHREAD_ONCE_INIT;
+static int video_thread_ok;
+
+// vq_mu held.
+static vmap_entry *vmap_find(uint32_t ssrc, int *is_rtx)
+{
+    for (int i = 0; ssrc && i < VMAP_MAX; i++) {
+        if (vmap[i].ssrc == ssrc) {
+            *is_rtx = 0;
+            return &vmap[i];
+        }
+        if (vmap[i].rtx == ssrc && vmap[i].ssrc) {
+            *is_rtx = 1;
+            return &vmap[i];
+        }
+    }
+    return NULL;
+}
+
+// mu held (rx). 1 when the datagram is video and was queued (or dropped for a full queue).
+static int video_take(const uint8_t *pkt, size_t n)
+{
+    if (n < 12 || n > VQ_PKT || (pkt[0] >> 6) != 2 || (pkt[1] >= 200 && pkt[1] <= 206))
+        return 0; // not RTP, or RTCP
+    const unsigned pt = pkt[1] & 0x7f;
+    if (pt == VAU_RTP_PT)
+        return 0; // audio stays on its own path, untouched
+    const uint32_t ssrc = (uint32_t)pkt[8] << 24 | (uint32_t)pkt[9] << 16 | (uint32_t)pkt[10] << 8 | pkt[11];
+    pthread_mutex_lock(&vq_mu);
+    int is_rtx = 0;
+    int video = pt == VRTP_PT_H264 || pt == VRTP_PT_H264_RTX || vmap_find(ssrc, &is_rtx);
+    if (video && vq) {
+        if (vq_count == VQ_SLOTS) {
+            st_vq_full++; // the video thread is behind: the newest goes, a PLI follows the gap
+        } else {
+            vq_pkt *q = &vq[(vq_head + vq_count) % VQ_SLOTS];
+            q->len = (uint16_t)n;
+            memcpy(q->b, pkt, n);
+            vq_count++;
+            st_vq_in++;
+            pthread_cond_signal(&vq_cv);
+        }
+    }
+    pthread_mutex_unlock(&vq_mu);
+    return video;
+}
+
+typedef struct {
+    vrtp_rx rx;
+    int used;
+    int64_t used_ms;
+    unsigned bytes;
+    vau_video_rx dv;  // DAVE decrypt and the first-keyframe gate
+    int sps_logged;
+} video_stream;
+
+// ---- DAVE decrypt of a reassembled unit (voice_video.h) --------------------------------
+
+static const char *dave_rc_text(int rc)
+{
+    switch (rc) {
+    case DAVE_DECRYPTOR_RESULT_CODE_DECRYPTION_FAILURE:
+        return "dave: decryption failed";
+    case DAVE_DECRYPTOR_RESULT_CODE_MISSING_KEY_RATCHET:
+        return "dave: missing key ratchet";
+    case DAVE_DECRYPTOR_RESULT_CODE_INVALID_NONCE:
+        return "dave: invalid nonce";
+    case DAVE_DECRYPTOR_RESULT_CODE_MISSING_CRYPTOR:
+        return "dave: missing cryptor";
+    default:
+        return "dave: failed";
+    }
+}
+
+static void video_rx_failed(vau_video_rx *st, int rc, const char *why)
+{
+    st->failed++;
+    st->invalid_nonce += rc == DAVE_DECRYPTOR_RESULT_CODE_INVALID_NONCE;
+    st->have_key = 0; // what follows references a unit we do not have
+    st->last_rc = rc;
+    st->last_error = why;
+}
+
+void vau_video_rx_fail(vau_video_rx *st, const char *why)
+{
+    st->frames++;
+    video_rx_failed(st, 0, why);
+}
+
+int vau_video_open_unit(vau_video_rx *st, DAVEDecryptorHandle dec, const uint8_t *au, size_t n, int keyframe,
+                        uint8_t **buf, size_t *cap, const uint8_t **out, size_t *out_len)
+{
+    st->frames++;
+    *out = NULL;
+    *out_len = 0;
+    if (!au || !n) {
+        video_rx_failed(st, 0, "empty unit");
+        return VAU_VIDEO_DROP;
+    }
+    const uint8_t *plain = au;
+    size_t m = n;
+    if (dec) {
+        // libdave's plaintext is never longer than the protocol frame (its max-plaintext size
+        // is the encrypted size), so n bytes are enough.
+        if (*cap < n) {
+            size_t want = (n + 0xffff) & ~(size_t)0xffff;
+            uint8_t *b = realloc(*buf, want);
+            if (!b) {
+                video_rx_failed(st, 0, "no memory");
+                return VAU_VIDEO_DROP;
+            }
+            *buf = b;
+            *cap = want;
+        }
+        size_t got = 0;
+        const int rc = (int)daveDecryptorDecrypt(dec, DAVE_MEDIA_TYPE_VIDEO, au, n, *buf, *cap, &got);
+        if (rc != DAVE_DECRYPTOR_RESULT_CODE_SUCCESS || !got || got > *cap) {
+            video_rx_failed(st, rc ? rc : DAVE_DECRYPTOR_RESULT_CODE_DECRYPTION_FAILURE, dave_rc_text(rc));
+            return VAU_VIDEO_DROP;
+        }
+        plain = *buf;
+        m = got;
+    }
+    st->decrypted++;
+    if (keyframe) {
+        st->keyframes++;
+        st->have_key = 1;
+    }
+    if (!st->have_key) { // a P unit before any keyframe we could open: undecodable
+        st->before_key++;
+        return VAU_VIDEO_DROP;
+    }
+    st->delivered++;
+    *out = plain;
+    *out_len = m;
+    return VAU_VIDEO_DELIVER;
+}
+
+int vau_h264_sps_info(const uint8_t *au, size_t n, unsigned *profile, unsigned *constraints, unsigned *level)
+{
+    for (size_t i = 0; i + 3 < n; i++) {
+        if (au[i] || au[i + 1] || au[i + 2] != 1)
+            continue;
+        const size_t h = i + 3; // the NAL header, after a 3-byte (or the tail of a 4-byte) start code
+        if ((au[h] & 0x1f) == 7 && h + 3 < n) {
+            *profile = au[h + 1];
+            *constraints = au[h + 2];
+            *level = au[h + 3];
+            return 0;
+        }
+        i = h - 1;
+    }
+    return -1;
+}
+
+static const char *h264_profile_name(unsigned profile, unsigned constraints)
+{
+    switch (profile) {
+    case 66:
+        return constraints & 0x40 ? "Constrained Baseline" : "Baseline";
+    case 77:
+        return "Main";
+    case 88:
+        return "Extended";
+    case 100:
+        return constraints & 0x0c ? "Constrained High" : "High";
+    case 110:
+        return "High 10";
+    case 122:
+        return "High 4:2:2";
+    case 244:
+        return "High 4:4:4";
+    default:
+        return "other";
+    }
+}
+
+// ---- the sink: Phase 1 dumps, Phase 2a will decode here --------------------------------
+// Video thread only.
+static vdump video_dump;
+static uint8_t *video_plain;
+static size_t video_plain_cap;
+
+static unsigned video_dump_wanted(void)
+{
+    const char *env = getenv("DCORD_VIDEO_DUMP"); // host runs; the console uses prefs video_dump
+    return vdump_frames_wanted(env && *env ? atoi(env) : prefs_get("video_dump"));
+}
+
+static const char *video_dump_dir(void)
+{
+    const char *env = getenv("DCORD_VIDEO_DUMP_DIR");
+    if (env && *env)
+        return env;
+#ifdef __PROSPERO__
+    return "/data/dcord/video-dump"; // /user/data/dcord/video-dump; the core's data dir (main.c)
+#else
+    return "video-dump"; // the host core's data dir is its working directory
+#endif
+}
+
+static void video_dump_finished(const char *why_now)
+{
+    vdump *d = &video_dump;
+    unsigned werr, qfull;
+    vdump_totals(&werr, &qfull);
+    LOG("video dump: done (%s): %u frames, %zu bytes in %s (index %s), write errors %u; on a PC: "
+        "ffprobe -f h264 -show_streams -count_frames <file>",
+        d->why ? d->why : why_now, d->frames, d->bytes, d->h264, d->idx, werr);
+}
+
+static void video_sink(const char *who, const vrtp_frame *f, const uint8_t *au, size_t n)
+{
+    vdump *d = &video_dump;
+    if (!d->active && !d->done && f->keyframe) { // a dump starts on a keyframe, SPS/PPS included
+        const unsigned want = video_dump_wanted();
+        if (want) {
+            char stem[64];
+            snprintf(stem, sizeof stem, "video-%lld-ssrc%u", (long long)time(NULL), f->ssrc);
+            const char *dir = video_dump_dir();
+            if (vdump_begin(d, dir, stem, f->ssrc, want, VDUMP_MAX_BYTES) == 0) {
+                LOG("video dump: writing the first %u decrypted frames of ssrc %u (user %s) to %s", want, f->ssrc,
+                    who, d->h264);
+            } else {
+                LOG("video dump: cannot write in %s (errno %d), no dump in this call", dir, errno);
+                d->done = 1;
+            }
+        }
+    }
+    if (d->active && d->ssrc == f->ssrc) {
+        vdump_add(d, au, n, f->keyframe, f->ts);
+        if (!d->active)
+            video_dump_finished("");
+    }
+    // Phase 2a: the H.264 decoder takes the plain unit here (docs/INAPP-VIDEO-PLAYER-DESIGN.md).
+}
+
+// mu held.
+static peer *peer_by_user(const char *user_id)
+{
+    for (int i = 0; i < MAX_PEERS; i++)
+        if (peers[i].used && strcmp(peers[i].user, user_id) == 0)
+            return &peers[i];
+    return NULL;
+}
+
+// The depacketizer's callback (video thread, no lock held): one complete Annex-B unit.
+static void video_frame(void *user, const vrtp_frame *f)
+{
+    video_stream *s = user;
+    s->bytes += (unsigned)f->len;
+    char who[VAU_ID] = "";
+    pthread_mutex_lock(&vq_mu);
+    int is_rtx = 0;
+    const vmap_entry *e = vmap_find(f->ssrc, &is_rtx);
+    if (e)
+        snprintf(who, sizeof who, "%s", e->user);
+    pthread_mutex_unlock(&vq_mu);
+    unsigned profile, constraints, level;
+    if (f->keyframe && !s->sps_logged && vau_h264_sps_info(f->data, f->len, &profile, &constraints, &level) == 0) {
+        s->sps_logged = 1; // SPS and PPS travel in the clear under DAVE: known even if decryption fails
+        LOG("video rx: ssrc %u user %s SPS profile_idc %u (%s) constraints 0x%02x level_idc %u, keyframe %zu B",
+            f->ssrc, who[0] ? who : "?", profile, h264_profile_name(profile, constraints), constraints, level,
+            f->len);
+    }
+    const uint8_t *out = NULL;
+    size_t out_len = 0;
+    int verdict = VAU_VIDEO_DROP, tried = 0;
+    // Order: vq_mu is released above; mu alone here (the documented order is mu, then vq_mu).
+    // mu is held through the decrypt because peer_free may destroy the decryptor (<0.5 ms for a
+    // 300 KB keyframe on the host, far under the engine's 20 ms tick).
+    pthread_mutex_lock(&mu);
+    if (video_on && attached) { // video_receive negotiated for this connection: else dormant
+        tried = 1;
+        if (dave_version <= 0) {
+            verdict = vau_video_open_unit(&s->dv, NULL, f->data, f->len, f->keyframe, &video_plain,
+                                          &video_plain_cap, &out, &out_len);
+        } else if (!who[0]) {
+            vau_video_rx_fail(&s->dv, "no user for this ssrc");
+        } else {
+            peer *p = peer_by_user(who);
+            if (p && !p->keyed)
+                peer_key(p);
+            if (!p)
+                vau_video_rx_fail(&s->dv, "no peer");
+            else if (!p->keyed || !p->dave)
+                vau_video_rx_fail(&s->dv, "no key");
+            else // the sender's audio decryptor: one ratchet and one nonce counter per sender
+                verdict = vau_video_open_unit(&s->dv, p->dave, f->data, f->len, f->keyframe, &video_plain,
+                                              &video_plain_cap, &out, &out_len);
+        }
+    }
+    pthread_mutex_unlock(&mu);
+    if (!tried)
+        return;
+    if (verdict == VAU_VIDEO_DELIVER)
+        video_sink(who, f, out, out_len);
+    else if (!s->dv.have_key)
+        s->rx.want_pli = 1; // a fresh keyframe resynchronises (rate-limited by vrtp_take_keyframe_request)
+}
+
+static video_stream *video_stream_for(video_stream *vs, uint32_t ssrc, int64_t now)
+{
+    video_stream *free_one = NULL, *oldest = NULL;
+    for (int i = 0; i < VRX_MAX; i++) {
+        if (vs[i].used && vs[i].rx.ssrc == ssrc) {
+            vs[i].used_ms = now;
+            return &vs[i];
+        }
+        if (!vs[i].used && !free_one)
+            free_one = &vs[i];
+        if (vs[i].used && (!oldest || vs[i].used_ms < oldest->used_ms))
+            oldest = &vs[i];
+    }
+    video_stream *s = free_one ? free_one : oldest;
+    if (s->used)
+        vrtp_free(&s->rx);
+    memset(s, 0, sizeof *s);
+    if (vrtp_init(&s->rx, ssrc, video_frame, s) != 0)
+        return NULL;
+    s->used = 1;
+    s->used_ms = now;
+    LOG("video rx: reassembling ssrc %u", ssrc);
+    return s;
+}
+
+static void *video_main(void *arg)
+{
+    (void)arg;
+    static vq_pkt batch[VQ_BATCH];
+    static uint8_t plain[VQ_PKT];
+    static video_stream vs[VRX_MAX];
+    static uint32_t seen[32]; // (ssrc, pt) pairs already logged, Phase 0 evidence
+    unsigned gen = 0, n_seen = 0;
+    unsigned st_open_fail = 0, st_bad = 0, st_other_pt = 0, st_unmapped_rtx = 0, st_pli = 0, st_pli_fail = 0;
+    int64_t st_at = now_ms();
+    for (;;) {
+        pthread_mutex_lock(&vq_mu);
+        if (!vq_count) {
+            struct timespec ts;
+            clock_gettime(CLOCK_REALTIME, &ts);
+            ts.tv_nsec += 20 * 1000000L;
+            if (ts.tv_nsec >= 1000000000L)
+                ts.tv_sec++, ts.tv_nsec -= 1000000000L;
+            pthread_cond_timedwait(&vq_cv, &vq_mu, &ts);
+        }
+        unsigned n = vq_count < VQ_BATCH ? vq_count : VQ_BATCH;
+        for (unsigned i = 0; i < n; i++)
+            batch[i] = vq[(vq_head + i) % VQ_SLOTS];
+        vq_head = (vq_head + n) % VQ_SLOTS;
+        vq_count -= n;
+        uint8_t k[32];
+        memcpy(k, vq_key, sizeof k);
+        const uint32_t self_ssrc = vq_self_ssrc;
+        const unsigned cur_gen = vq_gen;
+        pthread_mutex_unlock(&vq_mu);
+        if (cur_gen != gen) { // another connection (or none): nothing of the last one is valid
+            for (int i = 0; i < VRX_MAX; i++)
+                if (vs[i].used)
+                    vrtp_free(&vs[i].rx);
+            memset(vs, 0, sizeof vs);
+            n_seen = 0;
+            gen = cur_gen;
+            if (video_dump.active) {
+                vdump_end(&video_dump, "the call ended");
+                video_dump_finished("");
+            }
+            memset(&video_dump, 0, sizeof video_dump); // a new call may dump again
+        }
+        const int64_t now = now_ms();
+        for (unsigned i = 0; i < n; i++) {
+            size_t m = voice_gcm_open(k, batch[i].b, batch[i].len, plain, sizeof plain);
+            vrtp_hdr h;
+            if (!m) {
+                st_open_fail++;
+                continue;
+            }
+            if (vrtp_parse(plain, m, &h) != 0) {
+                st_bad++;
+                continue;
+            }
+            int is_rtx = h.pt == VRTP_PT_H264_RTX;
+            uint32_t media = h.ssrc;
+            pthread_mutex_lock(&vq_mu);
+            int map_rtx = 0;
+            vmap_entry *e = vmap_find(h.ssrc, &map_rtx);
+            if (e && map_rtx)
+                media = e->ssrc;
+            char who[VAU_ID];
+            snprintf(who, sizeof who, "%s", e ? e->user : "?");
+            pthread_mutex_unlock(&vq_mu);
+            is_rtx |= map_rtx;
+            const uint32_t key_pair = h.ssrc ^ ((uint32_t)h.pt << 24);
+            int logged = 0;
+            for (unsigned j = 0; j < n_seen && !logged; j++)
+                logged = seen[j] == key_pair;
+            if (!logged && n_seen < 32) {
+                seen[n_seen++] = key_pair;
+                LOG("video rx: first packet ssrc %u pt %u (%s) user %s", h.ssrc, h.pt, is_rtx ? "rtx" : "media", who);
+            }
+            if (is_rtx) {
+                if (media == h.ssrc || vrtp_rtx_unwrap(plain, &h) != 0) { // RTX we cannot map to its media
+                    st_unmapped_rtx++;
+                    continue;
+                }
+                h.ssrc = media;
+            } else if (h.pt != VRTP_PT_H264) {
+                st_other_pt++; // a codec we did not offer (AV1, VP8...): counted, not parsed
+                continue;
+            }
+            video_stream *s = video_stream_for(vs, media, now);
+            if (s)
+                vrtp_push(&s->rx, &h, plain + h.off, now);
+        }
+        for (int i = 0; i < VRX_MAX; i++) {
+            if (!vs[i].used)
+                continue;
+            vrtp_poll(&vs[i].rx, now);
+            if (vrtp_take_keyframe_request(&vs[i].rx, now)) {
+                uint8_t pli[12];
+                size_t pn = vrtp_build_pli(pli, self_ssrc, vs[i].rx.ssrc);
+                if (vau_video_send_rtcp(pli, pn) == 0)
+                    st_pli++;
+                else
+                    st_pli_fail++;
+            }
+        }
+        pthread_mutex_lock(&vq_mu);
+        for (int i = 0; i < VRX_MAX; i++) {
+            int r = 0;
+            vmap_entry *e = vs[i].used ? vmap_find(vs[i].rx.ssrc, &r) : NULL;
+            if (e && !r) {
+                const vau_video_rx *dv = &vs[i].dv;
+                e->frames = vs[i].rx.st.frames;
+                e->keyframes = vs[i].rx.st.keyframes;
+                e->packets = vs[i].rx.st.packets;
+                e->decrypted = dv->decrypted;
+                e->keyframes_decrypted = dv->keyframes;
+                e->decrypt_failures = dv->failed;
+                e->invalid_nonce = dv->invalid_nonce;
+                e->dropped_before_key = dv->before_key;
+                snprintf(e->last_error, sizeof e->last_error, "%s", dv->last_error ? dv->last_error : "");
+            }
+        }
+        unsigned in = st_vq_in, full = st_vq_full;
+        if (now - st_at >= 5000)
+            st_vq_in = st_vq_full = 0;
+        pthread_mutex_unlock(&vq_mu);
+        if (now - st_at >= 5000) {
+            if (in || full || st_open_fail || st_pli)
+                LOG("video rx: 5 s queued %u (queue full %u, open failed %u, bad %u, other pt %u, rtx unmapped %u), "
+                    "PLI sent %u (failed %u)", in, full, st_open_fail, st_bad, st_other_pt, st_unmapped_rtx, st_pli,
+                    st_pli_fail);
+            for (int i = 0; i < VRX_MAX; i++)
+                if (vs[i].used) {
+                    const vrtp_stats *t = &vs[i].rx.st;
+                    const vau_video_rx *dv = &vs[i].dv;
+                    LOG("video rx: ssrc %u pkts %u dup %u late %u lost %u malformed %u frames %u (key %u) "
+                        "dropped %u resets %u, %u B", vs[i].rx.ssrc, t->packets, t->duplicates, t->late, t->lost,
+                        t->malformed, t->frames, t->keyframes, t->dropped_frames, t->resets, vs[i].bytes);
+                    LOG("video rx: ssrc %u dave ok %u (key %u) fail %u (invalid nonce %u) before key %u "
+                        "delivered %u%s%s", vs[i].rx.ssrc, dv->decrypted, dv->keyframes, dv->failed,
+                        dv->invalid_nonce, dv->before_key, dv->delivered, dv->last_error ? ", last error: " : "",
+                        dv->last_error ? dv->last_error : "");
+                }
+            st_open_fail = st_bad = st_other_pt = st_unmapped_rtx = st_pli = st_pli_fail = 0;
+            st_at = now;
+        }
+    }
+    return NULL;
+}
+
+static void video_start(void)
+{
+    vq = calloc(VQ_SLOTS, sizeof *vq);
+    if (!vq) {
+        LOG("video rx: no memory for the queue, video receive off");
+        return;
+    }
+    pthread_attr_t attr;
+    pthread_attr_init(&attr);
+    pthread_attr_setdetachstate(&attr, PTHREAD_CREATE_DETACHED);
+    pthread_attr_setstacksize(&attr, 256 * 1024);
+    pthread_t th;
+    video_thread_ok = pthread_create(&th, &attr, video_main, NULL) == 0;
+    pthread_attr_destroy(&attr);
+    if (!video_thread_ok)
+        LOG("video rx: thread failed, video receive off");
+}
+
+// mu held: a new connection, or none. The video thread drops its streams on the new generation.
+static void video_reset_locked(void)
+{
+    video_on = 0;
+    pthread_mutex_lock(&vq_mu);
+    vq_gen++;
+    vq_count = 0;
+    memset(vmap, 0, sizeof vmap);
+    memcpy(vq_key, key, sizeof vq_key);
+    vq_self_ssrc = my_ssrc;
+    pthread_mutex_unlock(&vq_mu);
+}
+
+void vau_video_enable(int on)
+{
+    if (on)
+        pthread_once(&video_once, video_start);
+    pthread_mutex_lock(&mu);
+    video_on = on && attached && video_thread_ok; // SO_RCVBUF: voice.c udp_open, before connect
+    pthread_mutex_unlock(&mu);
+    LOG("video rx: %s", on ? (video_thread_ok ? "on" : "wanted, but unavailable") : "off");
+}
+
+void vau_video_map(const voice_video_user *u)
+{
+    if (!u || !u->user_id[0])
+        return;
+    vau_video_forget(u->user_id);
+    uint32_t media[1 + VOICE_VIDEO_STREAMS], rtx[1 + VOICE_VIDEO_STREAMS];
+    int n = 0;
+    if (u->video_ssrc)
+        media[n] = u->video_ssrc, rtx[n++] = u->rtx_ssrc;
+    for (int i = 0; i < u->n_streams; i++)
+        if (u->streams[i].ssrc != u->video_ssrc)
+            media[n] = u->streams[i].ssrc, rtx[n++] = u->streams[i].rtx_ssrc;
+    pthread_mutex_lock(&vq_mu);
+    for (int i = 0, j = 0; i < n; i++) {
+        while (j < VMAP_MAX && vmap[j].ssrc)
+            j++;
+        if (j == VMAP_MAX)
+            break;
+        snprintf(vmap[j].user, sizeof vmap[j].user, "%s", u->user_id);
+        vmap[j].ssrc = media[i];
+        vmap[j].rtx = rtx[i];
+        vmap[j].frames = vmap[j].keyframes = 0;
+    }
+    pthread_mutex_unlock(&vq_mu);
+}
+
+void vau_video_forget(const char *user_id)
+{
+    pthread_mutex_lock(&vq_mu);
+    for (int i = 0; user_id && i < VMAP_MAX; i++)
+        if (vmap[i].ssrc && strcmp(vmap[i].user, user_id) == 0)
+            memset(&vmap[i], 0, sizeof vmap[i]);
+    pthread_mutex_unlock(&vq_mu);
+}
+
+int vau_video_user_stats(const char *user_id, unsigned *frames, unsigned *keyframes)
+{
+    int any = 0;
+    *frames = *keyframes = 0;
+    pthread_mutex_lock(&vq_mu);
+    for (int i = 0; user_id && i < VMAP_MAX; i++)
+        if (vmap[i].ssrc && strcmp(vmap[i].user, user_id) == 0) {
+            any = 1;
+            *frames += vmap[i].frames;
+            *keyframes += vmap[i].keyframes;
+        }
+    pthread_mutex_unlock(&vq_mu);
+    return any;
+}
+
+int vau_video_user_counters(const char *user_id, vau_video_counters *c)
+{
+    int any = 0;
+    memset(c, 0, sizeof *c);
+    pthread_mutex_lock(&vq_mu);
+    for (int i = 0; user_id && i < VMAP_MAX; i++)
+        if (vmap[i].ssrc && strcmp(vmap[i].user, user_id) == 0) {
+            any = 1;
+            c->packets += vmap[i].packets;
+            c->frames += vmap[i].frames;
+            c->keyframes += vmap[i].keyframes;
+            c->decrypted += vmap[i].decrypted;
+            c->keyframes_decrypted += vmap[i].keyframes_decrypted;
+            c->decrypt_failures += vmap[i].decrypt_failures;
+            c->invalid_nonce += vmap[i].invalid_nonce;
+            c->dropped_before_key += vmap[i].dropped_before_key;
+            if (vmap[i].last_error[0])
+                snprintf(c->last_error, sizeof c->last_error, "%s", vmap[i].last_error);
+        }
+    pthread_mutex_unlock(&vq_mu);
+    return any;
+}
+
+int vau_video_send_rtcp(const uint8_t *plain_rtcp, size_t len)
+{
+    uint8_t out[VQ_PKT];
+    pthread_mutex_lock(&mu);
+    int r = -1;
+    if (attached && video_on && udp >= 0 && len + 20 <= sizeof out) {
+        // The one transport counter of this connection: audio and RTCP never share a nonce.
+        size_t n = voice_gcm_seal_rtcp(key, counter, plain_rtcp, len, out, sizeof out);
+        if (n) {
+            counter++;
+            if (send(udp, out, n, 0) == (ssize_t)n)
+                r = 0;
+            else
+                udp_error("send");
+        }
+    }
+    pthread_mutex_unlock(&mu);
+    return r;
+}
+
 static void rx(void)
 {
     uint8_t pkt[VAU_MAX_PKT], opus[VAU_MAX_PKT];
     int16_t pcm[2 * VAU_FRAME];
+    int video = 0;
     for (int i = 0; i < 64 && udp >= 0; i++) {
         ssize_t n = recv(udp, pkt, sizeof pkt, 0);
         if (n < 0) {
             udp_error("receive");
             break;
+        }
+        // Video (only when negotiated) leaves before the audio path and outside its budget.
+        if (video_on && attached && video < VIDEO_PER_TICK && video_take(pkt, (size_t)n)) {
+            video++;
+            i--;
+            continue;
         }
         if (n < 12 || deaf || !attached)
             continue;
@@ -1265,22 +1920,32 @@ static void rx(void)
     }
 }
 
-// Mix every speaker's next frame at the call volume (prefs call_volume), play it, and
-// flush what the socket takes.
+// Mix every speaker's next frame at the call volume (prefs call_volume) and the Discord volume
+// (prefs discord_volume, 0..100 %, the overlay's Voice settings), play it, and flush what the socket
+// takes. Every output (app port, Bluetooth, USB, the controller) takes this one mix, so both apply
+// everywhere; the game's own sound is not touched.
 static void play(void)
 {
     int32_t acc[2 * VAU_FRAME] = {0};
     int16_t f[2 * VAU_FRAME], out[2 * VAU_FRAME];
     int any = 0;
+    // Each speaker has their own decoded FIFO (rx: ssrc -> peer -> user id), so the local
+    // per-user volume and "mute for me" (user_audio.h) apply here, before the sum. A muted
+    // user's frame is still popped, so their queue does not back up while muted.
     for (int i = 0; i < MAX_PEERS; i++)
         if (peers[i].used && vau_fifo_pop(&peers[i].fifo, f)) {
-            vau_mix_add(acc, f);
-            any = 1;
+            const int gain = ua_gain_q8(peers[i].user);
+            if (gain > 0) {
+                ua_mix_add(acc, f, 2 * VAU_FRAME, gain);
+                any = 1;
+            }
         }
     const int volume = prefs_get("call_volume"); // 5 = as received
     if (any && volume != 5)
         for (int i = 0; i < 2 * VAU_FRAME; i++)
             acc[i] = acc[i] * volume / 5; // the limiter keeps headroom for the game
+    if (any)
+        ovl_gain_block(acc, 2 * VAU_FRAME, prefs_get("discord_volume")); // 100: unchanged (int64 math)
     vau_mix_out(acc, out); // silence also releases the limiter
     if (any && (output_owner & (VAU_EXT_BT | VAU_EXT_REMOTE_PLAY | VAU_EXT_USB))) {
         pthread_mutex_lock(&ext_mu);
@@ -1575,6 +2240,7 @@ void vau_attach(int fd, const uint8_t k[32], uint32_t ssrc, const char *self, in
     mic_state_reset();
     rtp_next_ms = 0;
     last_ka_ms = now_ms();
+    video_reset_locked(); // video is off until voice.c enables it for this connection
     pthread_mutex_unlock(&mu);
 }
 
@@ -1591,6 +2257,7 @@ void vau_detach(void)
         daveEncryptorDestroy(encryptor);
     encryptor = NULL;
     mic_state_reset();
+    video_reset_locked();
     pthread_mutex_unlock(&mu);
 }
 

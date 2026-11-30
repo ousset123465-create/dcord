@@ -37,6 +37,7 @@
 #include "h264_timing.h"
 #ifdef SL_PS5
 int sceKernelSetProcessName(const char *name); // the SDK's kernel header does not declare it
+#include <sys/sysctl.h>
 #endif
 
 #ifndef CAP_DIR
@@ -79,14 +80,14 @@ int sceKernelSetProcessName(const char *name); // the SDK's kernel header does n
 enum function {
     INITIALIZE, TERMINATE, MODE, ENABLE_SCAN, OPEN_VIDEO, START, STOP, CLOSE, BITRATE_SET, HEADERS,
     KEYFRAME, READ_VIDEO, SET_CALLBACK, CHANGE_STATE, CLEAR_CALLBACK, REMOTE_GETPID, REMOTE_MALLOC,
-    REMOTE_FREE, FUNCTION_COUNT
+    REMOTE_FREE, REMOTE_MEMSET, FUNCTION_COUNT
 };
 static const char *const symbols[FUNCTION_COUNT] = {
     "sceAvcap2Initialize", "sceAvcap2Terminate", "sceAvcap2GetVideoOutMode",
     "sceAvcap2EnableScanInEncode", "sceAvcap2OpenVideo", "sceAvcap2Start", "sceAvcap2Stop",
     "sceAvcap2Close", "sceAvcap2SetVideoBitrate", "sceAvcap2GetNonVclNalUnitStream",
     "sceAvcap2RequestKeyFrame", "sceAvcap2ReadVideo", "sceResourceArbitratorSetCallback",
-    "sceResourceArbitratorChangeState", "sceResourceArbitratorClearCallback", "getpid", "malloc", "free"
+    "sceResourceArbitratorChangeState", "sceResourceArbitratorClearCallback", "getpid", "malloc", "free", "memset"
 };
 
 struct progress { _Atomic int function, target; _Atomic uint64_t heartbeat_ms; };
@@ -303,9 +304,19 @@ static int headers_annexb(const uint8_t *h, size_t n, uint8_t *out, size_t cap, 
 
 // ---- the capture session in SceRemotePlay --------------------------------------------------
 
+// The two buffer descriptors (0x20 bytes each) the encoder service answers to the buffer query on 13.60.
+struct buffers { uint8_t out1[0x20], out2[0x20]; };
+// Which parameter block open_encoder() writes: 13.00's, or 13.60's without or with the two buffer descriptors.
+// Ported from Booskazed/ps5-discord@community (upstream issue #13): the 13.00 block gets 0x81950008 on 13.60.
+enum open_kind { OPEN_13_00, OPEN_13_60, OPEN_13_60_BUFFERS };
+
 struct capture {
     sl_inject ctx;
     intptr_t fn[FUNCTION_COUNT];
+    enum open_kind kind;             // the block that opened the encoder (to open it again) and its descriptors
+    struct buffers bufs;
+    uint32_t feature;                // the id registered with the resource arbitrator (and written in the block)
+    uint32_t variant;                // the encoder variant written in 13.60's block
     uint64_t video, remote_frame, startup_deadline;
     int startup_done, video_unknown;
     int initialized, callback, arbitrator_running, video_open, video_start_attempted, cleanup, failed, cleanup_failed;
@@ -354,7 +365,7 @@ static void put64(uint8_t *p, size_t at, uint64_t n) { memcpy(p + at, &n, 8); }
 // 720p and 4 is 1080p (native firmware construction at 0x6f8fe/0x6f964); the fps flag is 0 for
 // 30 and 1 for 60. Width, height, rate budget and the actual output mode are written
 // independently: changing the dimensions alone does not suffice.
-static void video_params(uint8_t p[0x2e8], uint32_t mode, const struct start_req *r)
+static void video_params(uint8_t p[0x2e8], uint32_t mode, const struct start_req *r, uint32_t feature)
 {
     memset(p, 0, 0x2e8);
     put32(p, 8, 0x2e0); put32(p, 0x10, 0x28);
@@ -362,7 +373,7 @@ static void video_params(uint8_t p[0x2e8], uint32_t mode, const struct start_req
     put32(p, 0x20, r->selector);
     put32(p, 0x24, r->fps_flag);
     put32(p, 0x2c, 0); // H.264
-    put32(p, 0x30, FEATURE);
+    put32(p, 0x30, feature);
     put64(p, 0xc0, 0xe0); put64(p, 0xc8, 0x20);
     put32(p, 0xd0, r->bitrate); put32(p, 0xd4, r->bitrate);
     put32(p, 0xd8, (uint32_t)((r->bitrate * 1001ull + r->fps * 1000u - 1) / (r->fps * 1000u)));
@@ -381,6 +392,10 @@ static int bind_functions(struct capture *c)
                              i == REMOTE_GETPID ? "libkernel_sys.sprx" :
                              i >= SET_CALLBACK ? "libSceResourceArbitrator.sprx" : "libSceAvcap2.sprx";
         c->fn[i] = sl_resolve_in(c->ctx.target_pid, module, symbols[i]);
+        if (c->fn[i] <= 0 && i == REMOTE_MEMSET) { // only the 13.60 stream buffer needs it; never a reason to refuse
+            log_line("no %s in %s: the 13.60 stream buffer will not be filled", symbols[i], module);
+            continue;
+        }
         if (c->fn[i] <= 0) { log_line("missing %s in %s", symbols[i], module); return -1; }
     }
     return 0;
@@ -418,6 +433,353 @@ static int wait_stable_mode(struct capture *c, uint32_t *stable, unsigned budget
     return -1;
 }
 
+// ---- firmware 13.60: SceRemotePlay's own block and start sequence ---------------------------
+// Ported from Booskazed/ps5-discord@community capture/src/helper.c (upstream abhi245y/ps5-discord
+// issues #11 and #13), where it was shown to stream a live picture on 13.60. On 13.60 the 13.00
+// block gets 0x81950008 from sceAvcap2OpenVideo whatever the mode, id or size field.
+// Order tried (each once, without then with EnableScanInEncode): 13.60 block with the service's
+// buffer descriptors, 13.60 block alone, 13.00 block. Every answer is logged ("probe:" lines).
+#ifdef CAPTURE_FW_OVERRIDE
+static unsigned fw_override = 0x1300;
+#endif
+static int firmware_is_13_60(void)
+{
+#ifdef CAPTURE_FW_OVERRIDE
+    return fw_override == 0x1360;
+#elif defined(SL_PS5)
+    uint32_t sdk = 0;
+    size_t len = sizeof sdk;
+    return sysctlbyname("kern.sdk_version", &sdk, &len, NULL, 0) == 0 && len == sizeof sdk && (sdk >> 16) == 0x1360;
+#else
+    return 0;
+#endif
+}
+
+#define OPEN_BUSY 0x81950008u
+#ifndef OPEN_RETRIES
+#define OPEN_RETRIES 16u
+#define OPEN_RETRY_US 250000u
+#endif
+
+static float bits_float(uint32_t b) { float f; memcpy(&f, &b, sizeof f); return f; }
+static double bits_double(uint64_t b) { double d; memcpy(&d, &b, sizeof d); return d; }
+
+// The 13.60 parameter block as SceRemotePlay builds it for H.264 (0x2f0 bytes: the 8-byte output
+// slot then the 0x2e8-byte block, offsets include the slot as in video_params()). The two floats
+// at 0x238/0x23c stay 0.0 (a running SceRemotePlay session's value; 1.0 gave flat pictures).
+#define NATIVE_CAP_BUDGET 0xffffu
+#define NATIVE_CAP_BUFFER 8192u
+static void video_params_1360(uint8_t p[0x2f0], uint32_t mode, const struct start_req *r, uint32_t feature,
+                              uint32_t variant, const struct buffers *bufs)
+{
+    const uint32_t kbps = r->bitrate / 1000u, bps = kbps * 1000u;
+    const uint32_t per_frame = (uint32_t)((uint64_t)bps * 1001u / (r->fps * 1000u));
+    uint32_t budget = (uint32_t)(((uint64_t)(0x3c000u / r->fps) * 0x4444445u) >> 32); // 136 at 30 fps, 68 at 60
+    if (budget > NATIVE_CAP_BUDGET) budget = NATIVE_CAP_BUDGET;
+    const float divided = (float)bps / bits_float(0x3f8f5c29u); // the rate over 1.12
+    uint32_t first = (uint32_t)(int64_t)(kbps * bits_double(0x3fd0c49ba5e353f8ull) + bits_double(0x4091a7999999999aull));
+    uint32_t second = (uint32_t)(int64_t)(kbps * bits_double(0x3fcaeb1c432ca57aull) + bits_double(0x408157d70a3d70a4ull));
+    if (first > NATIVE_CAP_BUFFER) first = NATIVE_CAP_BUFFER;
+    if (second > NATIVE_CAP_BUFFER) second = NATIVE_CAP_BUFFER;
+    memset(p, 0, 0x2f0);
+    put64(p, 0x08, 0x2e8); put64(p, 0x10, 0x28);
+    put32(p, 0x1c, variant);
+    put32(p, 0x20, r->selector); put32(p, 0x24, r->fps_flag);
+    put32(p, 0x30, feature);
+    put64(p, 0x38, 0x58); put64(p, 0x40, 0x18);
+    p[0x48] = 1; put32(p, 0x4c, budget); put32(p, 0x50, 1); put32(p, 0x54, NATIVE_CAP_BUFFER);
+    put64(p, 0x58, 0x10); p[0x60] = 1; put32(p, 0x64, 9);
+    put64(p, 0x68, 0x18); p[0x70] = 1;
+    put64(p, 0x90, 0x30);
+    put64(p, 0xc0, 0xe8); put64(p, 0xc8, 0x20);
+    put32(p, 0xd0, (uint32_t)(int64_t)divided); put32(p, 0xd4, bps); put32(p, 0xd8, per_frame);
+    put32(p, 0xdc, 0x23); put32(p, 0xe0, 0x33); put64(p, 0xe8, 0x20);
+    p[0xf0] = 1;
+    put32(p, 0xf4, first); put32(p, 0xf8, second); put32(p, 0xfc, budget); put32(p, 0x100, 1);
+    put32(p, 0x104, NATIVE_CAP_BUFFER);
+    put64(p, 0x108, 0x20); p[0x110] = 1; put32(p, 0x114, per_frame >> 3);
+    put64(p, 0x128, 0x18); p[0x130] = 1; put32(p, 0x134, 0x19); put32(p, 0x138, r->fps);
+    put64(p, 0x190, 0x10);
+    if (bufs) {
+        put64(p, 0x1a8, 0x50); put32(p, 0x1b0, 1);
+        memcpy(p + 0x1b8, bufs->out1, sizeof bufs->out1);
+        memcpy(p + 0x1d8, bufs->out2, sizeof bufs->out2);
+    }
+    put64(p, 0x1f8, 0xf8); put64(p, 0x200, 0x28);
+    put32(p, 0x214, 384); put32(p, 0x218, 352); put32(p, 0x21c, 512); put64(p, 0x220, 278528);
+    put64(p, 0x228, 0x88); // eight zero 16-byte entries follow (0x238/0x23c stay 0.0)
+    put32(p, 0x2b0, mode); put32(p, 0x2b4, variant == 6 ? 1 : 2);
+    put64(p, 0x2b8, 0x10); put32(p, 0x2c0, 1); p[0x2c4] = 1;
+    put64(p, 0x2c8, 0x10); p[0x2d0] = 1; put32(p, 0x2d4, r->fps == 30 ? 0x37u : 0x6eu);
+}
+
+// Writes block `kind` and opens the encoder, asking again up to `retries` times while it answers
+// OPEN_BUSY (rebuilt each time with the output mode as it is then). 0 once open; *rc the last answer.
+static int open_encoder(struct capture *c, intptr_t base, uint32_t *mode, const struct start_req *req,
+                        enum open_kind kind, const struct buffers *bufs, unsigned retries, int64_t *rc)
+{
+    uint8_t block[0x2f0];
+    const size_t len = kind == OPEN_13_00 ? 0x2e8 : sizeof block;
+    *rc = SL_CALL_ERROR;
+    for (unsigned attempt = 0;; attempt++) {
+        if (kind == OPEN_13_00) video_params(block, *mode, req, c->feature);
+        else video_params_1360(block, *mode, req, c->feature, c->variant, kind == OPEN_13_60_BUFFERS ? bufs : NULL);
+        if (sl_inject_write_at(&c->ctx, base, block, len)) return -1;
+        *rc = REMOTE(c, OPEN_VIDEO, base, base + 8, 0);
+        if (good(*rc)) return 0;
+        if (*rc == SL_CALL_ERROR || (uint32_t)*rc != OPEN_BUSY || attempt >= retries || quit || net_dead ||
+            stop_requested || c->ctx.quarantined)
+            return -1;
+        if (!attempt)
+            log_line("OpenVideo is busy (0x%x); asking again for up to %u ms", OPEN_BUSY, retries * OPEN_RETRY_US / 1000u);
+        usleep(OPEN_RETRY_US);
+        beat();
+        net_poll(NULL, &(int){1}, 0);
+        uint32_t fresh = 0;
+        if (read_mode(c, &fresh) == 0 && fresh) *mode = fresh;
+    }
+}
+
+// Registers `feature` with the resource arbitrator and says it is RUNNING. 0 on success.
+static int arbitrate(struct capture *c, intptr_t base, uint32_t feature)
+{
+    if (c->callback) {
+        if (!good(REMOTE(c, CLEAR_CALLBACK, c->feature))) return -1;
+        c->callback = 0;
+    }
+    c->feature = feature;
+    if (!good(REMOTE(c, SET_CALLBACK, feature, c->fn[REMOTE_GETPID]))) return -1;
+    c->callback = 1;
+    static const char running[] = "RUNNING";
+    if (sl_inject_write_at(&c->ctx, base + 0x600, running, sizeof running) ||
+        !good(REMOTE(c, CHANGE_STATE, feature, base + 0x600))) return -1;
+    c->arbitrator_running = 1;
+    return 0;
+}
+
+#ifdef SL_PS5
+// libSceAvcap2 13.60 entry points SceRemotePlay calls around OpenVideo (read-only service queries):
+// +0x1750 the encoder service status, +0x1b90 the two buffer descriptors for the block.
+#define AVCAP2_STATUS 0x1750
+#define AVCAP2_QUERY 0x1b90
+
+static void hex_line(const char *what, const uint8_t *p, size_t n)
+{
+    char hex[0x41 * 2];
+    if (n > 0x40) n = 0x40;
+    for (size_t i = 0; i < n; i++) snprintf(hex + i * 2, 3, "%02x", p[i]);
+    log_line("%s: %s", what, hex);
+}
+
+static void probe_status(struct capture *c, intptr_t base)
+{
+    const intptr_t lib = sl_module_base(c->ctx.target_pid, "libSceAvcap2.sprx");
+    if (lib <= 0) { log_line("status query: libSceAvcap2 not found"); return; }
+    uint8_t out[0x40] = {0};
+    const intptr_t at = base + 0x1000;
+    if (sl_inject_write_at(&c->ctx, at, out, sizeof out)) return;
+    const uint64_t args[6] = {(uint64_t)at};
+    log_line("status query: calling libSceAvcap2+0x%x", AVCAP2_STATUS);
+    const int64_t rc = inj_call_fast(&c->ctx, lib + AVCAP2_STATUS, args, 1);
+    beat();
+    if (rc == SL_CALL_ERROR) { log_line("status query: transport failure"); c->failed = 1; return; }
+    log_line("status query returned 0x%llx", (unsigned long long)rc);
+    if (sl_inject_read_at(&c->ctx, at, out, sizeof out) == 0) hex_line("status", out, sizeof out);
+}
+
+static int query_buffers(struct capture *c, intptr_t base, uint32_t mode, const struct start_req *req, struct buffers *bufs)
+{
+    const intptr_t lib = sl_module_base(c->ctx.target_pid, "libSceAvcap2.sprx");
+    if (lib <= 0) return -1;
+    uint8_t block[0x2f0], in[0x90] = {0}, zero[0x20] = {0};
+    video_params_1360(block, mode, req, c->feature, c->variant, NULL);
+    put64(in, 0, 0x90);
+    memcpy(in + 8, block + 0x10, 0x80);
+    const intptr_t at_in = base + 0x1100, at_out1 = base + 0x1200, at_out2 = base + 0x1220;
+    if (sl_inject_write_at(&c->ctx, at_in, in, sizeof in) || sl_inject_write_at(&c->ctx, at_out1, zero, sizeof zero) ||
+        sl_inject_write_at(&c->ctx, at_out2, zero, sizeof zero)) return -1;
+    const uint64_t args[6] = {(uint64_t)at_in, (uint64_t)at_out1, (uint64_t)at_out2};
+    log_line("buffer query: calling libSceAvcap2+0x%x", AVCAP2_QUERY);
+    const int64_t rc = inj_call_fast(&c->ctx, lib + AVCAP2_QUERY, args, 1);
+    beat();
+    if (rc == SL_CALL_ERROR) { log_line("buffer query: transport failure"); c->failed = 1; return -1; }
+    if (!good(rc)) { log_line("buffer query: refused with 0x%llx", (unsigned long long)rc); return -1; }
+    if (sl_inject_read_at(&c->ctx, at_out1, bufs->out1, sizeof bufs->out1) ||
+        sl_inject_read_at(&c->ctx, at_out2, bufs->out2, sizeof bufs->out2)) return -1;
+    hex_line("buffer 1", bufs->out1, sizeof bufs->out1);
+    hex_line("buffer 2", bufs->out2, sizeof bufs->out2);
+    return 0;
+}
+#endif
+
+// 1 once the encoder is open, 0 when every block was refused, -1 when the session must end.
+static int open_1360(struct capture *c, intptr_t base, uint32_t *mode, const struct start_req *req, int64_t *rc)
+{
+    struct buffers bufs = {{0}, {0}};
+    int have = 0;
+    *rc = SL_CALL_ERROR;
+    if (arbitrate(c, base, FEATURE)) return -1;
+#ifdef SL_PS5
+    probe_status(c, base);
+    have = query_buffers(c, base, *mode, req, &bufs) == 0;
+    if (c->failed || c->ctx.quarantined) return -1;
+#endif
+    static const enum open_kind plan[] = {OPEN_13_60_BUFFERS, OPEN_13_60, OPEN_13_00};
+    static const char *const names[] = {"13.60 block with the service's buffers", "13.60 block", "13.00 block"};
+    for (unsigned scan = 0; scan < 2; scan++) {
+        if (scan && !good(REMOTE(c, ENABLE_SCAN))) return -1;
+        for (unsigned k = 0; k < sizeof plan / sizeof *plan; k++) {
+            if (plan[k] == OPEN_13_60_BUFFERS && !have) continue;
+            const int ok = open_encoder(c, base, mode, req, plan[k], &bufs, 0, rc) == 0;
+            log_line("probe: %s, EnableScanInEncode %s -> 0x%llx", names[k], scan ? "on" : "off", (unsigned long long)*rc);
+            if (ok) { c->kind = plan[k]; c->bufs = bufs; return 1; }
+            if (*rc == SL_CALL_ERROR || quit || net_dead || stop_requested || c->ctx.quarantined) return -1;
+        }
+    }
+    return 0;
+}
+
+// Reads the handle OpenVideo left in the output slot (complete 8-byte transfer, retried once). 0 on success.
+static int take_handle(struct capture *c, intptr_t base)
+{
+    c->video_unknown = 1;
+    if (sl_inject_read_at(&c->ctx, base, &c->video, 8) || !c->video) {
+        c->video = 0;
+        if (sl_inject_read_at(&c->ctx, base, &c->video, 8) || !c->video) {
+            c->cleanup_failed = 1;
+            return -1;
+        }
+    }
+    c->video_unknown = 0;
+    c->video_open = 1;
+    return 0;
+}
+
+#ifdef SL_PS5
+// After OpenVideo and before Start, SceRemotePlay asks libSceAvcap2 13.60 (+0x1dc0, a getter on the
+// handle) where the stream buffer is and fills it with 0x80; without it Start answers 0x80c78000.
+#define AVCAP2_STREAM_BUFFER 0x1dc0
+#define STREAM_BUFFER_MAX (64u << 20)
+static int prepare_stream_buffer(struct capture *c, intptr_t base)
+{
+    const intptr_t lib = sl_module_base(c->ctx.target_pid, "libSceAvcap2.sprx");
+    if (lib <= 0) { log_line("stream buffer: libSceAvcap2 not found"); return 0; }
+    uint8_t out[16] = {0};
+    const intptr_t at = base + 0x1300;
+    if (sl_inject_write_at(&c->ctx, at, out, sizeof out)) return -1;
+    const uint64_t args[6] = {c->video, (uint64_t)at, (uint64_t)(at + 8)};
+    const int64_t rc = inj_call_fast(&c->ctx, lib + AVCAP2_STREAM_BUFFER, args, 1);
+    beat();
+    if (rc == SL_CALL_ERROR) { log_line("stream buffer: transport failure"); c->failed = 1; return -1; }
+    if (sl_inject_read_at(&c->ctx, at, out, sizeof out)) return -1;
+    uint64_t ptr, size;
+    memcpy(&ptr, out, 8);
+    memcpy(&size, out + 8, 8);
+    log_line("stream buffer: 0x%llx, at 0x%llx, %llu bytes", (unsigned long long)rc, (unsigned long long)ptr,
+             (unsigned long long)size);
+    if (!good(rc) || !ptr || !size || size > STREAM_BUFFER_MAX || c->fn[REMOTE_MEMSET] <= 0) return 0;
+    return REMOTE(c, REMOTE_MEMSET, ptr, 0x80, size) == SL_CALL_ERROR ? -1 : 0;
+}
+#else
+static int prepare_stream_buffer(struct capture *c, intptr_t base) { (void)c; (void)base; return 0; }
+#endif
+
+#ifndef START_TRIES
+#define START_TRIES 6u
+#define START_RETRY_US 250000u
+#endif
+
+// 13.60: the first half of the tries start like SceRemotePlay (no bitrate call), the second half
+// with 13.00's bitrate call; between two tries the encoder is closed and opened again.
+static int start_1360(struct capture *c, intptr_t base, uint32_t *mode, const struct start_req *req, int64_t *rc)
+{
+    if (prepare_stream_buffer(c, base)) return -1;
+    for (unsigned attempt = 0; attempt < START_TRIES; attempt++) {
+        const int with_rate = attempt >= START_TRIES / 2;
+        if (with_rate) {
+            uint8_t rate[16] = {0};
+            put64(rate, 0, 16); put32(rate, 8, req->bitrate); put32(rate, 12, req->bitrate);
+            if (sl_inject_write_at(&c->ctx, base + 0x780, rate, sizeof rate) ||
+                !good(REMOTE(c, BITRATE_SET, c->video, base + 0x780))) return -1;
+        }
+        c->video_start_attempted = 1;
+        *rc = REMOTE(c, START, c->video);
+        log_line("start try %u (%s) -> 0x%llx", attempt + 1, with_rate ? "with the bitrate call" : "like SceRemotePlay",
+                 (unsigned long long)*rc);
+        if (good(*rc)) return 0;
+        if (*rc == SL_CALL_ERROR || quit || net_dead || stop_requested || c->ctx.quarantined || attempt + 1 >= START_TRIES)
+            return -1;
+        if (!good(REMOTE(c, CLOSE, c->video))) return -1;
+        c->video_open = 0; c->video_start_attempted = 0; c->video = 0;
+        usleep(START_RETRY_US);
+        beat();
+        net_poll(NULL, &(int){1}, 0);
+        int64_t open_rc;
+        if (open_encoder(c, base, mode, req, c->kind, &c->bufs, 0, &open_rc)) {
+            log_line("start retry: the encoder would not open again (0x%llx)", (unsigned long long)open_rc);
+            return -1;
+        }
+        if (take_handle(c, base) || prepare_stream_buffer(c, base)) return -1;
+    }
+    return -1;
+}
+
+// ---- picture dump (diagnostic) ----------------------------------------------------------------
+// With CAP_DIR "/dump-video" present at start (removed at once), every DUMP_EVERY_MS a key frame
+// with the picture headers is appended to CAP_DIR "/video-dump.h264" (at most DUMP_MAX), so the
+// picture a viewer gets can be decoded off the console. From Booskazed's fork.
+static int file_exists(const char *path)
+{
+    struct stat st;
+    return stat(path, &st) == 0;
+}
+#define DUMP_PATH CAP_DIR "/video-dump.h264"
+#define DUMP_MARKER CAP_DIR "/dump-video"
+#define DUMP_EVERY_MS 5000u
+#define DUMP_MAX 60u
+static FILE *dump_file;
+static unsigned dump_count;
+static uint64_t dump_next_ms;
+static int dump_want;
+
+static void dump_open(void)
+{
+    dump_file = NULL; dump_count = 0; dump_next_ms = 0; dump_want = 0;
+    if (!file_exists(DUMP_MARKER)) return;
+    (void)unlink(DUMP_MARKER);
+    dump_file = fopen(DUMP_PATH, "wb");
+    if (dump_file) log_line("dump: a key frame every %u ms goes to %s (at most %u)", DUMP_EVERY_MS, DUMP_PATH, DUMP_MAX);
+    else log_line("dump: %s could not be opened", DUMP_PATH);
+}
+
+static void dump_poll(uint64_t now)
+{
+    if (!dump_file || dump_want || dump_count >= DUMP_MAX || now < dump_next_ms) return;
+    dump_want = 1;
+    key_requested = 1;
+}
+
+static void dump_keep(const uint8_t *headers, size_t headers_len, const uint8_t *au, size_t au_len, int idr, uint64_t now)
+{
+    if (!dump_file || !dump_want || !idr) return;
+    dump_want = 0;
+    dump_next_ms = now + DUMP_EVERY_MS;
+    if (fwrite(headers, 1, headers_len, dump_file) != headers_len || fwrite(au, 1, au_len, dump_file) != au_len ||
+        fflush(dump_file)) {
+        log_line("dump: write failed, stopping the dump");
+        fclose(dump_file); dump_file = NULL;
+        return;
+    }
+    dump_count++;
+    log_line("dump: picture %u kept (%zu bytes)", dump_count, au_len);
+}
+
+static void dump_close(void)
+{
+    if (dump_file) fclose(dump_file);
+    dump_file = NULL; dump_want = 0;
+}
+
 static void cleanup(struct capture *c)
 {
     c->cleanup = 1;
@@ -445,9 +807,9 @@ static void cleanup(struct capture *c)
                 log_line("arbitrator STOP not sent");
             else
                 log_line("arbitrator STOP returned 0x%llx",
-                         (unsigned long long)REMOTE(c, CHANGE_STATE, FEATURE, c->ctx.scratch + 0x600));
+                         (unsigned long long)REMOTE(c, CHANGE_STATE, c->feature, c->ctx.scratch + 0x600));
         }
-        if (c->callback && !good(REMOTE(c, CLEAR_CALLBACK, FEATURE))) c->failed = c->cleanup_failed = 1;
+        if (c->callback && !good(REMOTE(c, CLEAR_CALLBACK, c->feature))) c->failed = c->cleanup_failed = 1;
         if (c->initialized && !good(REMOTE(c, TERMINATE))) c->failed = c->cleanup_failed = 1;
     } else {
         c->failed = c->cleanup_failed = 1;
@@ -473,7 +835,7 @@ static int recoverable_read_error(uint32_t e) { return e == 0x81950009u || e == 
 static enum session_end capture_session(const struct start_req *req, int may_recover)
 {
     memset(&segment, 0, sizeof segment);
-    struct capture c = {.startup_deadline = now_ms() + START_WAIT_MS};
+    struct capture c = {.startup_deadline = now_ms() + START_WAIT_MS, .feature = FEATURE, .variant = 2};
     uint8_t *frame = NULL;
     int first_idr = 0;
     int64_t window_gap = 0, last_read_us = 0;
@@ -511,39 +873,45 @@ static enum session_end capture_session(const struct start_req *req, int may_rec
         why("Go Live can't capture while the console outputs 120 Hz.");
         goto done;
     }
-    if (!good(REMOTE(&c, SET_CALLBACK, FEATURE, c.fn[REMOTE_GETPID]))) goto done;
-    c.callback = 1;
-    static const char running[] = "RUNNING";
-    if (sl_inject_write_at(&c.ctx, base + 0x600, running, sizeof running) ||
-        !good(REMOTE(&c, CHANGE_STATE, FEATURE, base + 0x600))) goto done;
-    c.arbitrator_running = 1;
-    if (!good(REMOTE(&c, ENABLE_SCAN))) goto done;
-    uint8_t video[0x2e8];
-    video_params(video, mode, req);
-    if (sl_inject_write_at(&c.ctx, base, video, sizeof video) ||
-        !good(REMOTE(&c, OPEN_VIDEO, base, base + 8, 0))) { why("The console's encoder would not open."); goto done; }
-    // Read failures after a successful open still need cleanup; use the returned handle only
-    // after a complete eight-byte transfer.
-    c.video_unknown = 1;
-    if (sl_inject_read_at(&c.ctx, base, &c.video, 8) || !c.video) {
-        // Retry once while the target is stopped; never use a partial or zero handle.
-        c.video = 0;
-        if (sl_inject_read_at(&c.ctx, base, &c.video, 8) || !c.video) {
-            c.cleanup_failed = 1;
-            why("The encoder opened but its handle could not be read.");
+    int64_t open_rc = SL_CALL_ERROR;
+    int opened = 0;
+    if (firmware_is_13_60()) {
+        log_line("firmware 13.60: opening the encoder the way SceRemotePlay does");
+        const int tried = open_1360(&c, base, &mode, req, &open_rc);
+        if (tried < 0) goto done;
+        opened = tried == 1;
+        if (opened) log_line("probe: the encoder opened");
+    } else {
+        // The validated 13.00 sequence: id 12, EnableScanInEncode, then 13.00's block.
+        if (arbitrate(&c, base, FEATURE) || !good(REMOTE(&c, ENABLE_SCAN))) goto done;
+        opened = open_encoder(&c, base, &mode, req, OPEN_13_00, NULL, OPEN_RETRIES, &open_rc) == 0;
+    }
+    if (!opened) {
+        log_line("encoder open failed: last OpenVideo answer 0x%llx", (unsigned long long)open_rc);
+        why("The console's encoder would not open.");
+        goto done;
+    }
+    if (take_handle(&c, base)) {
+        why("The encoder opened but its handle could not be read.");
+        goto done;
+    }
+    if (firmware_is_13_60()) {
+        int64_t start_rc = SL_CALL_ERROR;
+        if (start_1360(&c, base, &mode, req, &start_rc)) {
+            log_line("encoder start failed: last Start answer 0x%llx", (unsigned long long)start_rc);
+            why("The console's encoder would not start.");
             goto done;
         }
+    } else {
+        // The bitrate is set once, before Start: a change mid-session wedges the encoder until
+        // the console restarts.
+        uint8_t rate[16] = {0};
+        put64(rate, 0, 16); put32(rate, 8, req->bitrate); put32(rate, 12, req->bitrate);
+        if (sl_inject_write_at(&c.ctx, base + 0x780, rate, sizeof rate) ||
+            !good(REMOTE(&c, BITRATE_SET, c.video, base + 0x780))) goto done;
+        c.video_start_attempted = 1;
+        if (!good(REMOTE(&c, START, c.video))) { why("The console's encoder would not start."); goto done; }
     }
-    c.video_unknown = 0;
-    c.video_open = 1;
-    // The bitrate is set once, before Start: a change mid-session wedges the encoder until
-    // the console restarts.
-    uint8_t rate[16] = {0};
-    put64(rate, 0, 16); put32(rate, 8, req->bitrate); put32(rate, 12, req->bitrate);
-    if (sl_inject_write_at(&c.ctx, base + 0x780, rate, sizeof rate) ||
-        !good(REMOTE(&c, BITRATE_SET, c.video, base + 0x780))) goto done;
-    c.video_start_attempted = 1;
-    if (!good(REMOTE(&c, START, c.video))) { why("The console's encoder would not start."); goto done; }
 
     int headers_ready = 0;
     for (unsigned i = 0; i < 20 && !quit && !net_dead && !stop_requested && now_ms() < c.startup_deadline; i++) {
@@ -608,6 +976,7 @@ static enum session_end capture_session(const struct start_req *req, int may_rec
                 }
             }
         }
+        dump_poll(now_ms());
         if (key_requested) {
             key_requested = 0;
             if (!good(REMOTE(&c, KEYFRAME, c.video))) goto done;
@@ -669,6 +1038,7 @@ static enum session_end capture_session(const struct start_req *req, int may_rec
         }
         if (net_send_inplace(frame, CAP_VIDEO, idr ? CAP_KEY : 0, (uint32_t)au_len)) break;
         const uint64_t got = (uint64_t)now_ms();
+        dump_keep(annexb, annexb_len, au, au_len, idr, got);
         if (segment.frames && (int64_t)(got - last_picture) > window_gap) window_gap = (int64_t)(got - last_picture);
         if (au_len > window_max) window_max = au_len;
         if (idr && au_len > window_idr) window_idr = au_len;
@@ -726,6 +1096,8 @@ static int helper_run(void)
         return 1;
     }
     log_line("start: %ux%u@%u bitrate=%u", req.width, req.height, req.fps, req.bitrate);
+    log_line("encoder path: %s", firmware_is_13_60() ? "13.60 (SceRemotePlay block, service buffers, stream-buffer fill)" : "13.00 block");
+    dump_open();
     if (ALLOW_MODE_40)
         log_line("test build: the 120 Hz output mode (0x40) is allowed");
     net_state(CAP_STARTING, "");
@@ -751,6 +1123,7 @@ static int helper_run(void)
         net_state(CAP_ERROR, segment.why[0] ? segment.why : "Capture failed.");
         break;
     }
+    dump_close();
     net_close();
     log_line("helper done rc=%d", rc);
     return rc;

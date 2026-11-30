@@ -23,6 +23,7 @@ int overlay_reload(void);
 typedef struct {
     char id[24], avatar[64], name[64];
     char flag; // 't' talking, 'm' muted, 'd' deafened, '-'
+    int live, cam; // Go Live / camera on: the line adds 'L' / 'C' after flag (only when set)
 } overlay_person;
 // The line (overlay/src/app/discord_app.inc reads it), at most 2047 bytes; talking people
 // first. live: the Go Live time ("" when off); quality: Go Live's ("720p · 30 fps").
@@ -54,6 +55,11 @@ int overlay_audio_field(char *out, int cap, int controller, const char *bt_name,
 // channel (cap at least 24): the text chat's id as digits, "" for the call's own chat; a file with
 // anything else there is not valid. Exposed for the selftest.
 uint64_t overlay_read_outbox(const char *path, char *text, size_t cap, char *channel, size_t channel_cap);
+
+// overlay.log (/data/dcord/overlay.log; overlay/src/core/overlay_log.hpp has the format): the
+// stamp that starts each line, "YYYY-MM-DD hh:mm:ss.mmmZ mono=N core: " (UTC; mono: CLOCK_MONOTONIC
+// ms, the worker's clock too). Its length, or -1. Exposed for the selftest.
+int overlay_log_stamp(char *out, size_t cap, time_t sec, long ms, uint64_t mono);
 
 // ---- the chat feed (chat.bin, overlay/src/app/discord_app.inc has the format) ----
 #define OVERLAY_FEED_MAX 16384 // bytes; the overlay reads no more

@@ -3,6 +3,7 @@
 
 #include <cJSON.h>
 #include <pthread.h>
+#include <stdarg.h>
 #include <stdint.h>
 #include <stdio.h>
 #include <stdlib.h>
@@ -22,9 +23,11 @@
 #include "headset.h"
 #include "prefs.h"
 #include "stream.h"
+#include "gateway.h"
 #include "http.h"
 #include "log.h"
 #include "notify.h"
+#include "overlay_lists.h"
 #include "png_circle.h"
 #include "voice.h"
 #include "voice_audio.h"
@@ -144,6 +147,12 @@ int overlay_line(char *line, int cap, char state, char me, int glance, const cha
             n = put(one, (int)sizeof one, n, p->name, 32);
             n = sep(one, (int)sizeof one, n, '~');
             n = sep(one, (int)sizeof one, n, p->flag);
+            // Media markers after the flag (discord_app.inc decode_person_flags): old panels read
+            // flag[0] only. Nothing is added for audio-only people, so their bytes are unchanged.
+            if (p->live)
+                n = sep(one, (int)sizeof one, n, 'L');
+            if (p->cam)
+                n = sep(one, (int)sizeof one, n, 'C');
             if (at + !first + n >= cap)
                 goto done; // full: the rest do not fit
             if (!first)
@@ -448,7 +457,58 @@ int overlay_write_file(const char *path, const char *data)
     return 0;
 }
 
+int overlay_log_stamp(char *out, size_t cap, time_t sec, long ms, uint64_t mono)
+{
+    struct tm tm;
+    if (!out || !cap)
+        return -1;
+    if (sec < 0)
+        sec = 0;
+    if (ms < 0 || ms > 999)
+        ms = 0;
+    if (!gmtime_r(&sec, &tm))
+        return -1;
+    const int n = snprintf(out, cap, "%04d-%02d-%02d %02d:%02d:%02d.%03ldZ mono=%llu core: ", tm.tm_year + 1900,
+                           tm.tm_mon + 1, tm.tm_mday, tm.tm_hour, tm.tm_min, tm.tm_sec, ms, (unsigned long long)mono);
+    return n < 0 || (size_t)n >= cap ? -1 : n;
+}
+
 #ifdef __PROSPERO__
+#define OVERLAY_LOG "/data/dcord/overlay.log" // the worker's /user/data/dcord/overlay.log
+static pthread_mutex_t overlay_log_mu = PTHREAD_MUTEX_INITIALIZER;
+// One line in overlay.log, appended in one write (the worker in ShellUI writes the same file).
+static void overlay_log(const char *fmt, ...) __attribute__((format(printf, 1, 2)));
+static void overlay_log(const char *fmt, ...)
+{
+    char line[512];
+    struct timespec wall = {0}, mono = {0};
+    clock_gettime(CLOCK_REALTIME, &wall);
+    clock_gettime(CLOCK_MONOTONIC, &mono);
+    int n = overlay_log_stamp(line, sizeof line, wall.tv_sec, wall.tv_nsec / 1000000,
+                              (uint64_t)mono.tv_sec * 1000 + (uint64_t)mono.tv_nsec / 1000000);
+    if (n < 0)
+        return;
+    va_list ap;
+    va_start(ap, fmt);
+    const int m = vsnprintf(line + n, sizeof line - (size_t)n - 1, fmt, ap);
+    va_end(ap);
+    if (m < 0)
+        return;
+    const size_t len = strlen(line);
+    line[len] = '\n';
+    line[len + 1] = 0;
+    pthread_mutex_lock(&overlay_log_mu);
+    struct stat sb;
+    if (stat(OVERLAY_LOG, &sb) == 0 && sb.st_size > 1024 * 1024) // the worker's limit too (log_rotation.hpp)
+        rename(OVERLAY_LOG, "/data/dcord/overlay.prev.log");
+    FILE *f = fopen(OVERLAY_LOG, "a");
+    if (f) {
+        fputs(line, f);
+        fclose(f);
+    }
+    pthread_mutex_unlock(&overlay_log_mu);
+}
+
 static int speaking(cJSON *ids, const char *id)
 {
     cJSON *v;
@@ -551,19 +611,24 @@ static int avatar_count;
 #define EXTRA_PEOPLE (OVERLAY_MSGS + OVERLAY_MENTIONS + 2)
 static chat_person extra_want[EXTRA_PEOPLE];
 static int extra_count;
+// The Voice tab's friends in calls (lists_tick).
+static chat_person lists_want[OVL_MAX_FRIENDS];
+static int lists_count;
 
 static void *avatar_thread(void *arg)
 {
     (void)arg;
-    static chat_person people[MAX_PEOPLE], extra[EXTRA_PEOPLE];
+    static chat_person people[MAX_PEOPLE], extra[EXTRA_PEOPLE], friends[OVL_MAX_FRIENDS];
     for (;;) {
         pthread_mutex_lock(&avatar_mu);
-        const int count = avatar_count, more = extra_count;
+        const int count = avatar_count, more = extra_count, nfriends = lists_count;
         memcpy(people, avatar_want, sizeof people);
         memcpy(extra, extra_want, sizeof extra);
+        memcpy(friends, lists_want, sizeof friends);
         pthread_mutex_unlock(&avatar_mu);
         fetch_avatars(people, count);
         fetch_avatars(extra, more);
+        fetch_avatars(friends, nfriends);
         usleep(200000);
     }
     return NULL;
@@ -604,6 +669,8 @@ static void compose(char *line, int cap, time_t *live_since)
         snprintf(p->avatar, sizeof p->avatar, "%s", stat(path, &sb) == 0 ? key : "");
         p->flag = speaking(cJSON_GetObjectItem(v, "speaking"), people[i].id) ? 't'
                   : people[i].deaf ? 'd' : people[i].muted ? 'm' : '-';
+        p->live = people[i].live; // self_stream / self_video, read with the rest under chat's lock
+        p->cam = people[i].cam;
         talking |= p->flag == 't';
     }
     snprintf(cur_call, sizeof cur_call, "%s", state != '-' && channel && strlen(channel) < sizeof cur_call ? channel : "");
@@ -636,7 +703,8 @@ static void compose(char *line, int cap, time_t *live_since)
     static const char *const keys[] = {"golive_quality", "mic_gain",     "call_volume",   "overlay_glance",
                                        "overlay_pos",    "overlay_hold", "notify_dm",     "notify_server",
                                        "notify_system",  "quiet_hours",  "bt_handsfree",
-                                       "overlay_pill_corner", "overlay_card_corner", "headset_volume", "overlay_open", "overlay_combo"};
+                                       "overlay_pill_corner", "overlay_card_corner", "headset_volume", "overlay_open", "overlay_combo",
+                                       "overlay_mute_chord", "discord_volume"}; // 17: Discord volume (0..100)
     char settings[96];
     int n = 0;
     for (size_t i = 0; i < sizeof keys / sizeof *keys; i++)
@@ -1005,6 +1073,189 @@ static void chat_tick(void)
         memcpy(last, feed, strlen(feed) + 1);
 }
 
+// ---- the Voice tab (lists.bin, overlay_lists.h; docs/OVERLAY-CHANNELS.md) ------------------------
+// The feed thread only (run_command runs there too): no lock. lists.bin is rebuilt when the account
+// tree changed (chat_tree_version), the panel asked for something, a join moved on, or every 5 s (an
+// avatar arrived); and written only when its bytes changed.
+static char lists_guild[24]; // the server the panel picked ("": the call's, else the first)
+static int lists_force = 1;  // build it on the next pass
+static int lists_rev;        // the panel's server picks so far: the feed changes with each
+static ovl_join join_job;    // a switch of call asked by the panel
+static char lists_error[64]; // the last failure, shown for a few seconds
+static uint64_t lists_error_until;
+
+static uint64_t mono_ms(void);
+
+static void lists_failed(const char *why)
+{
+    snprintf(lists_error, sizeof lists_error, "%s", why);
+    lists_error_until = mono_ms() + 8000;
+    lists_force = 1;
+}
+
+// The call as voice_state_json describes it.
+typedef struct {
+    char state[16], channel[24], guild[24], error[96];
+} call_now;
+
+static void read_call(call_now *c)
+{
+    memset(c, 0, sizeof *c);
+    char *text = voice_state_json();
+    cJSON *v = text ? cJSON_Parse(text) : NULL;
+    free(text);
+    const char *st = cJSON_GetStringValue(cJSON_GetObjectItem(v, "state")),
+               *ch = cJSON_GetStringValue(cJSON_GetObjectItem(v, "channel")),
+               *gd = cJSON_GetStringValue(cJSON_GetObjectItem(v, "guild")),
+               *er = cJSON_GetStringValue(cJSON_GetObjectItem(v, "error"));
+    snprintf(c->state, sizeof c->state, "%s", st ? st : "idle");
+    snprintf(c->channel, sizeof c->channel, "%s", ch && strlen(ch) < sizeof c->channel ? ch : "");
+    snprintf(c->guild, sizeof c->guild, "%s", gd && strlen(gd) < sizeof c->guild ? gd : "");
+    snprintf(c->error, sizeof c->error, "%s", er ? er : "");
+    cJSON_Delete(v);
+}
+
+static int in_call(const call_now *c)
+{
+    return c->channel[0] && strcmp(c->state, "idle") != 0 && strcmp(c->state, "error") != 0;
+}
+
+// "guild <id>": the Voice tab shows that server's channels (its live events asked for: op 37).
+static int lists_pick_guild(const char *args, const char **why)
+{
+    char guild[24];
+    if (!ovl_parse_guild(args, guild, sizeof guild)) {
+        *why = "not valid";
+        return -1;
+    }
+    snprintf(lists_guild, sizeof lists_guild, "%s", guild);
+    gateway_subscribe(guild);
+    lists_rev++;
+    lists_force = 1;
+    return 0;
+}
+
+// "join <guild|0> <channel>": leave the call we are in, join that one; lists_tick watches the outcome
+// and goes back to the call we left when it fails.
+static int lists_join(const char *args, const char **why)
+{
+    char guild[24], channel[24];
+    if (!ovl_parse_join(args, guild, sizeof guild, channel, sizeof channel)) {
+        *why = "not valid";
+        return -1;
+    }
+    call_now c;
+    read_call(&c);
+    // A switch already under way keeps the call it started from: that is the one to go back to.
+    char prev_guild[24], prev_channel[24];
+    const int busy = join_job.phase != OVL_JOIN_IDLE;
+    snprintf(prev_guild, sizeof prev_guild, "%s", busy ? join_job.prev_guild : in_call(&c) ? c.guild : "");
+    snprintf(prev_channel, sizeof prev_channel, "%s", busy ? join_job.prev_channel : in_call(&c) ? c.channel : "");
+    int r = ovl_join_begin(&join_job, prev_guild, prev_channel, guild, channel, mono_ms());
+    if (r == 1 && !busy) {
+        *why = "already in it";
+        return 0;
+    }
+    if (r == 1) // back to where the switch started, while it is under way: a plain join, nothing to undo
+        r = ovl_join_begin(&join_job, "", "", guild, channel, mono_ms());
+    if (r != 0) {
+        *why = "not valid";
+        return -1;
+    }
+    if (in_call(&c))
+        voice_leave();
+    voice_join(guild[0] ? guild : NULL, channel);
+    overlay_log("join %s %s: left %s, joining", guild[0] ? guild : "dm", channel,
+                in_call(&c) ? c.channel : "no call");
+    lists_error_until = 0;
+    lists_force = 1;
+    return 0;
+}
+
+// One pass (the feed thread): the join's outcome, then lists.bin when something changed.
+static void lists_tick(void)
+{
+    static ovl_lists snap; // ~19 KB: off the stack
+    static char feed[OVL_LISTS_MAX], last[OVL_LISTS_MAX];
+    static long seen_version = -2;
+    static uint64_t built_at;
+    static char seen_head[200];
+    const uint64_t now = mono_ms();
+    call_now c;
+    read_call(&c);
+    switch (ovl_join_step(&join_job, c.state, c.channel, c.error, now)) {
+    case OVL_ACT_DONE:
+        overlay_log("join %s ok", join_job.channel);
+        break;
+    case OVL_ACT_ROLLBACK:
+        LOG("overlay: join %s failed (%s), back to %s", join_job.channel, join_job.why, join_job.prev_channel);
+        overlay_log("join %s failed: %s; back to %s", join_job.channel, join_job.why, join_job.prev_channel);
+        voice_join(join_job.prev_guild[0] ? join_job.prev_guild : NULL, join_job.prev_channel);
+        lists_failed(join_job.why);
+        break;
+    case OVL_ACT_FAILED:
+        LOG("overlay: join %s failed (%s)", join_job.channel, join_job.why);
+        overlay_log("join %s failed: %s%s%s", join_job.channel, join_job.why,
+                    join_job.prev_channel[0] ? "; could not get back to " : "", join_job.prev_channel);
+        lists_failed(join_job.why);
+        break;
+    case OVL_ACT_RESTORED:
+        overlay_log("join %s failed: %s; back in %s", join_job.channel, join_job.why, join_job.prev_channel);
+        lists_failed(join_job.why);
+        break;
+    case OVL_ACT_CANCELLED:
+        overlay_log("join %s: the call changed elsewhere (%s %s), not watched", join_job.channel, c.state, c.channel);
+        break;
+    case OVL_ACT_NONE:
+        break;
+    }
+    // The header: what the panel marks and says.
+    char status[72], current[24];
+    if (lists_error_until && now < lists_error_until)
+        snprintf(status, sizeof status, "error:%s", lists_error);
+    else
+        snprintf(status, sizeof status, "%s", join_job.phase != OVL_JOIN_IDLE ? "joining" : "ok");
+    snprintf(current, sizeof current, "%s", strcmp(c.state, "connected") == 0 ? c.channel : "");
+    char head[200];
+    snprintf(head, sizeof head, "%d %s %s %s %s", lists_rev, lists_guild, current, status, c.guild);
+    const long version = chat_tree_version();
+    if (!lists_force && version == seen_version && !strcmp(head, seen_head) && now - built_at < 5000)
+        return;
+    lists_force = 0;
+    seen_version = version;
+    built_at = now;
+    snprintf(seen_head, sizeof seen_head, "%s", head);
+    const char *guild = lists_guild[0] ? lists_guild : c.guild[0] ? c.guild : NULL;
+    if (!chat_lists_snapshot(guild, &snap))
+        memset(&snap, 0, sizeof snap); // not signed in yet: an empty feed (the panel says so)
+    snap.rev = lists_rev;
+    snprintf(snap.current, sizeof snap.current, "%s", current);
+    snprintf(snap.status, sizeof snap.status, "%s", status);
+    // The friends' avatars: shown once fetched, wanted until then.
+    chat_person want[OVL_MAX_FRIENDS];
+    int nwant = 0;
+    for (int i = 0; i < snap.nf && i < OVL_MAX_FRIENDS; i++) {
+        chat_person who = {0};
+        snprintf(who.id, sizeof who.id, "%s", snap.f[i].user);
+        snprintf(who.avatar, sizeof who.avatar, "%s", snap.f[i].ahash);
+        char key[64], path[160];
+        struct stat sb;
+        avatar_key(&who, key, sizeof key);
+        snprintf(path, sizeof path, OVERLAY_DIR "/av/%s.png", key);
+        const int have = stat(path, &sb) == 0;
+        snprintf(snap.f[i].avatar, sizeof snap.f[i].avatar, "%s", have ? key : "");
+        if (!have)
+            want[nwant++] = who;
+    }
+    pthread_mutex_lock(&avatar_mu);
+    memcpy(lists_want, want, sizeof(chat_person) * (size_t)nwant);
+    lists_count = nwant;
+    pthread_mutex_unlock(&avatar_mu);
+    ovl_lists_encode(feed, sizeof feed, &snap);
+    if (!quitting && strcmp(feed, last) != 0 && overlay_write_file(OVERLAY_DIR "/lists.bin", feed) == 0)
+        memcpy(last, feed, strlen(feed) + 1);
+}
+
 // The newest command from the overlay; 0 when there is none.
 static uint64_t read_command(overlay_command *c)
 {
@@ -1044,13 +1295,20 @@ static void run_command(const char *what)
         chat_back(); // Square on the Chat tab: the call's chat (or the app's) again
     else if (strncmp(what, "chat ", 5) == 0)
         open_chat(what + 5); // a mention's Open chat
+    else if (strncmp(what, "guild ", 6) == 0)
+        r = lists_pick_guild(what + 6, &why); // the Voice tab's server switcher
+    else if (strncmp(what, "join ", 5) == 0)
+        r = lists_join(what + 5, &why); // the Voice tab: a channel, or a friend's call
+    else if (strcmp(what, "lists") == 0)
+        lists_force = 1; // the Voice tab opened with no list yet
     else if (strncmp(what, "set ", 4) == 0) {
         // The mini settings: only these keys (cmd.bin is written by the overlay).
         static const char *const allowed[] = {"golive_quality", "mic_gain",     "call_volume",   "overlay_glance",
                                               "overlay_pos",    "overlay_hold", "notify_dm",     "notify_server",
                                               "notify_system",  "quiet_hours",  "bt_handsfree",
                                               "overlay_pill_corner", "overlay_card_corner", "headset_volume",
-                                              "speaker", "microphone", "usb_out_vid", "usb_out_pid", "usb_in_vid", "usb_in_pid", "overlay_open", "overlay_combo"};
+                                              "speaker", "microphone", "usb_out_vid", "usb_out_pid", "usb_in_vid", "usb_in_pid", "overlay_open", "overlay_combo",
+                                              "overlay_mute_chord", "discord_volume"};
         char key[32];
         int value = 0, known = 0;
         if (sscanf(what + 4, "%31s %d", key, &value) == 2)
@@ -1068,6 +1326,7 @@ static void run_command(const char *what)
     else
         why = "unknown";
     LOG("overlay: %s -> %d %s", what, r, why);
+    overlay_log("cmd %s -> %d%s%s", what, r, why[0] ? " " : "", why);
 }
 
 static uint64_t mono_ms(void)
@@ -1331,6 +1590,7 @@ static void *feed(void *arg)
             }
         }
         chat_tick();
+        lists_tick();
         if (!quitting && strcmp(line, last) != 0 && write_line(line) == 0)
             snprintf(last, sizeof last, "%s", line);
         // Any other seq is a new command: the overlay's come from the console's uptime clock,

@@ -17,7 +17,11 @@
 #include "log.h"
 #include "tls.h"
 #include "voice_audio.h"
+#include "user_audio.h"
+#include "bc_diag.h"
 #include "voice_proto.h"
+#include "voice_video.h"
+#include "prefs.h"
 #include "ws.h"
 
 // Voice gateway version 8: the recommended one (docs/voice-connections).
@@ -55,6 +59,7 @@ typedef struct {
     char users[MAX_USERS][IDS]; // who is in the call, for DAVE
     int readds;                 // op 31 re-add requests in a row
     int n_users;
+    int video;                  // this connection negotiated video receive (prefs video_receive)
     char err[256];
 } vthread;
 
@@ -79,6 +84,42 @@ static char listed[32]; // the channel Discord last said we are in (our VOICE_ST
 static voice_op4 op4;
 static vthread *cur; // the connection that may report; NULL when none
 static vthread *att_owner; // the connection the audio engine serves (voice_audio.c)
+
+// Who in our call sends video: op 12 from the voice server (SSRCs) and self_video from the
+// gateway's VOICE_STATE_UPDATE (the camera flag Discord shows). Guarded by lock.
+typedef struct {
+    voice_video_user u; // user_id is always set; the SSRC parts only with has_op12
+    int has_op12;
+    int self_video; // -1 not reported yet
+} video_peer;
+static video_peer vpeers[MAX_USERS];
+static int n_vpeers;
+static int video_negotiated; // the current connection offered H.264 receive
+static char video_codec[16]; // what op 4 / op 14 chose, "" unknown
+
+static video_peer *vpeer_locked(const char *user_id, int create)
+{
+    if (!user_id || !user_id[0] || strlen(user_id) >= IDS)
+        return NULL;
+    for (int i = 0; i < n_vpeers; i++)
+        if (strcmp(vpeers[i].u.user_id, user_id) == 0)
+            return &vpeers[i];
+    if (!create || n_vpeers == MAX_USERS)
+        return NULL;
+    video_peer *p = &vpeers[n_vpeers++];
+    memset(p, 0, sizeof *p);
+    memcpy(p->u.user_id, user_id, strlen(user_id) + 1);
+    p->self_video = -1;
+    return p;
+}
+
+static void vpeer_remove_locked(const char *user_id)
+{
+    video_peer *p = vpeer_locked(user_id, 0);
+    if (!p)
+        return;
+    *p = vpeers[--n_vpeers];
+}
 
 static int64_t mono_ms(void)
 {
@@ -244,6 +285,7 @@ static char session_file[256]; // our last gateway session id, to spot our own g
 void voice_init(const char *data_dir)
 {
     snprintf(session_file, sizeof session_file, "%s/voice_session", data_dir);
+    ua_init(data_dir); // per-user volume / mute for me (user_audio.h), before the engine mixes
     vau_init();
 }
 
@@ -315,6 +357,7 @@ void voice_leave(void)
     want_guild[0] = want_channel[0] = guild[0] = channel[0] = 0;
     session_id[0] = token[0] = endpoint[0] = 0;
     err_text[0] = 0;
+    n_vpeers = 0;
     set_state_locked(V_IDLE);
     pthread_mutex_unlock(&lock);
     // Leaving (app, overlay or Quit) gives the console its mic back: no orange light left behind.
@@ -391,9 +434,19 @@ void voice_on_state(cJSON *d)
     const char *uid = str(d, "user_id"), *cid = str(d, "channel_id");
     pthread_mutex_lock(&lock);
     if (!uid || strcmp(uid, self_id) != 0) {
+        // Someone else: only their camera flag, while they are in our channel.
+        if (uid && channel[0] && cid && strcmp(cid, channel) == 0) {
+            video_peer *p = vpeer_locked(uid, 1);
+            if (p)
+                p->self_video = cJSON_IsTrue(cJSON_GetObjectItem(d, "self_video"));
+        } else if (uid) {
+            vpeer_remove_locked(uid); // left our channel (or was never in it)
+        }
         pthread_mutex_unlock(&lock);
         return;
     }
+    if (!cid || strcmp(channel, cid) != 0)
+        n_vpeers = 0; // we left or switched: the old channel's cameras are not ours
     const char *sid = str(d, "session_id");
     // Our account in voice from another client (a phone): Discord moved the call there, so
     // ours ended; it is not a call to join here.
@@ -509,6 +562,50 @@ char *voice_state_json(void)
     cJSON *speaking = cJSON_AddArrayToObject(o, "speaking");
     for (int i = 0; i < ns; i++)
         cJSON_AddItemToArray(speaking, cJSON_CreateString(ids[i]));
+    // Video receive (docs/VIDEO-RECEIVE-PLAN.md): who has a camera on, and what we reassemble.
+    cJSON_AddBoolToObject(o, "video_receive", video_negotiated);
+    cJSON_AddStringToObject(o, "video_codec", video_codec);
+    cJSON *video = cJSON_AddArrayToObject(o, "video");
+    for (int i = 0; i < n_vpeers; i++) {
+        const video_peer *p = &vpeers[i];
+        const int on = (p->has_op12 && voice_video_user_on(&p->u)) || p->self_video == 1;
+        cJSON *v = cJSON_CreateObject();
+        cJSON_AddStringToObject(v, "user_id", p->u.user_id);
+        cJSON_AddBoolToObject(v, "camera", on);
+        if (p->self_video >= 0)
+            cJSON_AddBoolToObject(v, "self_video", p->self_video);
+        if (p->has_op12) {
+            cJSON_AddNumberToObject(v, "video_ssrc", (double)p->u.video_ssrc);
+            cJSON *streams = cJSON_AddArrayToObject(v, "streams");
+            for (int k = 0; k < p->u.n_streams; k++) {
+                const voice_video_stream *s = &p->u.streams[k];
+                cJSON *j = cJSON_CreateObject();
+                cJSON_AddStringToObject(j, "rid", s->rid);
+                cJSON_AddNumberToObject(j, "ssrc", (double)s->ssrc);
+                cJSON_AddNumberToObject(j, "rtx_ssrc", (double)s->rtx_ssrc);
+                if (s->active >= 0)
+                    cJSON_AddBoolToObject(j, "active", s->active);
+                if (s->quality >= 0)
+                    cJSON_AddNumberToObject(j, "quality", s->quality);
+                cJSON_AddItemToArray(streams, j);
+            }
+        }
+        // Receive counters (docs/INAPP-VIDEO-PLAYER-DESIGN.md Phase 1): frames/keyframes are
+        // reassembled units; the rest is the DAVE decrypt of those units.
+        vau_video_counters c;
+        if (vau_video_user_counters(p->u.user_id, &c)) {
+            cJSON_AddNumberToObject(v, "packets", c.packets);
+            cJSON_AddNumberToObject(v, "frames", c.frames);
+            cJSON_AddNumberToObject(v, "keyframes", c.keyframes);
+            cJSON_AddNumberToObject(v, "frames_decrypted", c.decrypted);
+            cJSON_AddNumberToObject(v, "keyframes_decrypted", c.keyframes_decrypted);
+            cJSON_AddNumberToObject(v, "decrypt_failures", c.decrypt_failures);
+            cJSON_AddNumberToObject(v, "invalid_nonce", c.invalid_nonce);
+            cJSON_AddNumberToObject(v, "dropped_before_key", c.dropped_before_key);
+            cJSON_AddStringToObject(v, "last_error", c.last_error);
+        }
+        cJSON_AddItemToArray(video, v);
+    }
     pthread_mutex_unlock(&lock);
     char *s = cJSON_PrintUnformatted(o);
     cJSON_Delete(o);
@@ -594,6 +691,10 @@ static int udp_open(vthread *t, const char *ip, int port)
         return -1;
     struct timeval tv = {.tv_sec = 1};
     setsockopt(fd, SOL_SOCKET, SO_RCVTIMEO, &tv, sizeof tv);
+    if (t->video) { // a keyframe arrives as a burst of 100-370 packets; audio-only keeps the default
+        int buf = 2 << 20;
+        setsockopt(fd, SOL_SOCKET, SO_RCVBUF, &buf, sizeof buf);
+    }
     if (connect(fd, (struct sockaddr *)&a, sizeof a) != 0) {
         close(fd);
         return -1;
@@ -691,10 +792,14 @@ static int on_ready(vthread *t, cJSON *d)
     const char *ip = str(d, "ip");
     char address[64];
     uint16_t port = 0;
+    // Video: op 12 with our camera off before anything else, as our Go Live does (stream.c
+    // on_ready); without one Discord disconnects with "Invalid SSRC" once video flows.
+    if (t->video && send_json(t, voice_json_video_off(t->ssrc)) != 0)
+        return -1;
     if (!ip || udp_open(t, ip, (int)num(d, "port")) != 0 || discover(t, address, &port) != 0)
         return -1; // transport trouble: the caller retries
-    LOG("voice: discovered our address, selecting %s", VOICE_MODE_GCM);
-    return send_json(t, voice_json_select_udp(address, port, t->mode)) == 0 ? 0 : -1;
+    LOG("voice: discovered our address, selecting %s%s", VOICE_MODE_GCM, t->video ? " with H.264 receive" : "");
+    return send_json(t, voice_json_select_udp_video(address, port, t->mode, t->video)) == 0 ? 0 : -1;
 }
 
 static int send_key_package(vthread *t);
@@ -713,6 +818,14 @@ static void attach_audio(vthread *t)
         // table: list them again so their audio can be matched to them.
         for (int i = 0; i < t->n_users; i++)
             vau_expect_user(t->users[i]);
+        // vau_attach turned video off and forgot its SSRCs: give them again (a resume sends no op 12).
+        video_negotiated = t->video;
+        if (t->video) {
+            vau_video_enable(1);
+            for (int i = 0; i < n_vpeers; i++)
+                if (vpeers[i].has_op12)
+                    vau_video_map(&vpeers[i].u);
+        }
     }
     pthread_mutex_unlock(&lock);
     update_state(t);
@@ -730,8 +843,21 @@ static int on_session(vthread *t, cJSON *d)
     for (int i = 0; i < 32; i++)
         t->key[i] = (uint8_t)json_item_int(cJSON_GetArrayItem(k, i), 0);
     dave_start(t, (int)num(d, "dave_protocol_version"));
+    if (t->video) {
+        const char *vc = str(d, "video_codec"), *ac = str(d, "audio_codec");
+        LOG("voice: session codecs audio %s video %s", ac ? ac : "-", vc ? vc : "-");
+        pthread_mutex_lock(&lock);
+        if (cur == t)
+            copy(video_codec, sizeof video_codec, vc);
+        pthread_mutex_unlock(&lock);
+    }
     attach_audio(t);
     LOG("voice: session up, DAVE version %d", t->dave_version);
+    // HYPOTHESIS (plan section 2): what the server forwards without op 15 is unknown; ask for
+    // every stream. Phase 3 narrows this to one user's low simulcast layer.
+    if (t->video && send_json(t, voice_json_sink_wants_any(100)) != 0)
+        return -1;
+    bc_diag_audio("call join"); // TEST-PLAN-3: route/port/USB devices
     return send_key_package(t) == 0 ? 0 : -1; // Discord's clients send it at once, not only on op 24
 }
 
@@ -955,8 +1081,46 @@ static int on_text(vthread *t, const char *json)
         if (str(d, "user_id")) {
             users_remove(t, str(d, "user_id"));
             vau_forget_user(str(d, "user_id"));
+            vau_video_forget(str(d, "user_id"));
+            pthread_mutex_lock(&lock);
+            if (cur == t)
+                vpeer_remove_locked(str(d, "user_id"));
+            pthread_mutex_unlock(&lock);
         }
         break;
+    case 12: { // VIDEO: a user's video SSRCs (video_ssrc 0: camera off)
+        voice_video_user u;
+        if (voice_op12_parse(d, &u) != 0 || strcmp(u.user_id, t->user_id) == 0)
+            break;
+        LOG("voice: op 12 user %s audio %u video %u rtx %u, %d streams%s", u.user_id, u.audio_ssrc, u.video_ssrc,
+            u.rtx_ssrc, u.n_streams, voice_video_user_on(&u) ? " (camera on)" : "");
+        for (int i = 0; i < u.n_streams; i++)
+            LOG("voice: op 12   rid %s ssrc %u rtx %u active %d quality %d", u.streams[i].rid, u.streams[i].ssrc,
+                u.streams[i].rtx_ssrc, u.streams[i].active, u.streams[i].quality);
+        if (t->video && u.audio_ssrc) // names their audio too: map it as op 5 would (video on only)
+            vau_map_ssrc(u.audio_ssrc, u.user_id);
+        pthread_mutex_lock(&lock);
+        if (cur == t) {
+            video_peer *p = vpeer_locked(u.user_id, 1);
+            if (p) {
+                p->u = u;
+                p->has_op12 = 1;
+            }
+            if (t->video)
+                vau_video_map(&u);
+        }
+        pthread_mutex_unlock(&lock);
+        break;
+    }
+    case 14: { // SESSION_UPDATE: may change the codecs mid-call
+        const char *vc = str(d, "video_codec");
+        LOG("voice: session update, video codec %s", vc ? vc : "-");
+        pthread_mutex_lock(&lock);
+        if (cur == t && vc)
+            copy(video_codec, sizeof video_codec, vc);
+        pthread_mutex_unlock(&lock);
+        break;
+    }
     case 21:
     case 22:
     case 24:
@@ -978,10 +1142,14 @@ static int on_text(vthread *t, const char *json)
 // Returns the close code, 0 when stopped, -1 for a dropped connection, -2 fatal.
 static int run_session(vthread *t)
 {
+    // A fresh identify reads the switch (prefs video_receive, 0 turns video off without a
+    // rebuild); a resume keeps what this connection negotiated.
+    if (!t->ready)
+        t->video = prefs_get("video_receive") != 0;
     char *first = t->ready
         ? voice_json_resume(t->server_id, t->session_id, t->token, t->seq_ack)
-        : voice_json_identify(t->server_id, t->user_id, t->session_id, t->token,
-                              (int)daveMaxSupportedProtocolVersion());
+        : voice_json_identify_video(t->server_id, t->user_id, t->session_id, t->token,
+                                    (int)daveMaxSupportedProtocolVersion(), t->video);
     if (send_json(t, first) != 0)
         return -1;
     t->hb_acked = 1;
@@ -1188,6 +1356,11 @@ static void start_locked(void)
     copy(t->server_id, sizeof t->server_id, guild[0] ? guild : channel);
     copy(t->channel_id, sizeof t->channel_id, channel);
     copy(t->user_id, sizeof t->user_id, self_id);
+    // A new connection: the server sends its op 12s again; camera flags from the gateway stay.
+    for (int i = 0; i < n_vpeers; i++)
+        vpeers[i].has_op12 = 0;
+    video_negotiated = 0;
+    video_codec[0] = 0;
     pthread_attr_t attr;
     pthread_attr_init(&attr);
     pthread_attr_setdetachstate(&attr, PTHREAD_CREATE_DETACHED);

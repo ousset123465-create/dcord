@@ -866,7 +866,7 @@ static double tone_amp(int fin, int up, int down, double f)
 static void test_overlay_line(void)
 {
     char line[4096];
-    overlay_person p[3] = {{"1", "1_ab", "Ana", 'm'}, {"2", "", "Ki|m,o~", '-'}, {"3", "3_cd", "Mira", 't'}};
+    overlay_person p[3] = {{"1", "1_ab", "Ana", 'm', 0, 0}, {"2", "", "Ki|m,o~", '-', 0, 0}, {"3", "3_cd", "Mira", 't', 0, 0}};
     overlay_headset bt = {1, 2, "68:A5:93:5E:57:B2", {"68:A5:93:5E:57:B2", "00:1B:66:00:00:02"}, {"Air;Pods^", "Buds"}};
     overlay_line(line, sizeof line, 'c', 'o', 1, "", 0, "Raid Night", "42:10", "720p", "0.5.5", &bt, p, 3, "");
     // Talking first; the line's separators in a name become spaces.
@@ -882,6 +882,7 @@ static void test_overlay_line(void)
     assert(strcmp(line, "3|c|m|0|18:42|3|R||||0~~|") == 0);
     // More than fits: whole people only.
     overlay_person many[40];
+    memset(many, 0, sizeof many); // live/cam and any later fields: never uninitialised stack bytes
     for (int i = 0; i < 40; i++) {
         snprintf(many[i].id, sizeof many[i].id, "1234567890123456789");
         snprintf(many[i].avatar, sizeof many[i].avatar, "1234567890123456789_0123456789abcdef0123456789abcdef");

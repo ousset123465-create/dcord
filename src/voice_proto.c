@@ -1,5 +1,7 @@
 #include "voice_proto.h"
 
+#include <stdio.h>
+#include <stdlib.h>
 #include <string.h>
 
 #include <cJSON.h>
@@ -29,10 +31,10 @@ static void gcm_nonce(uint8_t nonce[GCM_NONCE], uint32_t counter)
     nonce[3] = counter;
 }
 
-size_t voice_gcm_seal(const uint8_t key[32], uint32_t counter, const uint8_t *pkt, size_t len,
-                      uint8_t *out, size_t cap)
+static size_t gcm_seal(const uint8_t key[32], uint32_t counter, const uint8_t *pkt, size_t len,
+                       uint8_t *out, size_t cap, int rtcp)
 {
-    size_t hlen = voice_rtp_header_len(pkt, len);
+    size_t hlen = rtcp ? (len >= 8 ? 8 : 0) : voice_rtp_header_len(pkt, len);
     if (!hlen || cap < len + GCM_TAG + GCM_COUNTER)
         return 0;
     uint8_t nonce[GCM_NONCE], tag[GCM_TAG];
@@ -52,6 +54,21 @@ size_t voice_gcm_seal(const uint8_t key[32], uint32_t counter, const uint8_t *pk
     out[len + GCM_TAG + 2] = counter >> 8;
     out[len + GCM_TAG + 3] = counter;
     return len + GCM_TAG + GCM_COUNTER;
+}
+
+size_t voice_gcm_seal(const uint8_t key[32], uint32_t counter, const uint8_t *pkt, size_t len,
+                      uint8_t *out, size_t cap)
+{
+    return gcm_seal(key, counter, pkt, len, out, cap, 0);
+}
+
+// HYPOTHESIS: the mirror of voice_gcm_open_rtcp (which opens the server's RTCP, a shipping
+// path in stream.c): the 8-byte RTCP header + sender SSRC in the clear as additional data,
+// the rest encrypted, then tag and counter. Not yet seen accepted by Discord.
+size_t voice_gcm_seal_rtcp(const uint8_t key[32], uint32_t counter, const uint8_t *pkt, size_t len,
+                           uint8_t *out, size_t cap)
+{
+    return gcm_seal(key, counter, pkt, len, out, cap, 1);
 }
 
 static size_t gcm_open(const uint8_t key[32], const uint8_t *pkt, size_t len, uint8_t *out, size_t cap, int rtcp)
@@ -245,16 +262,30 @@ static char *op_json(int op, cJSON *d)
     return s;
 }
 
-char *voice_json_identify(const char *server_id, const char *user_id, const char *session_id,
-                          const char *token, int dave_max_version)
+char *voice_json_identify_video(const char *server_id, const char *user_id, const char *session_id,
+                                const char *token, int dave_max_version, int video)
 {
     cJSON *d = cJSON_CreateObject();
     cJSON_AddStringToObject(d, "server_id", server_id);
     cJSON_AddStringToObject(d, "user_id", user_id);
     cJSON_AddStringToObject(d, "session_id", session_id);
     cJSON_AddStringToObject(d, "token", token);
+    if (video) { // the shape our Go Live identify uses (stream.c identify); type is ignored by the server
+        cJSON_AddTrueToObject(d, "video");
+        cJSON *s = cJSON_CreateObject();
+        cJSON_AddStringToObject(s, "type", "video");
+        cJSON_AddStringToObject(s, "rid", "100");
+        cJSON_AddNumberToObject(s, "quality", 100);
+        cJSON_AddItemToArray(cJSON_AddArrayToObject(d, "streams"), s);
+    }
     cJSON_AddNumberToObject(d, "max_dave_protocol_version", dave_max_version);
     return op_json(0, d);
+}
+
+char *voice_json_identify(const char *server_id, const char *user_id, const char *session_id,
+                          const char *token, int dave_max_version)
+{
+    return voice_json_identify_video(server_id, user_id, session_id, token, dave_max_version, 0);
 }
 
 char *voice_json_resume(const char *server_id, const char *session_id, const char *token, int64_t seq_ack)
@@ -275,7 +306,7 @@ char *voice_json_heartbeat(int64_t nonce, int64_t seq_ack)
     return op_json(3, d);
 }
 
-char *voice_json_select_udp(const char *address, uint16_t port, const char *mode)
+char *voice_json_select_udp_video(const char *address, uint16_t port, const char *mode, int video)
 {
     cJSON *data = cJSON_CreateObject();
     cJSON_AddStringToObject(data, "address", address);
@@ -284,7 +315,97 @@ char *voice_json_select_udp(const char *address, uint16_t port, const char *mode
     cJSON *d = cJSON_CreateObject();
     cJSON_AddStringToObject(d, "protocol", "udp");
     cJSON_AddItemToObject(d, "data", data);
+    if (video) { // without codecs the server assumes Opus and no video codec (userdoccers)
+        cJSON *codecs = cJSON_AddArrayToObject(d, "codecs");
+        cJSON *a = cJSON_CreateObject();
+        cJSON_AddStringToObject(a, "name", "opus");
+        cJSON_AddStringToObject(a, "type", "audio");
+        cJSON_AddNumberToObject(a, "priority", 1000);
+        cJSON_AddNumberToObject(a, "payload_type", VOICE_PT_OPUS);
+        cJSON_AddItemToArray(codecs, a);
+        cJSON *v = cJSON_CreateObject();
+        cJSON_AddStringToObject(v, "name", "H264");
+        cJSON_AddStringToObject(v, "type", "video");
+        cJSON_AddNumberToObject(v, "priority", 1000);
+        cJSON_AddNumberToObject(v, "payload_type", VOICE_PT_H264);
+        cJSON_AddNumberToObject(v, "rtx_payload_type", VOICE_PT_H264_RTX);
+        cJSON_AddFalseToObject(v, "encode"); // receive only: we send no camera
+        cJSON_AddTrueToObject(v, "decode");
+        cJSON_AddItemToArray(codecs, v);
+    }
     return op_json(1, d);
+}
+
+char *voice_json_select_udp(const char *address, uint16_t port, const char *mode)
+{
+    return voice_json_select_udp_video(address, port, mode, 0);
+}
+
+char *voice_json_video_off(uint32_t audio_ssrc)
+{
+    cJSON *d = cJSON_CreateObject();
+    cJSON_AddNumberToObject(d, "audio_ssrc", (double)audio_ssrc);
+    cJSON_AddNumberToObject(d, "video_ssrc", 0);
+    cJSON_AddNumberToObject(d, "rtx_ssrc", 0);
+    cJSON_AddArrayToObject(d, "streams");
+    return op_json(12, d);
+}
+
+char *voice_json_sink_wants_any(int quality)
+{
+    cJSON *d = cJSON_CreateObject();
+    cJSON_AddNumberToObject(d, "any", quality);
+    return op_json(15, d);
+}
+
+static uint32_t ssrc_of(const cJSON *o, const char *key)
+{
+    const cJSON *v = cJSON_GetObjectItemCaseSensitive(o, key);
+    if (cJSON_IsNumber(v) && v->valuedouble >= 0 && v->valuedouble <= 4294967295.0)
+        return (uint32_t)v->valuedouble;
+    if (cJSON_IsString(v) && v->valuestring) // tolerate string-encoded numbers
+        return (uint32_t)strtoul(v->valuestring, NULL, 10);
+    return 0;
+}
+
+int voice_op12_parse(const struct cJSON *d, voice_video_user *out)
+{
+    memset(out, 0, sizeof *out);
+    const char *uid = cJSON_GetStringValue(cJSON_GetObjectItemCaseSensitive(d, "user_id"));
+    if (!uid || !*uid || strlen(uid) >= sizeof out->user_id)
+        return -1;
+    memcpy(out->user_id, uid, strlen(uid) + 1);
+    out->audio_ssrc = ssrc_of(d, "audio_ssrc");
+    out->video_ssrc = ssrc_of(d, "video_ssrc");
+    out->rtx_ssrc = ssrc_of(d, "rtx_ssrc");
+    const cJSON *s;
+    cJSON_ArrayForEach(s, cJSON_GetObjectItemCaseSensitive(d, "streams"))
+    {
+        if (out->n_streams >= VOICE_VIDEO_STREAMS)
+            break;
+        voice_video_stream *v = &out->streams[out->n_streams];
+        v->ssrc = ssrc_of(s, "ssrc");
+        v->rtx_ssrc = ssrc_of(s, "rtx_ssrc");
+        const char *rid = cJSON_GetStringValue(cJSON_GetObjectItemCaseSensitive(s, "rid"));
+        snprintf(v->rid, sizeof v->rid, "%s", rid ? rid : "");
+        const cJSON *q = cJSON_GetObjectItemCaseSensitive(s, "quality");
+        v->quality = cJSON_IsNumber(q) ? (int)q->valuedouble : -1;
+        const cJSON *a = cJSON_GetObjectItemCaseSensitive(s, "active");
+        v->active = cJSON_IsBool(a) ? cJSON_IsTrue(a) : -1; // -1: not given
+        if (v->ssrc)
+            out->n_streams++;
+    }
+    return 0;
+}
+
+int voice_video_user_on(const voice_video_user *u)
+{
+    if (u->video_ssrc)
+        return 1;
+    for (int i = 0; i < u->n_streams; i++)
+        if (u->streams[i].active == 1)
+            return 1;
+    return 0;
 }
 
 char *voice_json_speaking(int speaking, uint32_t ssrc)

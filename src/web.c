@@ -26,6 +26,7 @@
 #include "update.h"
 #include "voice.h"
 #include "voice_audio.h"
+#include "user_audio.h"
 #include "controller_voice.h"
 #include "broadcast.h"
 #include "prefs.h"
@@ -521,6 +522,58 @@ static void api_voice_set(int c, const char *body)
         refuse(c, "409 Conflict", "Not in a call.");
 }
 
+// One participant, for this console only (user_audio.h): {user, volume?: 0..200, muted?: bool}.
+// Discord is not told; the engine mixes that user's decoded stream at the new gain from the
+// next 20 ms frame. Works in or out of a call (the setting is kept for the next one).
+static void api_voice_user(int c, const char *body)
+{
+    cJSON *in = cJSON_Parse(body ? body : "");
+    const char *user = cJSON_GetStringValue(cJSON_GetObjectItem(in, "user"));
+    cJSON *v = cJSON_GetObjectItem(in, "volume"), *m = cJSON_GetObjectItem(in, "muted");
+    const int ok_user = user && is_id(user);
+    const int ok_volume = !v || (cJSON_IsNumber(v) && v->valuedouble == v->valueint && v->valueint >= 0 &&
+                                 v->valueint <= UA_VOLUME_MAX);
+    const int ok_muted = !m || cJSON_IsBool(m);
+    if (!ok_user || !ok_volume || !ok_muted || (!v && !m))
+        refuse(c, "400 Bad Request", "Expected user, and volume 0-200 or muted true/false.");
+    else if (ua_set(user, v ? v->valueint : -1, m ? cJSON_IsTrue(m) : -1) != 0)
+        refuse(c, "409 Conflict", "Too many people with their own volume.");
+    else
+        reply_ok(c);
+    cJSON_Delete(in);
+}
+
+// Sends a friend request: {user} (an id, as in a call) or {username} (as typed). Discord answers
+// 204; RELATIONSHIP_ADD (type 4, outgoing) then lands in the tree's requests_out. Discord may
+// demand a captcha for this route from a fresh session: its 400 reaches the app as is.
+static void api_friend(int c, const char *body)
+{
+    cJSON *in = cJSON_Parse(body ? body : "");
+    const char *user = cJSON_GetStringValue(cJSON_GetObjectItem(in, "user"));
+    const char *username = cJSON_GetStringValue(cJSON_GetObjectItem(in, "username"));
+    char me[32];
+    if (user && is_id(user)) {
+        if (chat_me_id(me, sizeof me) && strcmp(me, user) == 0) {
+            refuse(c, "400 Bad Request", "That is you.");
+        } else {
+            char path[96];
+            snprintf(path, sizeof path, "/users/@me/relationships/%s", user);
+            reply_rest(c, rest("PUT", path, "{}"));
+        }
+    } else if (username && *username && strlen(username) <= 32 && !strpbrk(username, "\"\\/")) {
+        cJSON *out = cJSON_CreateObject();
+        cJSON_AddStringToObject(out, "username", username);
+        cJSON_AddNullToObject(out, "discriminator");
+        char *json = cJSON_PrintUnformatted(out);
+        cJSON_Delete(out);
+        reply_rest(c, rest("POST", "/users/@me/relationships", json));
+        free(json);
+    } else {
+        refuse(c, "400 Bad Request", "Expected user (an id) or username.");
+    }
+    cJSON_Delete(in);
+}
+
 // Where the call's audio is while the app is on screen: {"tv": true} the app (TV and the
 // console's own mic), false the USB controller. With the app covered it is always the
 // controller, when one is plugged in (controller_voice.h).
@@ -643,6 +696,21 @@ static char *voice_json(void)
     }
     cJSON_AddStringToObject(o, "controller", cv_state());
     cJSON_AddBoolToObject(o, "controller_available", cv_available());
+    // Per-participant playback kept on this console: {"<user id>": {"volume": 0..200, "muted": bool}},
+    // only the people moved off the defaults (100 %, not muted).
+    {
+        static ua_entry list[UA_MAX_USERS]; // too large for a request thread's stack frame; filled under ua's lock
+        static pthread_mutex_t list_mu = PTHREAD_MUTEX_INITIALIZER;
+        pthread_mutex_lock(&list_mu);
+        const int n = ua_list(list, UA_MAX_USERS);
+        cJSON *ua = cJSON_AddObjectToObject(o, "user_audio");
+        for (int i = 0; i < n; i++) {
+            cJSON *e = cJSON_AddObjectToObject(ua, list[i].user);
+            cJSON_AddNumberToObject(e, "volume", list[i].volume);
+            cJSON_AddBoolToObject(e, "muted", list[i].muted);
+        }
+        pthread_mutex_unlock(&list_mu);
+    }
     // Legacy output remains a projection of the effective speaker route.
     cJSON_AddStringToObject(o, "output", !strcmp(owner, "remote_play") || !strcmp(owner, "controller")
                                            ? "controller" : !strcmp(owner, "usb_headset") ? "usb_headset"
@@ -908,6 +976,9 @@ static void handle(int c, int local)
         api_react(c, body);
     } else if (post && strcmp(path, "/api/dm") == 0) {
         api_dm(c, body);
+    } else if (post && strcmp(path, "/api/friend") == 0) {
+        if (signed_in(c)) // else it already answered 409
+            api_friend(c, body);
     } else if (get && strcmp(path, "/api/voice") == 0) {
         reply_json(c, voice_json());
     } else if (post && strcmp(path, "/api/voice/relay_pick") == 0) { // before the /api/voice/ prefix
@@ -931,6 +1002,8 @@ static void handle(int c, int local)
             api_voice_leave(c);
         else if (strcmp(path, "/api/voice/set") == 0)
             api_voice_set(c, body);
+        else if (strcmp(path, "/api/voice/user") == 0)
+            api_voice_user(c, body);
         else if (strcmp(path, "/api/voice/output") == 0)
             api_voice_output(c, body);
         else if (strcmp(path, "/api/voice/broadcast") == 0)

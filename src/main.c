@@ -30,6 +30,7 @@
 #include "voice.h"
 #include "voice_audio.h"
 #include "controller_voice.h"
+#include "bc_diag.h"
 #include "broadcast.h"
 #include "http.h"
 #include "core_key.h"
@@ -382,6 +383,7 @@ int main(void)
         return 1;
     }
     LOG("starting, version %s", CORE_VERSION);
+    bc_diag_start(); // TEST-PLAN-3: header in /data/ps5-discord/broadcast.log
 #ifdef __PROSPERO__
     // Startup breadcrumbs straight to klog (a crash after "starting" left no trace, 2026-11-29).
 #define BOOT_STEP(what) klog_printf("[discord] boot: %s\n", what)
