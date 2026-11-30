@@ -307,6 +307,15 @@ if [[ -f $root/../BUILD-ID ]]; then
 fi
 cp "$root/../capture/build/dcord-capture.elf" "$app/assets/dcord-capture.elf"
 cp "$root/../capture/LICENSE" "$app/assets/dcord-capture-LICENSE.txt"
+# Licence texts and notices for everything in the package (licences/NOTICES.md maps them).
+[[ -s $root/licences/NOTICES.md && -s $root/licences/AGPL-3.0.txt && -s $root/licences/GPL-3.0.txt ]] || {
+    echo "app/licences is incomplete; refusing a package without licence texts" >&2
+    exit 1
+}
+rm -rf "$app/licences"
+cp -a "$root/licences" "$app/licences"
+cp "$root/../THIRD-PARTY.md" "$root/../LICENCE-NOTICE.md" "$root/THIRD_PARTY_NOTICES.md" "$app/licences/"
+cp "$root/../third_party/README.md" "$app/licences/third_party-README.md"
 # The core payload, which the app starts when it is not running (build it first: make at the repo root).
 if [[ -f $root/../build/dcord.elf ]]; then
     cp "$root/../build/dcord.elf" "$app/assets/dcord.elf"
