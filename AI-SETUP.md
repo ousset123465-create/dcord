@@ -4,8 +4,8 @@ Audience: an AI assistant (chat or agent) helping a human. Follow the steps in o
 check, the expected result, and what to do if it fails. Do not skip steps. Do not invent results: if
 you cannot run a check yourself, ask the user to run it and paste the output.
 
-Placeholders: `<CONSOLE-IP>` = the console's LAN IP, `<FORK-URL>` = this fork's repository URL,
-`<VERSION>` = the release version. Never ask the user to paste tokens, `control.key`, or files from
+Placeholder: `<CONSOLE-IP>` = the console's LAN IP (the user's own value). This fork's repository is
+<https://github.com/ousset123465-create/dcord>. Never ask the user to paste tokens, `control.key`, or files from
 `/data/dcord/` other than `/data/dcord/logs/`.
 
 ## Hard rules for the assistant
@@ -74,7 +74,7 @@ If the copy fails: STOP and resolve before installing.
 
 ## Step 5 — Download and verify
 
-1. Download `PPSA99072.zip` and `SHA256SUMS` from `<FORK-URL>/releases` (the latest release, or the one
+1. Download `PPSA99072.zip` and `SHA256SUMS` from <https://github.com/ousset123465-create/dcord/releases> (the latest release, or the one
    the user names).
 2. Verify: `sha256sum -c SHA256SUMS` → `PPSA99072.zip: OK`
    (PowerShell: `(Get-FileHash PPSA99072.zip).Hash` equals the line in `SHA256SUMS`, case-insensitive).
@@ -93,7 +93,7 @@ Ask the user to read these over FTP / file manager and paste them:
 
 | File | Expected |
 |---|---|
-| `/data/homebrew/PPSA99072/version.txt` | equals the release's version string `<VERSION>…` |
+| `/data/homebrew/PPSA99072/version.txt` | equals the version string in the release's `version.txt` asset (also in the release notes) |
 | `/data/homebrew/PPSA99072/assets/BUILD-ID` | contains `BUILD_ID=` and `CUSTOM=1` |
 | file count under `/data/homebrew/PPSA99072` | equals the number of files in the zip |
 

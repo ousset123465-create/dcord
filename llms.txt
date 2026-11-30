@@ -15,7 +15,7 @@ client can break Discord's Terms of Service and risk account action.
 ## Facts
 
 - Project: Dcord, fork of https://github.com/abhi245y/dcord (original author: abhi245y). 13.60 work credits Booskazed.
-- Fork repository: <FORK-URL>
+- Fork repository: https://github.com/ousset123465-create/dcord (releases: https://github.com/ousset123465-create/dcord/releases)
 - Licence: AGPL-3.0-or-later (core as built: AGPL-3.0-only; overlay: GPL-3.0-or-later; Go Live capture helper: GPL-3.0-only). Source is published with every release.
 - Tested on: PS5 system software 13.60, model CFI-1215A, payloads kstuff + elfldr + ShadowMountPlus.
 - Not tested: any other firmware. Do not update firmware to use it.

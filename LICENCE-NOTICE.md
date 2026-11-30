@@ -42,19 +42,25 @@ Every binary in a release of this fork is built from this repository at the **co
 release** (the version string reads `<version>-dev+g<commit>-<build id>`, and `assets/BUILD-ID` names the
 build). For each release we publish, next to the binaries:
 
-1. the complete source for that commit (`dcord-source-<version>.tar.gz`), including our local changes and
-   the generated files the build needs (for example `third_party/chiaki-ng/gen/takion.pb.*`);
+1. the complete source for that commit (`dcord-<version>-source.tar.gz`, a `git archive` of the commit,
+   with a `-source-manifest.txt` listing every file), including our local changes and the generated files
+   the build needs (for example `third_party/chiaki-ng/gen/takion.pb.*`);
 2. the build scripts (`Makefile`s, `tools/deps.sh`, `tools/dave/build.sh`, `tools/ffmpeg/build.sh`,
-   `app/tools/*.sh`, and the wrapper script used for that release) and the exact toolchain versions;
-3. the source archives of every third-party library the build fetches (each pinned by SHA-256), so the
-   source stays available even if an upstream disappears.
+   `app/tools/*.sh`, and the wrapper script used for that release, also as `-build-scripts.tar.gz`) and the
+   exact toolchain versions;
+3. the source archives of every third-party library the build fetches (each pinned by SHA-256), as
+   `third-party-sources.tar.gz`, so the source stays available even if an upstream disappears; and the
+   unmodified ps5-opengl SDK 1.0.0 archive (with its `sources/`) that `eboot.bin` links.
 
-Where to get it: `<FORK-URL>/releases/tag/<tag>`.
+Where to get it: the release page of your version under
+<https://github.com/ousset123465-create/dcord/releases> (the release names the commit; `SOURCE-INFO.txt`
+lists every source asset).
 
 If you received a binary of this fork without that source, you may ask for it for **three years** after
 you received the binary, and for as long as we offer spare parts or support for that version, at no
 charge beyond the cost of physically performing the transfer, by opening an issue at
-`<FORK-URL>/issues`. This offer is valid for anyone in possession of the binary.
+<https://github.com/ousset123465-create/dcord/issues>. This offer is valid for anyone in possession of the
+binary.
 
 Because the core and the app are under the AGPL: if you modify them and let other people interact with
 your modified version over a network, you must offer them the source too (AGPLv3 section 13). Dcord is

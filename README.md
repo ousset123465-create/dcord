@@ -48,7 +48,7 @@ features above are unverified on hardware until the maintainer's test run is rec
 ## Quick start (about 5 minutes)
 
 1. Jailbreak is already running, with kstuff, elfldr on 9021 and ShadowMountPlus loaded.
-2. Download `PPSA99072.zip` from this fork's Releases and check its SHA-256.
+2. Download `PPSA99072.zip` from this fork's [Releases](https://github.com/ousset123465-create/dcord/releases) and check its SHA-256.
 3. Copy the `PPSA99072` folder to `/data/homebrew/` (FTP or file manager), permissions 777.
 4. Open **Dcord** on the home screen and sign in by scanning the QR code with the Discord mobile app.
 
@@ -57,8 +57,8 @@ assistant? Use **[AI-SETUP.md](AI-SETUP.md)**.
 
 ---
 
-*The rest of this README is the upstream Dcord README, kept for reference. Upstream links point to
-upstream releases, which target FW 13.00.*
+*The rest of this README is the upstream Dcord README, kept for reference. Its download links point to
+this fork's releases; upstream's own releases target FW 13.00.*
 
 ## Features
 
@@ -99,7 +99,7 @@ upstream releases, which target FW 13.00.*
 
 ### Steps
 
-1. Download the latest release zip from [Releases](https://github.com/abhi245y/dcord/releases).
+1. Download the latest release zip from [Releases](https://github.com/ousset123465-create/dcord/releases).
 2. Copy its `PPSA99072` folder to `/data/homebrew/` on the console.
 3. With kstuff and ShadowMount running, the app appears on the home screen. Open it.
 4. Scan the QR code with the Discord mobile app (**Settings → Scan QR Code**).

@@ -217,7 +217,7 @@ Sign out first if you want Discord to end the session too (Settings, Account, Si
 
 ## Reporting a bug
 
-Open an issue on [GitHub](https://github.com/abhi245y/dcord/issues) with:
+Open an issue on [GitHub](https://github.com/ousset123465-create/dcord/issues) with:
 - the version (Settings, About) and the console's firmware,
 - what you did, what you expected and what happened,
 - the log lines around it, if you can get them.

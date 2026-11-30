@@ -3,8 +3,8 @@
 Read [TRADEMARKS-AND-TOS.md](TRADEMARKS-AND-TOS.md) first: a third-party client can break Discord's
 Terms of Service, and jailbreaking is at your own risk.
 
-Placeholders: `<CONSOLE-IP>` is your PS5's LAN address (Settings → Network → View Connection Status).
-`<FORK-URL>` is this fork's GitHub page.
+Placeholder: `<CONSOLE-IP>` is your PS5's LAN address (Settings → Network → View Connection Status).
+This fork's GitHub page is <https://github.com/ousset123465-create/dcord>.
 
 ## 1. Prerequisites
 
@@ -39,7 +39,7 @@ Over FTP or a file manager, copy these folders to your PC or to a backup folder 
 
 ## 3. Install
 
-1. Download `PPSA99072.zip` and `SHA256SUMS` from `<FORK-URL>/releases`. Check the hash:
+1. Download `PPSA99072.zip` and `SHA256SUMS` from <https://github.com/ousset123465-create/dcord/releases>. Check the hash:
    `sha256sum -c SHA256SUMS` (Linux/macOS) or `Get-FileHash PPSA99072.zip` (PowerShell).
 2. Unzip it on the PC. You get one folder, `PPSA99072/`.
 3. Close Dcord on the console if it is open.

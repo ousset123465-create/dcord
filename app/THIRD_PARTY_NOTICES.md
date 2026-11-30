@@ -95,8 +95,10 @@ The PS5 build statically links the
 [ps5-opengl](https://github.com/blackbearreloaded/ps5-opengl) SDK
 (GPL-3.0-or-later), which contains Mesa (MIT) and OpenGNM PSBC components under
 their own licenses. The SDK is fetched or selected at build time and is not
-stored in this repository. The SDK archive does not include licence texts or
-source code; see `THIRD-PARTY.md` (section 3) for the open item.
+stored in this repository. The archive the build fetches holds only the compiled
+SDK; its corresponding source and licence texts (the unmodified original 1.0.0
+archive with `sources/`, `LICENSE` and `LICENSES/`) are attached to each release
+of this fork as `ps5-opengl-sdk-1.0.0.tar.gz`; see `THIRD-PARTY.md` (section 3).
 
 ## Native build dependencies
 
