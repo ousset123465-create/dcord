@@ -5,6 +5,8 @@ tmp/
 
 # build output
 build/
+# release build scripts live in tools/build/ (not build output)
+!/tools/build/
 *.o
 *.elf
 

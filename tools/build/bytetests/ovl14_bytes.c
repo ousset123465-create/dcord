@@ -1,0 +1,75 @@
+// deliverables-14 byte tests: the two video prefs default to 0, are settable at runtime through
+// prefs_set (the call POST /api/prefs makes, src/web.c api_prefs), are range-checked, persist,
+// and video_dump maps to a frame count as documented (src/video_dump.h). Linked against the host
+// core objects like core-data-test; the repo is not touched.
+#include <assert.h>
+#include <stdio.h>
+#include <stdlib.h>
+#include <string.h>
+#include <unistd.h>
+#include "prefs.h"
+#include "video_dump.h"
+
+// main.c's, which this test does not link (as tests/core_data.c).
+int core_sign_out(void) { return -1; }
+void core_quit(int forget_token) { (void)forget_token; }
+void core_end_calls(void) {}
+void app_alert(const char *context, const char *text, const char *icon, int urgent)
+{
+    (void)context, (void)text, (void)icon, (void)urgent;
+}
+
+int main(void)
+{
+    setvbuf(stdout, NULL, _IONBF, 0);
+    // Defaults before any load and after loading an empty data dir.
+    assert(prefs_get("video_receive") == 0);
+    assert(prefs_get("video_dump") == 0);
+    char dir[] = "/tmp/ovl14-prefs-XXXXXX";
+    assert(mkdtemp(dir));
+    prefs_load(dir, 0x1bc54b44);
+    assert(prefs_get("video_receive") == 0 && prefs_get("video_dump") == 0);
+    puts("prefs_default ok: video_receive=0 video_dump=0 (before and after load of an empty dir)");
+
+    // Runtime set (what api_prefs does for {"video_receive":1,"video_dump":1}).
+    assert(prefs_set("video_receive", 1) == 0 && prefs_get("video_receive") == 1);
+    assert(prefs_set("video_dump", 1) == 0 && prefs_get("video_dump") == 1);
+    assert(prefs_set("video_receive", 2) == -1 && prefs_get("video_receive") == 1);
+    assert(prefs_set("video_dump", 601) == -1 && prefs_set("video_dump", -1) == -1 && prefs_get("video_dump") == 1);
+    assert(prefs_set("video_dump", 600) == 0 && prefs_get("video_dump") == 600);
+    puts("prefs_set ok: video_receive 0..1, video_dump 0..600, out-of-range refused, value unchanged");
+
+    // Persisted: a fresh load reads the saved values back.
+    assert(prefs_set("video_dump", 1) == 0);
+    prefs_load(dir, 0x1bc54b44);
+    assert(prefs_get("video_receive") == 1 && prefs_get("video_dump") == 1);
+    char path[256], line[128];
+    snprintf(path, sizeof path, "%s/prefs-1bc54b44", dir);
+    FILE *f = fopen(path, "r");
+    assert(f);
+    int vr = 0, vd = 0;
+    while (fgets(line, sizeof line, f)) {
+        vr += strcmp(line, "video_receive 1\n") == 0;
+        vd += strcmp(line, "video_dump 1\n") == 0;
+    }
+    fclose(f);
+    assert(vr == 1 && vd == 1);
+    // Turning both off again restores the default behaviour.
+    assert(prefs_set("video_receive", 0) == 0 && prefs_set("video_dump", 0) == 0);
+    prefs_load(dir, 0x1bc54b44);
+    assert(prefs_get("video_receive") == 0 && prefs_get("video_dump") == 0);
+    puts("prefs_persist ok: saved file has 'video_receive 1' / 'video_dump 1', reload reads them, 0 restores");
+
+    // video_dump -> frames (video_dump.h).
+    assert(vdump_frames_wanted(0) == 0 && vdump_frames_wanted(-5) == 0);
+    assert(vdump_frames_wanted(1) == VDUMP_DEFAULT_FRAMES && VDUMP_DEFAULT_FRAMES == 30);
+    assert(vdump_frames_wanted(2) == 2 && vdump_frames_wanted(600) == 600 && vdump_frames_wanted(9999) == VDUMP_MAX_FRAMES);
+    assert(VDUMP_MAX_BYTES == 32u << 20 && VDUMP_QUEUE_BYTES == 8u << 20);
+    puts("vdump_frames_wanted ok: 0->0, 1->30, 2->2, 600->600, 9999->600; caps 32 MB total, 8 MB queue");
+
+    snprintf(path, sizeof path, "rm -rf '%s'", dir);
+    if (system(path) != 0)
+        puts("could not remove the temp dir");
+    puts("ovl14 byte tests: all passed");
+    return 0;
+}
