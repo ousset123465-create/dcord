@@ -171,8 +171,13 @@ static void video_frame_api(const char *key)
         assert(strstr(response, cases[i].want));
     }
     // The pace table: a user's second frame within the interval waits; another user does not.
-    assert(vframe_pace_take("7", 1000) && !vframe_pace_take("7", 1000 + VFRAME_MIN_INTERVAL_MS - 1));
-    assert(vframe_pace_take("8", 1001) && vframe_pace_take("7", 1000 + VFRAME_MIN_INTERVAL_MS));
+    assert(vframe_pace_take("7", 1000, VFRAME_MIN_INTERVAL_MS) &&
+           !vframe_pace_take("7", 1000 + VFRAME_MIN_INTERVAL_MS - 1, VFRAME_MIN_INTERVAL_MS));
+    assert(vframe_pace_take("8", 1001, VFRAME_MIN_INTERVAL_MS) &&
+           vframe_pace_take("7", 1000 + VFRAME_MIN_INTERVAL_MS, VFRAME_MIN_INTERVAL_MS));
+    // A tier's own pace (video_policy.h): T0 tiles at 5 fps wait 200 ms, not 67.
+    assert(vframe_pace_take("9", 5000, 200) && !vframe_pace_take("9", 5000 + VFRAME_MIN_INTERVAL_MS, 200) &&
+           vframe_pace_take("9", 5200, 200));
     assert(prefs_set("video_decode", 0) == 0);
     char path[256];
     snprintf(path, sizeof path, "%s/prefs-00000001", directory);
