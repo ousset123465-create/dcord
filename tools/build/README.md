@@ -6,6 +6,8 @@ compilation and installation. Personal paths were replaced by environment variab
 
 | File | Purpose |
 |---|---|
+| `build19.sh`, `stage19.sh` | ovl19: the ovl18 pair with the build id moved to `ovl19` (`GIT_COMMIT=<short HEAD>-ovl19`), the core size against ovl18, `audio_route.o` and the objects that include the header-only `video_policy.h` in the path check, and `focus-route-test` in `otest`. The `ffmpeg` step is optional (the ovl18 prefix-mapped FFmpeg install is reused). |
+| `console/install19.py`, `console/readback19.py` | As the ovl18 pair; backup goes to `/data/PPSA99072.bak-pre-ovl19`. |
 | `build17.sh`, `stage17.sh` | ovl17 release build and staging: the ovl16 pair with the build id moved to `ovl17` (`GIT_COMMIT=<short HEAD>-ovl17`); same steps, guards and capture pin. ovl17 is the first build whose docs name the fork URL. |
 | `console/install17.py`, `console/readback17.py` | As the ovl16 pair; backup goes to `/data/PPSA99072.bak-pre-ovl17`. |
 | `build18.sh`, `stage18.sh` | ovl18: the ovl17 pair plus an `ffmpeg` step (FFmpeg 7.1.1 aac+h264+hevc for the PS5 core and the host `video-decode-test`, prefix-mapped), a link check that the core has FFmpeg and no undefined symbol, the core size against ovl17, the new core objects in the path check, and a `vdec` step (`video-decode-test` on the committed vectors). `GIT_COMMIT=<short HEAD>-ovl18`. |
