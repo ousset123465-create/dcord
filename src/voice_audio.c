@@ -33,6 +33,7 @@
 #include "prefs.h"
 #include "voice_proto.h"
 #include "voice_video.h"
+#include "video_decode.h"
 #include "voice.h"
 
 #ifdef __PROSPERO__
@@ -1245,6 +1246,11 @@ typedef struct {
     // copied from the video thread's stream (vau_video_counters)
     unsigned packets, decrypted, keyframes_decrypted, decrypt_failures, invalid_nonce, dropped_before_key;
     char last_error[VAU_VIDEO_ERR];
+    // Phase 2a decode (prefs video_decode), same copy
+    unsigned decoded, keyframes_decoded, decode_errors, decode_before_key, dropped_overload;
+    unsigned decode_us_last, decode_us_max, decode_timed, width, height;
+    uint64_t decode_us_total;
+    char decode_error[VAU_VIDEO_ERR];
 } vmap_entry;
 typedef struct {
     uint16_t len;
@@ -1316,6 +1322,15 @@ typedef struct {
     unsigned bytes;
     vau_video_rx dv;  // DAVE decrypt and the first-keyframe gate
     int sps_logged;
+    // Phase 2a decode (video_decode.h): only while prefs video_decode is on
+    vdec *dec;                 // NULL: none (off, not yet, or refused)
+    int slot;                  // vslots index, valid while dec
+    vdec_stats dstat;          // the decoder's counters, kept after it closes
+    unsigned dropped_overload; // delivered units not decoded: no decoder slot, backlog, ring full
+    unsigned wait_key;         // units before the decoder existed (no keyframe yet)
+    int skip_to_key;           // backlog: skip until the next keyframe
+    int dec_refused;           // the last try for a decoder failed (logged once)
+    int first_logged;
 } video_stream;
 
 // ---- DAVE decrypt of a reassembled unit (voice_video.h) --------------------------------
@@ -1448,7 +1463,8 @@ static size_t video_plain_cap;
 static unsigned video_dump_wanted(void)
 {
     const char *env = getenv("DCORD_VIDEO_DUMP"); // host runs; the console uses prefs video_dump
-    return vdump_frames_wanted(env && *env ? atoi(env) : prefs_get("video_dump"));
+    const int setting = env && *env ? atoi(env) : prefs_get("video_dump");
+    return setting == VDUMP_DECODED_SETTING ? 0 : vdump_frames_wanted(setting); // 3: decoded frames instead
 }
 
 static const char *video_dump_dir(void)
@@ -1473,7 +1489,196 @@ static void video_dump_finished(const char *why_now)
         d->why ? d->why : why_now, d->frames, d->bytes, d->h264, d->idx, werr);
 }
 
-static void video_sink(const char *who, const vrtp_frame *f, const uint8_t *au, size_t n)
+// ---- Phase 2a: decode (video_decode.h), behind prefs video_decode ---------------------------
+// One decoder per user, at most VDEC_MAX_DECODERS; each owns a latest-wins NV12 ring that
+// vau_video_latest_frame reads. used/ssrc/user change on the video thread only, under vq_mu
+// (readers look them up there); the ring has its own lock and is never freed.
+typedef struct {
+    int used;
+    uint32_t ssrc;
+    char user[VAU_ID];
+    vdec_ring ring;
+} vdec_slot;
+static vdec_slot vslots[VDEC_MAX_DECODERS];
+static vdump_dec video_ddump; // the decoded-frame dump (video thread only)
+#define VDEC_BACKLOG (VQ_SLOTS / 2) // queued datagrams that mean decode is behind: skip to a keyframe
+
+// 0 off; 1..VDEC_MAX_THREADS decode threads. DCORD_VIDEO_DECODE_TEST=N (host runs) turns it on.
+static int video_decode_threads(void)
+{
+    const int pref = prefs_get("video_decode");
+    const char *env = getenv("DCORD_VIDEO_DECODE_TEST");
+    if (env && *env && atoi(env) > 0)
+        return pref > 0 ? pref : 1;
+    return pref;
+}
+
+// Decoded pictures to dump: prefs video_dump 3 (VDUMP_DEFAULT_FRAMES), or DCORD_VIDEO_DECODE_TEST=N.
+static unsigned video_decoded_dump_wanted(void)
+{
+    const char *env = getenv("DCORD_VIDEO_DECODE_TEST");
+    if (env && *env && atoi(env) > 0)
+        return vdump_frames_wanted(atoi(env));
+    const char *denv = getenv("DCORD_VIDEO_DUMP");
+    const int setting = denv && *denv ? atoi(denv) : prefs_get("video_dump");
+    return setting == VDUMP_DECODED_SETTING ? VDUMP_DEFAULT_FRAMES : 0;
+}
+
+static void video_decoder_release(video_stream *s, const char *why)
+{
+    if (!s->dec)
+        return;
+    vdec_get_stats(s->dec, &s->dstat);
+    vdec_close(s->dec);
+    s->dec = NULL;
+    vdec_slot *v = &vslots[s->slot];
+    pthread_mutex_lock(&vq_mu);
+    v->used = 0;
+    v->ssrc = 0;
+    v->user[0] = 0;
+    pthread_mutex_unlock(&vq_mu);
+    vdec_ring_reset(&v->ring, 0);
+    LOG("video decode: ssrc %u decoder closed (%s): decoded %u (key %u) errors %u", s->rx.ssrc, why,
+        s->dstat.decoded, s->dstat.keyframes_decoded, s->dstat.errors);
+}
+
+// A decoder for this stream. NULL, or a static reason it was refused.
+static const char *video_decoder_acquire(video_stream *s, const char *who, int threads)
+{
+    int slot = -1;
+    pthread_mutex_lock(&vq_mu);
+    for (int i = 0; i < VDEC_MAX_DECODERS; i++) {
+        if (vslots[i].used && who[0] && strcmp(vslots[i].user, who) == 0) {
+            pthread_mutex_unlock(&vq_mu);
+            return "this user has a decoder already (another layer)";
+        }
+        if (!vslots[i].used && slot < 0)
+            slot = i;
+    }
+    pthread_mutex_unlock(&vq_mu);
+    if (slot < 0)
+        return "every decoder is in use (VDEC_MAX_DECODERS)";
+    vdec *d = vdec_open(threads);
+    if (!d)
+        return vdec_available() ? "decoder open failed" : "no H.264 decoder in this build";
+    vdec_ring_reset(&vslots[slot].ring, s->rx.ssrc);
+    pthread_mutex_lock(&vq_mu);
+    vslots[slot].used = 1;
+    vslots[slot].ssrc = s->rx.ssrc;
+    snprintf(vslots[slot].user, sizeof vslots[slot].user, "%s", who);
+    pthread_mutex_unlock(&vq_mu);
+    s->dec = d;
+    s->slot = slot;
+    memset(&s->dstat, 0, sizeof s->dstat);
+    LOG("video decode: ssrc %u user %s decoder open (%d thread%s, %d of %d in use)", s->rx.ssrc, who[0] ? who : "?",
+        threads, threads == 1 ? "" : "s", vdec_open_count(), VDEC_MAX_DECODERS);
+    return NULL;
+}
+
+static void video_ddump_finished(void)
+{
+    const vdump_dec *d = &video_ddump;
+    unsigned werr, qfull;
+    vdump_totals(&werr, &qfull);
+    LOG("video decode dump: done (%s): %u frames %ux%u, %zu bytes in %s (luma of the first %u as %s-<n>.pgm), "
+        "write errors %u", d->why ? d->why : "", d->frames, d->width, d->height, d->bytes, d->y4m,
+        VDUMP_PGM_FRAMES, d->pgm_stem, werr);
+}
+
+// One decrypted unit into the stream's decoder; the picture into its ring. Video thread only;
+// costs the decode call and one NV12 copy, never a wait.
+static void video_decode_unit(video_stream *s, const char *who, const vrtp_frame *f, const uint8_t *au, size_t n)
+{
+    const int threads = video_decode_threads();
+    if (threads <= 0) { // off: exactly the Phase 1 path
+        if (s->dec)
+            video_decoder_release(s, "video_decode off");
+        return;
+    }
+    if (!s->dec) {
+        if (!f->keyframe) {
+            if (s->dec_refused)
+                s->dropped_overload++;
+            else
+                s->wait_key++;
+            return;
+        }
+        const char *why = video_decoder_acquire(s, who, threads > VDEC_MAX_THREADS ? VDEC_MAX_THREADS : threads);
+        if (why) {
+            if (!s->dec_refused)
+                LOG("video decode: ssrc %u user %s not decoded: %s", s->rx.ssrc, who[0] ? who : "?", why);
+            s->dec_refused = 1;
+            s->dropped_overload++;
+            return;
+        }
+        s->dec_refused = 0;
+    }
+    // Overload: the receive queue backs up while we decode. P units cannot be skipped one by
+    // one, so skip to the next keyframe and ask for one (vrtp rate-limits the PLI).
+    if (f->keyframe) {
+        s->skip_to_key = 0;
+    } else if (!s->skip_to_key) {
+        pthread_mutex_lock(&vq_mu);
+        const unsigned backlog = vq_count;
+        pthread_mutex_unlock(&vq_mu);
+        if (backlog > VDEC_BACKLOG) {
+            s->skip_to_key = 1;
+            vdec_resync(s->dec, "overload: receive queue backlog");
+            s->rx.want_pli = 1;
+            LOG("video decode: ssrc %u behind (%u datagrams queued): skipping to the next keyframe", s->rx.ssrc,
+                backlog);
+        }
+    }
+    if (s->skip_to_key) {
+        s->dropped_overload++;
+        return;
+    }
+    vdec_picture pic;
+    const int r = vdec_decode(s->dec, au, n, (int64_t)f->ts, &pic);
+    if (r == VDEC_ERROR || r == VDEC_DROPPED)
+        s->rx.want_pli = 1; // the decoder waits for a keyframe
+    if (r == VDEC_FRAME) {
+        vdec_ring *ring = &vslots[s->slot].ring;
+        uint8_t *buf = vdec_ring_begin(ring, pic.size);
+        if (!buf) {
+            // both other slots are being read: counted in the ring's dropped (part of the overload drops)
+        } else if (vdec_output(s->dec, buf, pic.size) != 0) {
+            vdec_ring_abandon(ring);
+        } else {
+            vdump_dec *dd = &video_ddump;
+            if (!dd->active && !dd->done) {
+                const unsigned want = video_decoded_dump_wanted();
+                if (want) {
+                    char stem[80];
+                    snprintf(stem, sizeof stem, "video-%lld-ssrc%u-decoded", (long long)time(NULL), f->ssrc);
+                    const char *dir = video_dump_dir();
+                    if (vdump_dec_begin(dd, dir, stem, f->ssrc, pic.width, pic.height, want,
+                                        VDUMP_DECODED_MAX_BYTES) == 0) {
+                        LOG("video decode dump: writing the first %u decoded frames (%ux%u) of ssrc %u to %s", want,
+                            pic.width, pic.height, f->ssrc, dd->y4m);
+                    } else {
+                        LOG("video decode dump: cannot write in %s (errno %d)", dir, errno);
+                        dd->done = 1;
+                    }
+                }
+            }
+            if (dd->active && dd->ssrc == f->ssrc) {
+                vdump_dec_add(dd, buf, pic.width, pic.height);
+                if (!dd->active)
+                    video_ddump_finished();
+            }
+            vdec_ring_publish(ring, &pic, now_ms());
+        }
+    }
+    vdec_get_stats(s->dec, &s->dstat);
+    if (r == VDEC_FRAME && !s->first_logged) {
+        s->first_logged = 1;
+        LOG("video decode: ssrc %u first picture %ux%u%s in %.2f ms", s->rx.ssrc, pic.width, pic.height,
+            pic.keyframe ? " (key)" : "", s->dstat.last_us / 1000.0);
+    }
+}
+
+static void video_sink(video_stream *s, const char *who, const vrtp_frame *f, const uint8_t *au, size_t n)
 {
     vdump *d = &video_dump;
     if (!d->active && !d->done && f->keyframe) { // a dump starts on a keyframe, SPS/PPS included
@@ -1496,7 +1701,8 @@ static void video_sink(const char *who, const vrtp_frame *f, const uint8_t *au, 
         if (!d->active)
             video_dump_finished("");
     }
-    // Phase 2a: the H.264 decoder takes the plain unit here (docs/INAPP-VIDEO-PLAYER-DESIGN.md).
+    // Phase 2a: the H.264 decoder takes the plain unit (docs/INAPP-VIDEO-PLAYER-DESIGN.md).
+    video_decode_unit(s, who, f, au, n);
 }
 
 // mu held.
@@ -1558,7 +1764,7 @@ static void video_frame(void *user, const vrtp_frame *f)
     if (!tried)
         return;
     if (verdict == VAU_VIDEO_DELIVER)
-        video_sink(who, f, out, out_len);
+        video_sink(s, who, f, out, out_len);
     else if (!s->dv.have_key)
         s->rx.want_pli = 1; // a fresh keyframe resynchronises (rate-limited by vrtp_take_keyframe_request)
 }
@@ -1577,8 +1783,10 @@ static video_stream *video_stream_for(video_stream *vs, uint32_t ssrc, int64_t n
             oldest = &vs[i];
     }
     video_stream *s = free_one ? free_one : oldest;
-    if (s->used)
+    if (s->used) {
+        video_decoder_release(s, "stream replaced");
         vrtp_free(&s->rx);
+    }
     memset(s, 0, sizeof *s);
     if (vrtp_init(&s->rx, ssrc, video_frame, s) != 0)
         return NULL;
@@ -1620,8 +1828,10 @@ static void *video_main(void *arg)
         pthread_mutex_unlock(&vq_mu);
         if (cur_gen != gen) { // another connection (or none): nothing of the last one is valid
             for (int i = 0; i < VRX_MAX; i++)
-                if (vs[i].used)
+                if (vs[i].used) {
+                    video_decoder_release(&vs[i], "the call ended");
                     vrtp_free(&vs[i].rx);
+                }
             memset(vs, 0, sizeof vs);
             n_seen = 0;
             gen = cur_gen;
@@ -1630,6 +1840,11 @@ static void *video_main(void *arg)
                 video_dump_finished("");
             }
             memset(&video_dump, 0, sizeof video_dump); // a new call may dump again
+            if (video_ddump.active) {
+                vdump_dec_end(&video_ddump, "the call ended");
+                video_ddump_finished();
+            }
+            memset(&video_ddump, 0, sizeof video_ddump);
         }
         const int64_t now = now_ms();
         for (unsigned i = 0; i < n; i++) {
@@ -1704,6 +1919,19 @@ static void *video_main(void *arg)
                 e->invalid_nonce = dv->invalid_nonce;
                 e->dropped_before_key = dv->before_key;
                 snprintf(e->last_error, sizeof e->last_error, "%s", dv->last_error ? dv->last_error : "");
+                const vdec_stats *ds = &vs[i].dstat;
+                e->decoded = ds->decoded;
+                e->keyframes_decoded = ds->keyframes_decoded;
+                e->decode_errors = ds->errors;
+                e->decode_before_key = ds->dropped_before_key + vs[i].wait_key;
+                e->dropped_overload = vs[i].dropped_overload + (vs[i].dec ? vslots[vs[i].slot].ring.dropped : 0);
+                e->decode_us_last = ds->last_us;
+                e->decode_us_max = ds->max_us;
+                e->decode_us_total = ds->total_us;
+                e->decode_timed = ds->timed;
+                e->width = ds->width;
+                e->height = ds->height;
+                snprintf(e->decode_error, sizeof e->decode_error, "%s", ds->last_error);
             }
         }
         unsigned in = st_vq_in, full = st_vq_full;
@@ -1726,6 +1954,14 @@ static void *video_main(void *arg)
                         "delivered %u%s%s", vs[i].rx.ssrc, dv->decrypted, dv->keyframes, dv->failed,
                         dv->invalid_nonce, dv->before_key, dv->delivered, dv->last_error ? ", last error: " : "",
                         dv->last_error ? dv->last_error : "");
+                    const vdec_stats *ds = &vs[i].dstat;
+                    if (vs[i].dec || ds->units || vs[i].dropped_overload)
+                        LOG("video decode: ssrc %u decoded %u (key %u) %ux%u errors %u before key %u overload drops %u, "
+                            "ms last %.2f avg %.2f max %.2f%s%s", vs[i].rx.ssrc, ds->decoded, ds->keyframes_decoded,
+                            ds->width, ds->height, ds->errors, ds->dropped_before_key + vs[i].wait_key,
+                            vs[i].dropped_overload + (vs[i].dec ? vslots[vs[i].slot].ring.dropped : 0),
+                            ds->last_us / 1000.0, ds->timed ? (double)ds->total_us / ds->timed / 1000.0 : 0.0,
+                            ds->max_us / 1000.0, ds->last_error[0] ? ", last error: " : "", ds->last_error);
                 }
             st_open_fail = st_bad = st_other_pt = st_unmapped_rtx = st_pli = st_pli_fail = 0;
             st_at = now;
@@ -1736,6 +1972,8 @@ static void *video_main(void *arg)
 
 static void video_start(void)
 {
+    for (int i = 0; i < VDEC_MAX_DECODERS; i++)
+        vdec_ring_init(&vslots[i].ring);
     vq = calloc(VQ_SLOTS, sizeof *vq);
     if (!vq) {
         LOG("video rx: no memory for the queue, video receive off");
@@ -1828,6 +2066,8 @@ int vau_video_user_stats(const char *user_id, unsigned *frames, unsigned *keyfra
 int vau_video_user_counters(const char *user_id, vau_video_counters *c)
 {
     int any = 0;
+    uint64_t total_us = 0;
+    unsigned timed = 0;
     memset(c, 0, sizeof *c);
     pthread_mutex_lock(&vq_mu);
     for (int i = 0; user_id && i < VMAP_MAX; i++)
@@ -1843,9 +2083,44 @@ int vau_video_user_counters(const char *user_id, vau_video_counters *c)
             c->dropped_before_key += vmap[i].dropped_before_key;
             if (vmap[i].last_error[0])
                 snprintf(c->last_error, sizeof c->last_error, "%s", vmap[i].last_error);
+            c->decoded += vmap[i].decoded;
+            c->keyframes_decoded += vmap[i].keyframes_decoded;
+            c->decode_errors += vmap[i].decode_errors;
+            c->decode_dropped_before_key += vmap[i].decode_before_key;
+            c->dropped_overload += vmap[i].dropped_overload;
+            if (vmap[i].decode_timed) {
+                c->decode_us_last = vmap[i].decode_us_last;
+                c->width = vmap[i].width;
+                c->height = vmap[i].height;
+            }
+            if (vmap[i].decode_us_max > c->decode_us_max)
+                c->decode_us_max = vmap[i].decode_us_max;
+            total_us += vmap[i].decode_us_total;
+            timed += vmap[i].decode_timed;
+            if (vmap[i].decode_error[0])
+                snprintf(c->decode_error, sizeof c->decode_error, "%s", vmap[i].decode_error);
         }
+    for (int i = 0; user_id && i < VDEC_MAX_DECODERS; i++)
+        c->decoding |= vslots[i].used && strcmp(vslots[i].user, user_id) == 0;
     pthread_mutex_unlock(&vq_mu);
+    c->decode_us_avg = timed ? (unsigned)(total_us / timed) : 0;
     return any;
+}
+
+int vau_video_latest_frame(const char *user_id, uint64_t after_seq, uint8_t *nv12, size_t cap,
+                           vau_video_frame_info *info)
+{
+    int slot = -1;
+    uint32_t ssrc = 0;
+    pthread_mutex_lock(&vq_mu);
+    for (int i = 0; user_id && i < VDEC_MAX_DECODERS && slot < 0; i++)
+        if (vslots[i].used && strcmp(vslots[i].user, user_id) == 0)
+            slot = i, ssrc = vslots[i].ssrc;
+    pthread_mutex_unlock(&vq_mu);
+    if (slot < 0)
+        return 0;
+    // The ring outlives any owner; the tag check refuses it if another stream took the slot since.
+    return vdec_ring_read(&vslots[slot].ring, ssrc, after_seq, nv12, cap, info);
 }
 
 int vau_video_send_rtcp(const uint8_t *plain_rtcp, size_t len)

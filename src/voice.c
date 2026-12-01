@@ -603,6 +603,19 @@ char *voice_state_json(void)
             cJSON_AddNumberToObject(v, "invalid_nonce", c.invalid_nonce);
             cJSON_AddNumberToObject(v, "dropped_before_key", c.dropped_before_key);
             cJSON_AddStringToObject(v, "last_error", c.last_error);
+            // Phase 2a decode (prefs video_decode; zeros while it is off): additive fields.
+            cJSON_AddBoolToObject(v, "decoding", c.decoding);
+            cJSON_AddNumberToObject(v, "frames_decoded", c.decoded);
+            cJSON_AddNumberToObject(v, "keyframes_decoded", c.keyframes_decoded);
+            cJSON_AddNumberToObject(v, "decode_errors", c.decode_errors);
+            cJSON_AddNumberToObject(v, "decode_dropped_before_key", c.decode_dropped_before_key);
+            cJSON_AddNumberToObject(v, "frames_dropped_overload", c.dropped_overload);
+            cJSON_AddNumberToObject(v, "decode_ms_last", c.decode_us_last / 1000.0);
+            cJSON_AddNumberToObject(v, "decode_ms_avg", c.decode_us_avg / 1000.0);
+            cJSON_AddNumberToObject(v, "decode_ms_max", c.decode_us_max / 1000.0);
+            cJSON_AddNumberToObject(v, "decode_width", c.width);
+            cJSON_AddNumberToObject(v, "decode_height", c.height);
+            cJSON_AddStringToObject(v, "decode_last_error", c.decode_error);
         }
         cJSON_AddItemToArray(video, v);
     }

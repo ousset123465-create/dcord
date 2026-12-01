@@ -10,13 +10,16 @@
 // DAVE (docs/INAPP-VIDEO-PLAYER-DESIGN.md, Phase 1): each reassembled Annex-B unit is
 // decrypted with the sender's own decryptor, the one their audio uses (one key ratchet and one
 // nonce counter per sender cover audio and video). Units before the first decrypted keyframe
-// are dropped; the rest go to the sink (today the debug dump, video_dump.h).
+// are dropped; the rest go to the sink: the debug dump (video_dump.h) and, with prefs
+// video_decode on (Phase 2a, default off), the H.264 decoder (video_decode.h), whose NV12
+// pictures land in a latest-wins ring per decoded user (vau_video_latest_frame).
 #pragma once
 #include <stddef.h>
 #include <stdint.h>
 
 #include <dave/dave.h>
 
+#include "video_decode.h"
 #include "voice_proto.h"
 
 // The connection negotiated video receive (prefs video_receive). Call after vau_attach;
@@ -42,9 +45,30 @@ typedef struct {
     unsigned invalid_nonce;       // failures with DAVE_DECRYPTOR_RESULT_CODE_INVALID_NONCE
     unsigned dropped_before_key;  // decrypted, but no decrypted keyframe yet: not delivered
     char last_error[VAU_VIDEO_ERR];
+    // Phase 2a decode (prefs video_decode); all 0 while it is off
+    int decoding;                 // a decoder is open for this user now
+    unsigned decoded;             // pictures out of the decoder
+    unsigned keyframes_decoded;   // of them IDR pictures
+    unsigned decode_errors;       // refused units, concealed pictures, unsupported streams
+    unsigned decode_dropped_before_key; // delivered, but the decoder waited for a keyframe
+    unsigned dropped_overload;    // delivered, not decoded: no decoder slot, backlog, ring full
+    unsigned decode_us_last, decode_us_avg, decode_us_max; // one decode call, microseconds
+    unsigned width, height;       // the last picture
+    char decode_error[VAU_VIDEO_ERR];
 } vau_video_counters;
 // Sums the user's SSRCs; last_error is the newest. Returns 1 when the user has any mapped SSRC.
 int vau_video_user_counters(const char *user_id, vau_video_counters *c);
+
+// ---- decoded pictures (Phase 2a, prefs video_decode) -------------------------------------
+// NV12 (video_decode.h vdec_nv12_size: Y w*h, then interleaved CbCr ceil(h/2) rows of
+// 2*ceil(w/2) bytes). pts in the info is the RTP timestamp (90 kHz); seq counts pictures of
+// that decoder from 1; at_ms is the core's monotonic clock at decode.
+typedef vdec_ring_info vau_video_frame_info;
+// The newest picture of the user's decoder if its seq > after_seq: 1 copied into nv12 (cap
+// bytes); 0 nothing newer or no decoder for the user; -1 cap too small or nv12 NULL (info
+// filled: info->size is what to allocate). Any thread; copies outside the engine's locks.
+int vau_video_latest_frame(const char *user_id, uint64_t after_seq, uint8_t *nv12, size_t cap,
+                           vau_video_frame_info *info);
 
 // ---- the decrypt step, pure (tests/dave_video.c) ---------------------------------------
 // Per-SSRC state, owned by the video thread.

@@ -44,3 +44,27 @@ void vdump_end(vdump *d, const char *why);
 int vdump_wait_idle(int timeout_ms);
 // Totals since the start: writes that failed, and units refused for a full queue.
 void vdump_totals(unsigned *write_errors, unsigned *queue_full);
+
+// ---- decoded frames (docs/INAPP-VIDEO-PLAYER-DESIGN.md, Phase 2a) -------------------------
+// prefs video_dump 3 (with video_decode on), or DCORD_VIDEO_DECODE_TEST on the host: the first
+// N decoded pictures of one SSRC as <stem>.y4m (YUV4MPEG2, I420, plays in ffplay/mpv/VLC) and
+// the luma of the first VDUMP_PGM_FRAMES of them as <stem>-<n>.pgm (binary P5, opens in any
+// image viewer). Same writer thread and queue as the Annex-B dump; never waits.
+#define VDUMP_DECODED_SETTING 3
+#define VDUMP_PGM_FRAMES 3
+#define VDUMP_DECODED_MAX_BYTES (64u << 20)
+typedef struct {
+    char y4m[256], pgm_stem[240];
+    unsigned width, height, max_frames, frames;
+    size_t max_bytes, bytes;
+    uint32_t ssrc;
+    int active, done;
+    const char *why;
+} vdump_dec;
+// Starts <dir>/<stem>.y4m for pictures of width x height. 0, or -1 (directory, path, queue).
+int vdump_dec_begin(vdump_dec *d, const char *dir, const char *stem, uint32_t ssrc, unsigned width, unsigned height,
+                    unsigned max_frames, size_t max_bytes);
+// One NV12 picture (video_decode.h layout). 1 queued; 0 not taken (inactive, size changed,
+// limits, queue full: the dump ends).
+int vdump_dec_add(vdump_dec *d, const uint8_t *nv12, unsigned width, unsigned height);
+void vdump_dec_end(vdump_dec *d, const char *why);

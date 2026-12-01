@@ -61,8 +61,12 @@ static pref prefs[] = {
     // it is enabled (default 1) when the in-app video player ships. Overlay LIVE/CAM badges do not need it.
     {"video_receive", 0, 1, 0, 0},
     // Debug only (video_dump.h): with video_receive on, write the first decrypted camera frames
-    // of the call to /data/dcord/video-dump for ffprobe on a PC. 0 off, 1 = 30 frames, 2..600 frames.
+    // of the call to /data/dcord/video-dump for ffprobe on a PC. 0 off, 1 = 30 frames, 2..600 frames,
+    // except 3 = the first 30 DECODED frames instead (needs video_decode): <stem>.y4m + luma .pgm.
     {"video_dump", 0, 600, 0, 0},
+    // Phase 2a (video_decode.h): with video_receive on, H.264-decode received video in the core
+    // (at most 2 users) into NV12 frame rings. 0 off (default), 1..4 = on with that many decode threads.
+    {"video_decode", 0, 4, 0, 0},
 };
 #define COUNT ((int)(sizeof prefs / sizeof *prefs))
 

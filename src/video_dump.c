@@ -84,30 +84,31 @@ static void vdump_start(void)
     pthread_attr_destroy(&attr);
 }
 
-// Queues one write; never waits for the disk. 0 queued, -1 refused (queue full or no writer).
-static int vdump_queue(const char *path, int append, const void *a, size_t an, const void *b, size_t bn)
+// A job of len bytes for the caller to fill, then vdump_push. NULL: queue full or no writer.
+static vdump_job *vdump_job_new(const char *path, int append, size_t len)
 {
     pthread_once(&vdump_once, vdump_start);
     if (!vdump_thread_ok)
-        return -1;
+        return NULL;
     pthread_mutex_lock(&vdump_mu);
-    const int full = vdump_pending + an + bn > VDUMP_QUEUE_BYTES;
+    const int full = vdump_pending + len > VDUMP_QUEUE_BYTES;
     if (full)
         vdump_queue_full++;
     pthread_mutex_unlock(&vdump_mu);
     if (full)
-        return -1;
-    vdump_job *j = malloc(sizeof *j + an + bn);
+        return NULL;
+    vdump_job *j = malloc(sizeof *j + len);
     if (!j)
-        return -1;
+        return NULL;
     j->next = NULL;
     snprintf(j->path, sizeof j->path, "%s", path);
     j->append = append;
-    j->len = an + bn;
-    if (an)
-        memcpy(j->data, a, an);
-    if (bn)
-        memcpy(j->data + an, b, bn);
+    j->len = len;
+    return j;
+}
+
+static void vdump_push(vdump_job *j)
+{
     pthread_mutex_lock(&vdump_mu);
     if (vdump_tail)
         vdump_tail->next = j;
@@ -117,6 +118,19 @@ static int vdump_queue(const char *path, int append, const void *a, size_t an, c
     vdump_pending += j->len;
     pthread_cond_broadcast(&vdump_cv);
     pthread_mutex_unlock(&vdump_mu);
+}
+
+// Queues one write; never waits for the disk. 0 queued, -1 refused (queue full or no writer).
+static int vdump_queue(const char *path, int append, const void *a, size_t an, const void *b, size_t bn)
+{
+    vdump_job *j = vdump_job_new(path, append, an + bn);
+    if (!j)
+        return -1;
+    if (an)
+        memcpy(j->data, a, an);
+    if (bn)
+        memcpy(j->data + an, b, bn);
+    vdump_push(j);
     return 0;
 }
 
@@ -218,4 +232,87 @@ void vdump_totals(unsigned *write_errors, unsigned *queue_full)
     *write_errors = vdump_write_errors;
     *queue_full = vdump_queue_full;
     pthread_mutex_unlock(&vdump_mu);
+}
+
+// ---- decoded frames ------------------------------------------------------------------------
+
+int vdump_dec_begin(vdump_dec *d, const char *dir, const char *stem, uint32_t ssrc, unsigned width, unsigned height,
+                    unsigned max_frames, size_t max_bytes)
+{
+    memset(d, 0, sizeof *d);
+    if (!dir || !stem || !width || !height || width > 8192 || height > 8192 || !max_frames || !max_bytes)
+        return -1;
+    if (mkdir(dir, 0755) != 0 && errno != EEXIST)
+        return -1;
+    int a = snprintf(d->y4m, sizeof d->y4m, "%s/%s.y4m", dir, stem);
+    int b = snprintf(d->pgm_stem, sizeof d->pgm_stem, "%s/%s", dir, stem);
+    if (a < 0 || b < 0 || (size_t)a >= sizeof d->y4m || (size_t)b >= sizeof d->pgm_stem)
+        return -1;
+    char head[96];
+    // C420jpeg: 4:2:0 with centred chroma; what H.264 calls type 1 is close enough for a check.
+    int hn = snprintf(head, sizeof head, "YUV4MPEG2 W%u H%u F30:1 Ip A1:1 C420jpeg\n", width, height);
+    if (hn < 0 || (size_t)hn >= sizeof head || vdump_queue(d->y4m, 0, head, (size_t)hn, NULL, 0) != 0)
+        return -1;
+    d->width = width;
+    d->height = height;
+    d->ssrc = ssrc;
+    d->max_frames = max_frames;
+    d->max_bytes = max_bytes;
+    d->bytes = (size_t)hn;
+    d->active = 1;
+    return 0;
+}
+
+void vdump_dec_end(vdump_dec *d, const char *why)
+{
+    if (d->active || !d->done)
+        d->why = why;
+    d->active = 0;
+    d->done = 1;
+}
+
+int vdump_dec_add(vdump_dec *d, const uint8_t *nv12, unsigned w, unsigned h)
+{
+    if (!d->active)
+        return 0;
+    if (w != d->width || h != d->height) {
+        vdump_dec_end(d, "picture size changed");
+        return 0;
+    }
+    if (d->frames >= d->max_frames) {
+        vdump_dec_end(d, "frame limit");
+        return 0;
+    }
+    const size_t cw = (w + 1) / 2, ch = (h + 1) / 2, luma = (size_t)w * h;
+    const size_t frame = 6 + luma + 2 * cw * ch; // "FRAME\n" + I420
+    if (frame > d->max_bytes - d->bytes) {
+        vdump_dec_end(d, "byte limit");
+        return 0;
+    }
+    vdump_job *j = vdump_job_new(d->y4m, 1, frame);
+    if (!j) {
+        vdump_dec_end(d, "writer behind (queue full)");
+        return 0;
+    }
+    memcpy(j->data, "FRAME\n", 6);
+    memcpy(j->data + 6, nv12, luma);
+    uint8_t *u = j->data + 6 + luma, *v = u + cw * ch;
+    const uint8_t *uv = nv12 + luma;
+    for (size_t i = 0; i < cw * ch; i++) {
+        u[i] = uv[2 * i];
+        v[i] = uv[2 * i + 1];
+    }
+    vdump_push(j);
+    d->bytes += frame;
+    if (d->frames < VDUMP_PGM_FRAMES) {
+        char path[256], head[48];
+        int pn = snprintf(path, sizeof path, "%s-%u.pgm", d->pgm_stem, d->frames);
+        int hn = snprintf(head, sizeof head, "P5\n%u %u\n255\n", w, h);
+        if (pn > 0 && (size_t)pn < sizeof path && hn > 0 && (size_t)hn < sizeof head)
+            vdump_queue(path, 0, head, (size_t)hn, nv12, luma); // best effort: the .y4m is the record
+    }
+    d->frames++;
+    if (d->frames >= d->max_frames)
+        vdump_dec_end(d, "frame limit");
+    return 1;
 }
