@@ -37,6 +37,14 @@ static const struct SettingHelp kSettingHelp[] = {
     {"call_game_audio", "Game sound during calls",
      "Game sound in a USB or Bluetooth headset while you are in a call. Lowered while talking turns "
      "the game down whenever someone speaks. Off plays only the call."},
+    {"audio_out_device", "Call output",
+     "Where you hear the call. TV / console speakers follows the PS5's Settings > Sound. Controller "
+     "plays it on the controller's headphones or speaker so the game stays on the TV. A headset that "
+     "is not connected falls back to Automatic until it is back. Applies at once, and to every call."},
+    {"audio_in_device", "Call input",
+     "The microphone others hear, chosen apart from Call output: for example the controller mic while "
+     "the call plays on the TV. Controller mic is the PS5's chat mic. Automatic uses the headset that "
+     "has the call sound, else the controller mic."},
     {"discord_audio_target", "Discord audio",
      "Console output follows Settings > Sound. Controller plays the call on the controller's speaker "
      "or headphone jack so the game can stay on the TV. Without a controller it falls back to the console."},

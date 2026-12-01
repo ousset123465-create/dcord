@@ -36,7 +36,7 @@ OPUS_INCLUDES := -I$(OPUS)/include -I$(OPUS)/celt -I$(OPUS)/silk -I$(OPUS)/silk/
 
 DS5 := tools/ds5-usb-bridge
 APP_SRC := src/main.c src/data_paths.c src/log.c src/status.c src/web.c src/chat.c src/gateway.c src/remote_auth.c src/browser_auth.c src/browser_storage.c src/http.c src/props.c src/ws.c src/tls.c src/zstream.c src/ratelimit.c \
-	src/core_key.c src/voice.c src/voice_proto.c src/voice_audio.c src/controller_voice.c src/broadcast.c src/bc_diag.c src/capture_bc.c src/golive_opus.c src/rp_pair.c src/prefs.c src/notify.c src/stream.c src/playing.c src/update.c src/update_verify.c src/resample.c src/overlay.c src/overlay_lists.c src/png_circle.c src/user_audio.c src/guild_folders.c src/video_decode.c src/voice_note.c $(DS5)/pcm_stream.c
+	src/core_key.c src/voice.c src/voice_proto.c src/voice_audio.c src/controller_voice.c src/broadcast.c src/bc_diag.c src/capture_bc.c src/golive_opus.c src/rp_pair.c src/prefs.c src/audio_route.c src/notify.c src/stream.c src/playing.c src/update.c src/update_verify.c src/resample.c src/overlay.c src/overlay_lists.c src/png_circle.c src/user_audio.c src/guild_folders.c src/video_decode.c src/voice_note.c $(DS5)/pcm_stream.c
 # Go Live (console only): a loopback Remote Play session (vendored chiaki-ng,
 # third_party/README.md) and the DualSense USB runtime from tools/ds5-usb-bridge.
 CHIAKI := third_party/chiaki-ng
@@ -218,7 +218,7 @@ $(HOST_BUILD)/%.o: %.c
 	@$(HOST_CC) $(if $(filter .deps/%,$<),-w) $(HOST_CFLAGS) $(if $(filter src/% tests/%,$<),-Werror) -MMD -MP -c $< -o $@
 
 test: $(HOST_BUILD)/png-decode-test $(HOST_BUILD)/sdp-server-test $(HOST_BUILD)/data-logs-test $(HOST_BUILD)/aacp-control-test $(HOST_BUILD)/selftest $(HOST_BUILD)/browser-storage-test $(HOST_BUILD)/client-read-state-test $(HOST_BUILD)/client-core-connection-test $(HOST_BUILD)/client-num-test $(HOST_BUILD)/hub-model-test $(HOST_BUILD)/hub-nav-test $(HOST_BUILD)/gif-frames-test $(HOST_BUILD)/audio-settings-test $(HOST_BUILD)/call-audio-test $(HOST_BUILD)/call-people-test $(HOST_BUILD)/video-frame-test $(HOST_BUILD)/video-viewer-test \
-		$(HOST_BUILD)/pcm-clients-test $(HOST_BUILD)/pcm-engine-test $(HOST_BUILD)/controller-prefs-test \
+		$(HOST_BUILD)/pcm-clients-test $(HOST_BUILD)/pcm-engine-test $(HOST_BUILD)/controller-prefs-test $(HOST_BUILD)/audio-route-test \
 		$(HOST_BUILD)/usb-owner-test $(HOST_BUILD)/headset-volume-test $(HOST_BUILD)/overlay-lists-test $(HOST_BUILD)/mic-agc-test $(HOST_BUILD)/bt-profile-test $(HOST_BUILD)/resample-test $(HOST_BUILD)/usb-headset-test $(HOST_BUILD)/call-mix-test $(HOST_BUILD)/uac-desc-test \
 		$(HOST_BUILD)/ds5-usb-test $(HOST_BUILD)/web-test $(HOST_BUILD)/gateway-test $(HOST_BUILD)/core-data-test $(HOST_BUILD)/update-test $(HOST_DAVE_TEST) $(HOST_VDEC_TEST) \
 		$(HOST_BUILD)/golive-opus-test $(HOST_BUILD)/voice-note-test $(HOST_BUILD)/game-audio-test $(HOST_BUILD)/game-audio-tsan-test $(HOST_BUILD)/capture-test $(HOST_BUILD)/capture-io-test capture-test controller-audio-test
@@ -239,6 +239,7 @@ test: $(HOST_BUILD)/png-decode-test $(HOST_BUILD)/sdp-server-test $(HOST_BUILD)/
 	./$(HOST_BUILD)/pcm-engine-test
 	./$(HOST_BUILD)/usb-owner-test
 	./$(HOST_BUILD)/controller-prefs-test
+	./$(HOST_BUILD)/audio-route-test
 	./$(HOST_BUILD)/golive-opus-test
 	./$(HOST_BUILD)/voice-note-test
 	./$(HOST_BUILD)/game-audio-test
@@ -330,9 +331,14 @@ $(HOST_BUILD)/uac-desc-test: tools/usb-audio-probe/uac_desc_test.c tools/usb-aud
 	@mkdir -p $(@D)
 	$(HOST_CC) $(HOST_SAN_FLAGS) -std=gnu11 -Wall -Wextra -Werror -g $(HOST_LEGACY_ASAN) -o $@ $< $(HOST_LDFLAGS)
 
-$(HOST_BUILD)/controller-prefs-test: tests/controller_prefs.c src/controller_voice.h src/prefs.c src/prefs.h $(CJSON)/cJSON.c
+$(HOST_BUILD)/controller-prefs-test: tests/controller_prefs.c src/controller_voice.h src/prefs.c src/prefs.h src/audio_route.c src/audio_route.h $(CJSON)/cJSON.c
 	@mkdir -p $(@D)
-	$(HOST_CC) $(HOST_SAN_FLAGS) -std=gnu11 -Wall -Wextra -Werror -g $(HOST_LEGACY_ASAN) -I$(CJSON) -o $@ tests/controller_prefs.c src/prefs.c $(CJSON)/cJSON.c -lpthread $(HOST_LDFLAGS)
+	$(HOST_CC) $(HOST_SAN_FLAGS) -std=gnu11 -Wall -Wextra -Werror -g $(HOST_LEGACY_ASAN) -I$(CJSON) -o $@ tests/controller_prefs.c src/prefs.c src/audio_route.c $(CJSON)/cJSON.c -lpthread $(HOST_LDFLAGS)
+
+# Per-device call audio: pref mapping, legacy compatibility, routing decision (src/audio_route.h).
+$(HOST_BUILD)/audio-route-test: tests/audio_route.c src/audio_route.c src/audio_route.h src/prefs.c src/prefs.h $(CJSON)/cJSON.c
+	@mkdir -p $(@D)
+	$(HOST_CC) $(HOST_SAN_FLAGS) -std=gnu11 -Wall -Wextra -Werror -g $(HOST_LEGACY_ASAN) -I$(CJSON) -o $@ tests/audio_route.c src/audio_route.c src/prefs.c $(CJSON)/cJSON.c -lpthread $(HOST_LDFLAGS)
 
 # Wireless Go Live: Opus framing, shared game audio, and helper lifecycle.
 $(HOST_BUILD)/golive-opus-test: tests/golive_opus.c src/golive_opus.c src/golive_opus.h $(patsubst %.c,$(HOST_BUILD)/%.o,$(OPUS_SRC))
@@ -368,7 +374,7 @@ $(HOST_BUILD)/capture-io-test: tests/capture_io.c src/capture_io.h
 
 # The external sender is libdave's test helper (C++, tests/dave): it signs the group's proposals.
 # The media leg links the engine's packet code, Opus and mbedTLS (GCM) as objects.
-DAVE_TEST_LIB = $(HOST_BUILD)/src/voice_audio.o $(HOST_BUILD)/src/video_decode.o $(HOST_BUILD)/src/user_audio.o $(HOST_BUILD)/src/core_key.o $(HOST_BUILD)/src/prefs.o $(HOST_BUILD)/$(DS5)/pcm_stream.o $(HOST_BUILD)/src/voice_proto.o $(HOST_BUILD)/$(CJSON)/cJSON.o \
+DAVE_TEST_LIB = $(HOST_BUILD)/src/voice_audio.o $(HOST_BUILD)/src/video_decode.o $(HOST_BUILD)/src/user_audio.o $(HOST_BUILD)/src/core_key.o $(HOST_BUILD)/src/prefs.o $(HOST_BUILD)/src/audio_route.o $(HOST_BUILD)/$(DS5)/pcm_stream.o $(HOST_BUILD)/src/voice_proto.o $(HOST_BUILD)/$(CJSON)/cJSON.o \
 	$(patsubst %.c,$(HOST_BUILD)/%.o,$(OPUS_SRC) $(wildcard $(MBED)/library/*.c))
 $(HOST_BUILD)/dave-test: tests/dave_session.c tests/dave/external_sender.cpp tests/dave/external_sender_wrapper.cpp \
 		$(DAVE_TEST_LIB)
@@ -494,7 +500,7 @@ $(HOST_BUILD)/ds5-usb-test: $(DS5)/test_usb.c $(DS5)/pcm_stream.c $(wildcard $(D
 	$(HOST_CC) $(HOST_SAN_FLAGS) -std=c11 -Wall -Wextra -Werror -g -o $@ $(DS5)/test_usb.c $(DS5)/pcm_stream.c $(HOST_LDFLAGS)
 # From the same objects as the host build: our sources with -Werror, the libraries quiet.
 SELFTEST_SRC := tests/selftest.c src/resample.c src/overlay.c src/overlay_lists.c src/png_circle.c src/ws.c src/tls.c src/zstream.c src/log.c src/status.c src/chat.c src/ratelimit.c src/http.c src/props.c \
-	src/core_key.c src/voice.c src/voice_proto.c src/voice_audio.c src/video_decode.c src/user_audio.c src/guild_folders.c src/bc_diag.c src/usb_headset_stub.c src/prefs.c src/notify.c $(DS5)/pcm_stream.c $(OPUS_SRC) \
+	src/core_key.c src/voice.c src/voice_proto.c src/voice_audio.c src/video_decode.c src/user_audio.c src/guild_folders.c src/bc_diag.c src/usb_headset_stub.c src/prefs.c src/audio_route.c src/notify.c $(DS5)/pcm_stream.c $(OPUS_SRC) \
 	$(HOST_DAVE_SRC) $(CJSON)/cJSON.c $(QRGEN)/qrcodegen.c $(ZLIB_SRC) $(ZLIB)/deflate.c $(ZLIB)/trees.c \
 	$(wildcard $(MBED)/library/*.c) build/ca_bundle.c
 $(HOST_BUILD)/selftest: $(patsubst %.c,$(HOST_BUILD)/%.o,$(SELFTEST_SRC)) | build/build_config.h

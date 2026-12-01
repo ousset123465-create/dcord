@@ -1127,6 +1127,25 @@ static void relay_transports(void)
     assert(recv(relay, wire, 4, MSG_WAITALL) == 4 && wire[0] == 'C' && wire[1] == 0);
     deaf = 0; relay_controls(); relay_flush();
     assert(recv(relay, wire, 4, MSG_WAITALL) == 4 && wire[1] == 3);
+    // Call output / Call input devices (audio_route.h): the output port changes, the relay keeps
+    // capturing the controller mic every time, and the pad is never taken over.
+    {
+        static const struct { int out, flags; } devices[] = {
+            {AUDIO_OUT_CONTROLLER, 3 | AUDIO_RELAY_PERSONAL},
+            {AUDIO_OUT_PAD_SPEAKER, 3 | AUDIO_RELAY_PERSONAL | AUDIO_RELAY_PADSPK},
+            {AUDIO_OUT_TV, 3}, // TV speakers + controller mic
+        };
+        assert(prefs_set("audio_in_device", AUDIO_IN_CONTROLLER) == 0);
+        for (unsigned i = 0; i < sizeof devices / sizeof *devices; i++) {
+            assert(prefs_set("audio_out_device", devices[i].out) == 0);
+            external_select();
+            assert(output_owner == ROUTE_APP && output_fd == relay_client.fd);
+            assert(input_owner == ROUTE_APP && input_fd == relay_client.fd);
+            relay_controls(); relay_flush();
+            assert(recv(relay, wire, 4, MSG_WAITALL) == 4 && wire[0] == 'C' && wire[1] == devices[i].flags);
+        }
+        assert(prefs_get("speaker") == 1 && prefs_get("microphone") == 1 && prefs_get("discord_audio_target") == 0);
+    }
     route_picks(1, 3); // BT unavailable: falls back to Automatic, still relay.
     (void)vau_ext_acquire(VAU_EXT_BT); external_select();
     assert(input_owner == VAU_EXT_BT);

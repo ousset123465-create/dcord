@@ -53,16 +53,17 @@ static void hook_diagnostics(){
     for(auto& c:counters){c.in=0;c.out=0;c.stage=0;}
     last_upd_ms=0;logs.clear();
 }
-static unsigned personal_opens,main_opens,closes;
-static int user_rc,foreground_user,personal_rc,main_rc;
+static unsigned personal_opens,main_opens,padspk_opens,closes;
+static int user_rc,foreground_user,personal_rc,main_rc,padspk_rc=-1;
 static int init(){return 0;}
 static int foreground(int* user){*user=foreground_user;return user_rc;}
 static int open(int user,int type,int index,unsigned grain,unsigned rate,unsigned format){
     assert(index==0&&grain==256&&rate==48000&&format==1);
+    if(type==4){assert(user==foreground_user);++padspk_opens;return padspk_rc;}
     if(type==3){assert(user==foreground_user);++personal_opens;return personal_rc;}
     assert(type==0&&user==0xff);++main_opens;return main_rc;
 }
-static int close(int handle){assert(handle==17||handle==18);++closes;return 0;}
+static int close(int handle){assert(handle==17||handle==18||handle==19);++closes;return 0;}
 static ssize_t send(int,const void* bytes,size_t n,int){
     auto* frame=static_cast<const std::uint8_t*>(bytes);
     assert(n==4&&frame[0]=='S'&&frame[1]==relay_worker.status());return ssize_t(n);
@@ -96,6 +97,41 @@ static void ports(){
     r.wanted=0;assert(r.update_audio()&&r.out==-1);
     r.wanted=1;assert(r.update_audio()&&r.out==18&&personal_opens==0);
     r.close_audio();r.fd=-1;
+}
+// Call output devices (src/audio_route.h): C bit 2 = PERSONAL, bits 2+3 = PADSPK. A failed port
+// falls back PADSPK -> PERSONAL -> MAIN once, and is not reopened every pass after a fallback.
+static bool logged(const char* text){for(const auto& l:logs)if(l.find(text)!=std::string::npos)return true;return false;}
+static void device_ports(){
+    auto& r=relay_worker;r.fd=42;foreground_user=7;user_rc=0;main_rc=18;personal_rc=17;
+    auto reset=[]{personal_opens=main_opens=padspk_opens=closes=0;logs.clear();};
+    // Controller headphone jack: PERSONAL.
+    reset();assert(RelayWorker::frame(&r,'C',1|4,nullptr,0)&&r.personal&&!r.padspk);
+    assert(r.update_audio()&&r.out==17&&r.out_port==3&&personal_opens==1&&main_opens==0&&padspk_opens==0);
+    assert(logged("port=PERSONAL"));
+    // Controller speaker: PADSPK opens on its own port; the change reopens once.
+    reset();padspk_rc=19;assert(RelayWorker::frame(&r,'C',1|4|8,nullptr,0)&&r.padspk);
+    assert(r.update_audio()&&r.out==19&&r.out_port==4&&closes==1&&padspk_opens==1&&personal_opens==0);
+    assert(logged("port=PADSPK"));
+    assert(r.update_audio()&&padspk_opens==1&&closes==1); // retained
+    // Bit 3 alone (no bit 2) is not PADSPK: MAIN, so an unknown combination never hijacks the pad.
+    reset();assert(RelayWorker::frame(&r,'C',1|8,nullptr,0)&&!r.padspk&&!r.personal);
+    assert(r.update_audio()&&r.out==18&&r.out_port==0&&main_opens==1&&padspk_opens==0);
+    r.close_audio();
+    // PADSPK refused (HYPOTHESIS on PS5): falls back to PERSONAL, logged, and stays put.
+    reset();padspk_rc=-1;assert(RelayWorker::frame(&r,'C',1|4|8,nullptr,0));
+    assert(r.update_audio()&&r.out==17&&r.out_port==3&&padspk_opens==1&&personal_opens==1);
+    assert(logged("PADSPK failed")&&logged("asked=PADSPK"));
+    for(int i=0;i<3;i++)assert(r.update_audio());
+    assert(padspk_opens==1&&personal_opens==1&&closes==0);
+    r.close_audio();
+    // Neither controller port: MAIN keeps the call alive.
+    reset();personal_rc=-1;
+    assert(r.update_audio()&&r.out==18&&r.out_port==0&&padspk_opens==1&&personal_opens==1&&main_opens==1);
+    assert(r.update_audio()&&main_opens==1);
+    // Back to TV: one reopen on MAIN.
+    reset();personal_rc=17;assert(RelayWorker::frame(&r,'C',1,nullptr,0));
+    assert(r.update_audio()&&r.out==18&&closes==1&&main_opens==1&&padspk_opens==0);
+    r.close_audio();r.fd=-1;r.wanted=0;r.personal=r.padspk=false;padspk_rc=-1;
 }
 }
 static unsigned frames,play_bytes;
@@ -199,4 +235,4 @@ static void jitter(){
     }
     assert(played>1800&&primes==1);
 }
-int main(){relay_test::hook_diagnostics();relay_test::ports();framing();drift();priming();jitter();puts("PASS: relay MAIN-only safety, failure and reopen, fragmented/unknown/oversize frames, Q16 drift, phase continuity, queue cap, priming, jitter, dropout-only underruns");}
+int main(){relay_test::hook_diagnostics();relay_test::ports();relay_test::device_ports();framing();drift();priming();jitter();puts("PASS: relay MAIN-only safety, failure and reopen, fragmented/unknown/oversize frames, Q16 drift, phase continuity, queue cap, priming, jitter, dropout-only underruns");}

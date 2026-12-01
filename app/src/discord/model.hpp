@@ -476,6 +476,9 @@ struct Prefs
     int usb_headset = 0; // Automatic, Always, Manual, Off
     int usb_headset_vid = 0, usb_headset_pid = 0; // Settings Manual device
     int usb_out_vid = 0, usb_out_pid = 0, usb_in_vid = 0, usb_in_pid = 0;
+    // Call output / Call input (src/audio_route.h AUDIO_OUT_* / AUDIO_IN_*), chosen independently.
+    // -1: an older core without them; discord/call_devices.hpp derives them from the keys above.
+    int audio_out_device = -1, audio_in_device = -1;
     bool notify_dm = true;
     int notify_server = 1;     // 0 off, 1 as set in Discord, 2 every message
     bool notify_system = true; // PS5 alerts while the app is not on screen
@@ -540,6 +543,10 @@ struct Prefs
             usb_in_pid = value;
         else if (key == "usb_headset_pid")
             usb_headset_pid = value;
+        else if (key == "audio_out_device")
+            audio_out_device = value;
+        else if (key == "audio_in_device")
+            audio_in_device = value;
         else if (key == "notify_dm")
             notify_dm = value != 0;
         else if (key == "notify_server")

@@ -31,6 +31,7 @@
 #include "broadcast.h"
 #endif
 #include "prefs.h"
+#include "audio_route.h"
 #include "voice_proto.h"
 #include "voice_video.h"
 #include "video_decode.h"
@@ -587,7 +588,8 @@ static int relay_sent(void *context, uint8_t type, uint8_t flags, const uint8_t 
 {
     (void)context; (void)flags; (void)data;
     if (type == 'P') relay_play_bytes += n;
-    else if (type == 'C') LOG("voice relay: C sent play=%d mic=%d personal=%d", flags & 1, !!(flags & 2), !!(flags & 4));
+    else if (type == 'C') LOG("voice relay: C sent play=%d mic=%d personal=%d padspk=%d", flags & 1, !!(flags & 2),
+                              !!(flags & AUDIO_RELAY_PERSONAL), !!(flags & AUDIO_RELAY_PADSPK));
     return 1;
 }
 
@@ -625,7 +627,9 @@ static void relay_controls(void)
     if (relay_client.fd < 0) return;
     int flags = (attached && !deaf && output_owner == ROUTE_APP && output_fd == relay_client.fd ? 1 : 0)
               | (attached && !mute && !system_mute && !deaf && input_owner == ROUTE_APP && input_fd == relay_client.fd ? 2 : 0)
-              | (prefs_get("discord_audio_target") == 1 ? 4 : 0); // bit 2: PERSONAL port, else MAIN
+              // bit 2: PERSONAL port, bits 2+3: PADSPK (Call output, audio_route.h), else MAIN
+              | audio_route_relay_flags(prefs_get("audio_out_device"), prefs_get("speaker"),
+                                        prefs_get("discord_audio_target"));
     if (relay_control != flags && relay_queue('C', (uint8_t)flags, NULL, 0)) {
         relay_control = flags;
     }
@@ -2923,8 +2927,13 @@ static void external_select(void)
 {
     mic_wanted_update();
     // Read prefs here, never via a prefs notification while its mutex is held.
-    speaker_choice = prefs_get("speaker");
-    microphone_choice = prefs_get("microphone");
+    // Call output and Call input are independent (audio_route.h): TV output with the controller
+    // mic is speaker 1 + microphone 1 on the MAIN port, the pad is never taken over.
+    audio_route route;
+    audio_route_decide(prefs_get("audio_out_device"), prefs_get("audio_in_device"), prefs_get("speaker"),
+                       prefs_get("discord_audio_target"), prefs_get("microphone"), &route);
+    speaker_choice = route.speaker;
+    microphone_choice = route.microphone;
     int output, input, next_output_fd, next_input_fd;
     pcm_client *next_input;
     for (;;) {

@@ -46,6 +46,9 @@ int overlay_line(char *out, int cap, char state, char me, int glance, const char
 
 // Appended connected-device lists; names use percent-escaped UTF-8 bytes (ASCII wire).
 // Effective directional owners name choice 0; NULL/unknown owners show plain Automatic.
+// The names overlay_audio_field shows for the app/relay route (choice 1), per direction: the
+// Call output / Call input device (audio_route.h). NULL restores "TV / Controller".
+void overlay_audio_app_names(const char *output, const char *input);
 int overlay_audio_field(char *out, int cap, int controller, const char *bt_name, int bt_mic,
                         const usb_headset_device *usb, int count, int speaker, int microphone, int out_vid, int out_pid, int in_vid, int in_pid,
                         const char *output_owner, const char *input_owner);

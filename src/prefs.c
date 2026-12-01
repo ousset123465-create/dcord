@@ -6,6 +6,7 @@
 #include <string.h>
 #include <stdatomic.h>
 
+#include "audio_route.h"
 #include "log.h"
 #include "video_policy.h"
 
@@ -41,6 +42,10 @@ static pref prefs[] = {
     {"usb_out_pid", 0, 65535, 0, 0},
     {"usb_in_vid", 0, 65535, 0, 0},
     {"usb_in_pid", 0, 65535, 0, 0},
+    // Per-device call audio (audio_route.h): the primary control. -1 = not chosen yet, derived from
+    // speaker/discord_audio_target (output) or microphone (input); writes keep those in step.
+    {"audio_out_device", -1, AUDIO_OUT_COUNT - 1, -1, -1},
+    {"audio_in_device", -1, AUDIO_IN_COUNT - 1, -1, -1},
     {"notify_dm", 0, 1, 1, 1},      // DMs and mentions (chat.c notify_kind)
     {"notify_server", 0, 2, 1, 1},  // server messages: 0 off, 1 as set in Discord, 2 every one
     {"notify_system", 0, 1, 1, 1},  // PS5 alerts while the app is not on screen
@@ -129,6 +134,10 @@ static int effective_value(const pref *p)
 {
     if (!strcmp(p->key, "golive_method") || !strcmp(p->key, "controller_audio")) return 0;
     if ((!strcmp(p->key, "speaker") || !strcmp(p->key, "microphone")) && p->value == 2) return 1;
+    if (!strcmp(p->key, "audio_out_device") && p->value == AUDIO_OUT_LEGACY)
+        return audio_out_from_legacy(find("speaker")->value, find("discord_audio_target")->value);
+    if (!strcmp(p->key, "audio_in_device") && p->value == AUDIO_IN_LEGACY)
+        return audio_in_from_legacy(find("microphone")->value);
     // The old video switches follow video_mode (lock held: find is safe here).
     if (!strcmp(p->key, "video_receive") || !strcmp(p->key, "video_decode")) {
         const pref *mode = find("video_mode"), *threads = find("video_decode");
@@ -136,6 +145,32 @@ static int effective_value(const pref *p)
         return p->key[6] == 'r' ? f.receive : f.decode_threads;
     }
     return p->value;
+}
+
+// lock held. The device prefs and the older route keys describe one choice: keep them in step.
+// A device write sets the older keys (older overlays, bc_diag, the web page read them); an older
+// key written by an older client keeps the device only when it still maps to the same keys
+// (Controller speaker survives speaker 1 + target 1), else the device follows the older keys.
+static void audio_keys_sync(const pref *p)
+{
+    pref *out = find("audio_out_device"), *in = find("audio_in_device");
+    pref *speaker = find("speaker"), *target = find("discord_audio_target"), *mic = find("microphone");
+    if (p == out && out->value >= 0) {
+        int s, t;
+        audio_out_to_legacy(out->value, &s, &t);
+        speaker->value = s;
+        if (t >= 0) target->value = t;
+    } else if (p == in && in->value >= 0) {
+        mic->value = audio_in_to_legacy(in->value);
+    } else if ((p == speaker || p == target) && out->value >= 0) {
+        int s, t;
+        audio_out_to_legacy(out->value, &s, &t);
+        const int now = speaker->value == ROUTE_PICK_USB_CONTROLLER ? ROUTE_PICK_APP : speaker->value;
+        if (s != now || (t >= 0 && t != target->value)) out->value = AUDIO_OUT_LEGACY;
+    } else if (p == mic && in->value >= 0) {
+        const int now = mic->value == ROUTE_PICK_USB_CONTROLLER ? ROUTE_PICK_APP : mic->value;
+        if (audio_in_to_legacy(in->value) != now) in->value = AUDIO_IN_LEGACY;
+    }
 }
 
 int prefs_get(const char *key)
@@ -167,6 +202,7 @@ int prefs_set(const char *key, int value)
     if (!strcmp(key, "video_mode") && p->value != value)
         LOG("prefs: video_mode %s -> %s", vmode_name(p->value), vmode_name(value));
     p->value = value;
+    audio_keys_sync(p);
     char tmp[240];
     snprintf(tmp, sizeof tmp, "%s.tmp", file);
     FILE *f = fopen(tmp, "w");

@@ -18,6 +18,7 @@
 
 #include "core/save_file.hpp"
 #include "core/version.hpp"
+#include "discord/call_devices.hpp"
 #include "discord/custom_build.hpp"
 #include "screens/style.hpp"
 
@@ -116,8 +117,6 @@ constexpr const char *kUsbHelp[] = {"Uses devices the PS5 can't.", "Takes PS5-su
                                     "Uses saved device; takes PS5-supported devices during calls. Experimental.", "USB audio is off; devices stay listed."};
 // Prefs::call_game_audio: game sound on external headsets during calls.
 constexpr const char *kCallGameAudio[] = {"Off", "Lowered while talking", "Full"};
-// Prefs::discord_audio_target: which PS5 audio port the call plays on.
-constexpr const char *kAudioTarget[] = {"Console output", "Controller"};
 // Prefs::overlay_glance.
 constexpr const char *kGlance[] = {"Off", "While someone talks", "Always"};
 constexpr const char *kCorners[] = {"Top left", "Top right", "Bottom left", "Bottom right"};
@@ -155,6 +154,34 @@ std::vector<discord::UsbAudioDevice> usb_choices(const discord::Snapshot &s)
     if (!found && (s.prefs.usb_headset_vid || s.prefs.usb_headset_pid))
         devices.push_back({s.prefs.usb_headset_vid, s.prefs.usb_headset_pid, "", false, false, false, false, "Not connected"});
     return devices;
+}
+
+// "Call output" / "Call input" (discord/call_devices.hpp): a choice over the real devices, Automatic
+// first. The pref is the device id, not the option index: set_pref maps the index back through
+// call_devices(). The option names live here until the next build of the rows (one UI thread).
+Row call_device_row(const discord::Snapshot &s, bool input)
+{
+    static std::vector<std::string> names[2];
+    static std::vector<const char *> pointers[2];
+    const auto devices = discord::call_devices(s, input);
+    names[input].clear();
+    pointers[input].clear();
+    for (const auto &d : devices) names[input].push_back(d.name);
+    for (const auto &n : names[input]) pointers[input].push_back(n.c_str());
+    const int at = discord::call_device_selected(s, input, devices);
+    Row r{Kind::choice, input ? "Call input" : "Call output", "", names[input][at], at};
+    r.act = Act::pref;
+    r.key = input ? "audio_in_device" : "audio_out_device";
+    r.options = pointers[input].data();
+    r.count = static_cast<int>(pointers[input].size());
+    const std::string active = discord::call_device_active(s, input);
+    if (!active.empty()) r.desc = "In this call: " + active;
+    return r;
+}
+
+bool call_device_key(const char *key)
+{
+    return key && (!std::strcmp(key, "audio_out_device") || !std::strcmp(key, "audio_in_device"));
 }
 
 Row toggle_row(const char *title, const char *desc, const char *key, bool on)
@@ -216,10 +243,10 @@ std::vector<Row> build_rows(int section, const discord::Snapshot &s, const hui::
                        "Bluetooth and USB headphones. TV / Controller uses the PS5 volume.", "",
                        s.prefs.headset_volume, false, false, Act::pref};
         headphones.key = "headset_volume";
-        return {mic, sensitivity, heard, headphones,
+        // Call output and Call input replace "Discord audio" (discord_audio_target): the core keeps
+        // that key in step, so older overlays and clients still read the right port.
+        return {call_device_row(s, false), call_device_row(s, true), mic, sensitivity, heard, headphones,
                 choice_row("Game sound during calls", "", "call_game_audio", kCallGameAudio, s.prefs.call_game_audio),
-                choice_row("Discord audio", "Controller plays the call on its speaker or headphone jack; the game stays on the TV.",
-                           "discord_audio_target", kAudioTarget, s.prefs.discord_audio_target),
                 toggle_row("Mute TV when using a headset", "", "mute_tv", s.prefs.mute_tv),
                 choice_row("Video feeds",
                            "Off: no video at all. Thumbnails only: small live cameras in calls. Full: Watch stream "
@@ -423,7 +450,8 @@ std::vector<Row> rows_for(int section, const discord::Snapshot &s, const hui::Se
         const bool live = row.act == Act::bt_power || row.act == Act::bt_devices || row.act == Act::usb_devices ||
                           row.act == Act::update || row.act == Act::restore || row.act == Act::overlay_reload ||
                           (row.key && (!std::strcmp(row.key, "overlay") || !std::strcmp(row.key, "golive_bitrate") ||
-                                       !std::strcmp(row.key, "video_decode"))) || // experimental: says so on the row
+                                       !std::strcmp(row.key, "video_mode") || // what each choice does, on the row
+                                       call_device_key(row.key))) || // "In this call: ..." while in a call
                           (row.title == "Bluetooth") || row.title == "Overlay";
         if (!live) row.desc.clear();
         if (row.act == Act::sign_out) row.desc = s.sign_out_error;
@@ -989,6 +1017,19 @@ bool SettingsScreen::handle_input(const discord::Snapshot &s, const hui::InputFr
         }
         discord::Request r;
         r.kind = discord::Request::Kind::set_pref;
+        if (call_device_key(key)) // value is the option index of call_devices()
+        {
+            const bool input = !std::strcmp(key, "audio_in_device");
+            const auto devices = discord::call_devices(s, input);
+            if (value < 0 || value >= static_cast<int>(devices.size())) return;
+            for (const auto &[pref, v] : discord::call_device_prefs(input, devices[value]))
+            {
+                r.content = pref;
+                r.value = v;
+                requests.push_back(r);
+            }
+            return;
+        }
         // Decoding needs the video itself: turning it on also asks the core to receive video
         // (video_receive, read at the next voice connection). Off leaves receiving as it is.
         if (std::string(key) == "video_decode" && value > 0 && !s.prefs.video_receive)

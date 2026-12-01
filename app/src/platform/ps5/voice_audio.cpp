@@ -30,6 +30,10 @@ extern "C"
                        unsigned int frequency, unsigned int format);
     int sceAudioInInput(int handle, void *buffer);
     int sceAudioInClose(int handle);
+    int sceAudioOutInit(void);
+    int sceAudioOutOpen(int user, int type, int index, unsigned int grain_frames, unsigned int frequency,
+                        unsigned int format);
+    int sceAudioOutClose(int handle);
 }
 
 namespace hui::ps5
@@ -118,6 +122,51 @@ void sleep_ms(std::uint32_t ms)
     sys::sleep_us(ms * 1000);
 }
 
+// Call output / Call input devices (src/audio_route.h): which audio ports this console offers this
+// user, probed once and logged ("[HUI] audio probe ..."), never guessed. Each port is opened and
+// closed at once, before any call needs the mic. Port types are shadPS4's OrbisAudioOutPort and
+// OrbisAudioInType values; MAIN, PERSONAL and AudioIn type 0 are proven, the rest is HYPOTHESIS
+// until a log shows them. AudioIn type 0 (VoiceChat, the call's own) is not reopened here.
+void probe_audio_devices(int user)
+{
+    sceAudioOutInit(); // already initialised by the app's own output: harmless
+    const struct
+    {
+        const char *name;
+        int user, type;
+    } outs[] = {{"MAIN (TV / console)", 0xff, 0}, {"PERSONAL (controller headphones or speaker)", user, 3},
+                {"PADSPK (controller speaker only)", user, 4}};
+    for (const auto &o : outs)
+    {
+        const int h = sceAudioOutOpen(o.user, o.type, 0, 256, kFrequency, 1);
+        sys::log("[HUI] audio probe out %s type=%d user=0x%x: %s rc=0x%08x", o.name, o.type,
+                 static_cast<unsigned>(o.user), h >= 0 ? "available" : "unavailable", static_cast<unsigned>(h));
+        if (h >= 0)
+            sceAudioOutClose(h);
+    }
+    const MicApi &api = mic_api();
+    if (!api.ok())
+    {
+        sys::log("[HUI] audio probe in: libSceAudioIn not resolved");
+        return;
+    }
+    const struct
+    {
+        const char *name;
+        int type;
+    } ins[] = {{"General", 1}, {"VoiceRecognition", 5}};
+    for (const auto &i : ins)
+    {
+        const int h = api.open(user, i.type, 0, VoiceAudio::kGrainFrames, kFrequency, kFormatS16Mono);
+        sys::log("[HUI] audio probe in %s type=%d user=0x%x: %s rc=0x%08x", i.name, i.type,
+                 static_cast<unsigned>(user), h >= 0 ? "available" : "unavailable", static_cast<unsigned>(h));
+        if (h >= 0)
+            api.close(h);
+    }
+    sys::log("[HUI] audio probe in VoiceChat type=0: the call mic (PS5 chat mic: controller, or a headset "
+             "the PS5 picked), opened by the call path");
+}
+
 } // namespace
 
 VoiceAudio::VoiceAudio() = default;
@@ -177,8 +226,14 @@ void VoiceAudio::mic_run()
     bool reported = false; // the first failure to open is logged, then only retried quietly
     std::int64_t retry_at = 0;
     std::int16_t grain[kGrainFrames];
+    bool probed = false; // once, while nothing needs the mic (not on the UI thread)
     while (!stop_.load(std::memory_order_relaxed))
     {
+        if (!probed && !want_mic_.load(std::memory_order_relaxed) && !recording_.load(std::memory_order_relaxed))
+        {
+            probed = true;
+            probe_audio_devices(user_);
+        }
         if (!want_mic_.load(std::memory_order_relaxed) && !recording_.load(std::memory_order_relaxed))
         {
             if (handle >= 0)

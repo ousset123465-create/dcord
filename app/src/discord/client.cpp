@@ -8,6 +8,7 @@
 #include "discord/order.hpp"
 #include "third_party/stb/stb_image.h"
 #include "../../../src/video_frame.h"
+#include "../../../src/audio_route.h"
 
 #include <arpa/inet.h>
 #include <csignal>
@@ -2168,6 +2169,20 @@ void Client::poll_voice()
             prefs.usb_out_pid = clamp_num(num(p, "usb_out_pid", 0.0), 0, 0, 65535);
             prefs.usb_in_vid = clamp_num(num(p, "usb_in_vid", 0.0), 0, 0, 65535);
             prefs.usb_in_pid = clamp_num(num(p, "usb_in_pid", 0.0), 0, 0, 65535);
+            // Call output / Call input devices (src/audio_route.h). Absent (an older core): -1, and
+            // discord/call_devices.hpp derives them from speaker/microphone/discord_audio_target.
+            // An id this app does not know (a newer core) reads as Automatic, logged once per value.
+            const auto device_pref = [&](const char *key, int count, int &last_bad) {
+                if (!p.contains(key)) return -1;
+                const int v = clamp_num(num(p, key, -1.0), -1, -1, 1 << 20);
+                if (v < count) return v;
+                if (v != last_bad) hui::sys::log("[CLIENT] unknown %s %d, using Automatic", key, v);
+                last_bad = v;
+                return 0;
+            };
+            static int bad_out = -1, bad_in = -1;
+            prefs.audio_out_device = device_pref("audio_out_device", AUDIO_OUT_COUNT, bad_out);
+            prefs.audio_in_device = device_pref("audio_in_device", AUDIO_IN_COUNT, bad_in);
             prefs.notify_dm = num(p, "notify_dm", 1.0) != 0.0;
             prefs.notify_server = clamp_num(num(p, "notify_server", 1.0), 1, 0, 2);
             prefs.notify_system = num(p, "notify_system", 1.0) != 0.0;

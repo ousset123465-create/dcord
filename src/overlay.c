@@ -22,6 +22,7 @@
 #include "chat.h"
 #include "headset.h"
 #include "prefs.h"
+#include "audio_route.h"
 #include "stream.h"
 #include "gateway.h"
 #include "http.h"
@@ -170,6 +171,14 @@ done:
     return at;
 }
 
+static const char *app_route_name[2] = {"TV / Controller", "TV / Controller"}; // [input]
+
+void overlay_audio_app_names(const char *output, const char *input)
+{
+    app_route_name[0] = output ? output : "TV / Controller";
+    app_route_name[1] = input ? input : "TV / Controller";
+}
+
 // Trailing audio field: out_vid.out_pid.in_vid.in_pid;in:selected:choice.vid.pid~name,...;out:selected:...
 // Names are UTF-8 bytes percent-escaped into ASCII; six options per direction.
 // Choice 0 includes the effective device, up to 39 bytes; other names use up to 28.
@@ -189,8 +198,8 @@ int overlay_audio_field(char *out, int cap, int controller, const char *bt_name,
         char automatic[40] = "Automatic", usb_name[32];
         const char *owner = input ? input_owner : output_owner;
         const char *active = NULL;
-        if (owner && !strcmp(owner, "app")) active = "TV / Controller";
-        else if (owner && (!strcmp(owner, "controller") || !strcmp(owner, "remote_play"))) active = "TV / Controller";
+        if (owner && !strcmp(owner, "app")) active = app_route_name[input];
+        else if (owner && (!strcmp(owner, "controller") || !strcmp(owner, "remote_play"))) active = app_route_name[input];
         else if (owner && !strcmp(owner, "bluetooth")) active = bt_name;
         else if (owner && !strcmp(owner, "usb_headset"))
             for (int i = 0; i < count; i++)
@@ -207,7 +216,7 @@ int overlay_audio_field(char *out, int cap, int controller, const char *bt_name,
         }
         options[0].name = automatic;
         int n = 1, selected = 0;
-        options[n].choice = 1; options[n++].name = "TV / Controller";
+        options[n].choice = 1; options[n++].name = app_route_name[input]; // the Call output / input device
         if (bt_name && *bt_name && (!input || bt_mic)) {
             options[n].choice = 3; options[n++].name = bt_name;
         }
@@ -736,6 +745,15 @@ static void compose(char *line, int cap, time_t *live_since)
     const char *mic = cJSON_GetStringValue(cJSON_GetObjectItem(headset, "mic"));
     vau_route_status speaker, microphone;
     vau_routes(&speaker, &microphone);
+    // Read-only in the overlay's Audio list: which device the app/relay route is (Call output /
+    // Call input in the app's Settings). Up to 28 bytes, as the overlay's name buffer.
+    audio_route route;
+    audio_route_decide(prefs_get("audio_out_device"), prefs_get("audio_in_device"), prefs_get("speaker"),
+                       prefs_get("discord_audio_target"), prefs_get("microphone"), &route);
+    overlay_audio_app_names(route.out_port == AUDIO_PORT_PADSPK     ? "Controller speaker only"
+                            : route.out_port == AUDIO_PORT_PERSONAL ? "Controller (phones/speaker)"
+                                                                    : "TV / console speakers",
+                            "Controller mic");
     overlay_audio_field(audio, sizeof audio, cv_available(), bt_name,
         mic && strcmp(mic, "failed") && strcmp(mic, "console"), usb, usb_count,
         prefs_get("speaker"), prefs_get("microphone"), prefs_get("usb_out_vid"), prefs_get("usb_out_pid"),

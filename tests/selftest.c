@@ -916,6 +916,12 @@ static void test_overlay_line(void)
     overlay_audio_field(line, sizeof line, 1, "AirPods", 1, usb, 3, 0, 0, 0, 0, 0, 0, "controller", "remote_play");
     assert(strstr(line, ";in:0:0.0.0~Automatic (TV / Controller),"));
     assert(strstr(line, ";out:0:0.0.0~Automatic (TV / Controller),"));
+    // Call output / Call input names (audio_route.h) replace "TV / Controller" per direction.
+    overlay_audio_app_names("Controller speaker only", "Controller mic");
+    overlay_audio_field(line, sizeof line, 0, "", 0, usb, 0, 0, 1, 0, 0, 0, 0, "app", "app");
+    assert(strstr(line, ";in:1:0.0.0~Automatic,1.0.0~Controller mic"));
+    assert(strstr(line, ";out:0:0.0.0~Automatic (Controller speaker only),1.0.0~Controller speaker only"));
+    overlay_audio_app_names(NULL, NULL);
     overlay_audio_field(line, sizeof line, 1, "", 0, usb, 0, 2, 2, 0, 0, 0, 0, "app", "app");
     assert(strstr(line, ";in:1:") && strstr(line, ";out:1:") && !strstr(line, "USB controller"));
     const char *long_bt = "xxxxxxxxxxxxxxxxxxxxxxxxxxé long"; // 26 ASCII bytes, then a split UTF-8 character.

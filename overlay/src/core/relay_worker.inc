@@ -7,6 +7,11 @@ struct RelayWorker {
     int fd=-1,out=-1,in=-1;
     unsigned wanted=0;
     bool personal=false,out_personal=false; // C frame bit 2 asks for PERSONAL; out_personal is the open port
+    bool padspk=false; // C frame bits 2+3 ask for PADSPK, the controller's own speaker (src/audio_route.h)
+    int out_port=0,opened_for=0; // the open port type, and the port that was asked for when it opened
+    static constexpr int PortMain=0,PortPersonal=3,PortPadSpk=4; // sceAudioOutOpen type (shadPS4 OrbisAudioOutPort)
+    int want_port()const{return padspk?PortPadSpk:personal?PortPersonal:PortMain;}
+    static const char* port_name(int port){return port==PortPadSpk?"PADSPK":port==PortPersonal?"PERSONAL":"MAIN";}
     bool unavailable=false;
     voice_relay_parser parser{};
     RelayAudio audio;
@@ -45,24 +50,34 @@ struct RelayWorker {
         audio.clear();
     }
     bool update_audio(){
-        if(out>=0&&out_personal!=personal&&(wanted&1)){note("RELAY AudioOut close rc=0x%x",unsigned(fn<Close>(AudioOutClose)(out)));out=-1;audio.clear();}
+        // Reopen only when the asked-for port changed: a port that fell back stays open.
+        if(out>=0&&opened_for!=want_port()&&(wanted&1)){note("RELAY AudioOut close rc=0x%x",unsigned(fn<Close>(AudioOutClose)(out)));out=-1;audio.clear();}
         if(!(wanted&1)&&out>=0){note("RELAY AudioOut close rc=0x%x",unsigned(fn<Close>(AudioOutClose)(out)));out=-1;audio.clear();if(!report())return false;}
         if(!(wanted&2)&&in>=0){note("RELAY AudioIn close rc=0x%x",unsigned(fn<Close>(AudioInClose)(in)));in=-1;if(!report())return false;}
         if((wanted&1)&&out<0){
             int rc=fn<int(*)()>(AudioOutInit)();note("RELAY AudioOut init rc=0x%x",unsigned(rc));
-            // PERSONAL (controller speaker or jack) is opt-in via discord_audio_target. The SDK headers
+            // Call output (audio_out_device, src/audio_route.h): PERSONAL (controller headphone jack /
+            // speaker) or PADSPK (controller speaker, HYPOTHESIS on PS5) are opt-in. The SDK headers
             // define no port enum; values are sceAudioOutOpen's type argument (shadPS4 OrbisAudioOutPort).
-            // If the open fails (no controller), fall back to MAIN and keep the call alive.
-            constexpr int PortMain=0,PortPersonal=3;
-            out=-1;out_personal=false;
-            if(personal){
+            // A failed open falls back PADSPK -> PERSONAL -> MAIN and keeps the call alive.
+            const int want=want_port();
+            out=-1;out_personal=false;out_port=PortMain;opened_for=want;
+            if(want!=PortMain){
                 int user=-1;int urc=fn<int(*)(int*)>(UserGetForegroundUser)(&user);
-                out=urc==0?fn<Open>(AudioOutOpen)(user,PortPersonal,0,256,48000,1):-1;
-                if(out>=0)out_personal=true;
-                else note("RELAY AudioOut open PERSONAL failed user=0x%x user_rc=0x%x rc=0x%x, using MAIN",unsigned(user),unsigned(urc),unsigned(out));
+                if(want==PortPadSpk){
+                    out=urc==0?fn<Open>(AudioOutOpen)(user,PortPadSpk,0,256,48000,1):-1;
+                    if(out>=0)out_port=PortPadSpk;
+                    else note("RELAY AudioOut open PADSPK failed user=0x%x user_rc=0x%x rc=0x%x, trying PERSONAL",unsigned(user),unsigned(urc),unsigned(out));
+                }
+                if(out<0){
+                    out=urc==0?fn<Open>(AudioOutOpen)(user,PortPersonal,0,256,48000,1):-1;
+                    if(out>=0)out_port=PortPersonal;
+                    else note("RELAY AudioOut open PERSONAL failed user=0x%x user_rc=0x%x rc=0x%x, using MAIN",unsigned(user),unsigned(urc),unsigned(out));
+                }
+                out_personal=out>=0;
             }
             if(out<0)out=fn<Open>(AudioOutOpen)(0xff,PortMain,0,256,48000,1);
-            note("relay: output port=%s (type=%d, rate=48000)",out_personal?"PERSONAL":"MAIN",out_personal?PortPersonal:PortMain);
+            note("relay: output port=%s (type=%d, rate=48000, asked=%s)",port_name(out_port),out_port,port_name(want));
             note("RELAY AudioOut open rc=0x%x",unsigned(out));
             if(!report()||out<0)return false;
         }
@@ -79,7 +94,8 @@ struct RelayWorker {
         auto& r=*static_cast<RelayWorker*>(context);
         if(type=='C'){
             if(n)return 0;
-            r.wanted=flags&3;r.personal=(flags&4)!=0;note("RELAY C play=%u mic=%u personal=%u",flags&1,(flags>>1)&1,(flags>>2)&1);
+            r.wanted=flags&3;r.personal=(flags&4)!=0;r.padspk=(flags&12)==12;
+            note("RELAY C play=%u mic=%u personal=%u padspk=%u",flags&1,(flags>>1)&1,(flags>>2)&1,unsigned(r.padspk));
             if(!(r.wanted&1))r.audio.clear();
         }else if(type=='P'){
             if(n&3)return 0;
@@ -158,7 +174,7 @@ struct RelayWorker {
                 hook_diag::report(note); // relay thread only; hooks never log diagnostics
                 grains=underruns=primes=mic_grains=mic_errors=0;last_log=now_ms();
             }
-            if(!ok){close_audio();close(fd);fd=-1;wanted=0;personal=false;unavailable=false;tx_len=0;parser={};note("RELAY disconnected");
+            if(!ok){close_audio();close(fd);fd=-1;wanted=0;personal=false;padspk=false;unavailable=false;tx_len=0;parser={};note("RELAY disconnected");
                 for(unsigned i=0;i<50&&!stop.load();i++)usleep(20000);}
         }
         close_audio();if(fd>=0)close(fd);fd=-1;done.store(true,std::memory_order_release);
