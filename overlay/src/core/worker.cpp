@@ -4,6 +4,7 @@
 #include "overlay_log.hpp"
 #include "hook.hpp"
 #include "hook_diagnostics.hpp"
+#include "focus_route.hpp"
 #include "../app/overlay_ui.hpp"
 #include "../app/overlay_buttons.hpp"
 #include "../app/overlay_app.cpp"
@@ -575,27 +576,96 @@ void give_focus_managed(){
         managed_focus_held=false;}
     note("RELEASE managed input_suspended=%d",int(input_suspended));
 }
+// ---- Route selection with verification (focus_route.hpp) --------------------------------------
+// The LayerManager / SuspendInputEvents technique above is Booskazed's (ps5-discord, community
+// branch, overlay/src/core/worker.cpp take_focus_managed / give_focus_managed, published there
+// first; not ours). What is added here: the route is chosen at run time and judged by whether
+// the panel actually receives presses, because on 13.60 sceLncUtilSetControllerFocus answers 0
+// and changes nothing. LayerManager first when it resolved; LncUtil first instead with bit 2 of
+// focus-mode.bin (4); whichever fails its call, or shows no new press within 2.5 s, gets the
+// other ADDED (both = the behaviour before this change). Every step is in overlay.log as
+// "FOCUS ..." lines: route, return values, LayerManager's own record, presses observed.
+focus::Router focus_router;                    // UI thread only
+std::atomic<std::uint64_t> focus_edges{0};     // pad hook: new presses while the panel holds
+std::atomic<std::uint32_t> focus_take_mask{0}; // buttons held when a route was taken (not presses)
+std::atomic<std::uint32_t> focus_prev_buttons{0};
+bool managed_route_available(){
+    return (focus_mode()&1)&&method_pfc_set_controller&&request.shell_app>0;}
+bool lnc_route_available(){return request.functions[SetControllerFocus]&&request.shell_app>0;}
+// Takes one route now and tells the router what the calls answered.
+void engage_route(focus::Route r,const char* why){
+    const std::uint64_t now=now_ms();
+    focus_take_mask.store(last_buttons.load(std::memory_order_relaxed),std::memory_order_relaxed);
+    bool ok=false;int state=-1;int rc=0;int recorded=-1;
+    if(r==focus::Route::managed){
+        take_focus_managed();
+        ok=managed_focus_held;rc=ok?0:-1; // the controller half; the input-event half is logged
+        // ShellUI's own record of who has the controller, logged only: it may update after this
+        // frame, and acting on it could credit the wrong route. Presses decide.
+        if(static_int(class_layer_manager,"s_lastControllerFocusedApplicationId",&recorded))
+            state=recorded==request.shell_app?1:0;
+    }else if(r==focus::Route::lnc){
+        rc=fn<int(*)(int)>(SetControllerFocus)(request.shell_app);ok=rc==0;
+    }
+    focus_router.taken(r,ok,-1,focus_edges.load(),now);
+    olog("FOCUS route=%s (%s) rc=%x call_ok=%d controller=%d input_suspended=%d layermanager_record=%x state=%d presses=%llu",
+        focus::route_name(r),why,unsigned(rc),int(ok),int(managed_focus_held),int(input_suspended),unsigned(recorded),state,
+        (unsigned long long)focus_edges.load());
+}
 void hold_game(){
-    if(holding.load()||!request.functions[SetControllerFocus])return;
+    if(holding.load()||(!request.functions[SetControllerFocus]&&!method_pfc_set_controller))return;
     int app=request.functions[RunningBigApp]?fn<int(*)()>(RunningBigApp)():-1;
     int impose=request.functions[SetImposeStatus]?fn<int(*)(int)>(SetImposeStatus)(1):-1;
-    int focus=request.shell_app>0?fn<int(*)(int)>(SetControllerFocus)(request.shell_app):-1;
-    note("HOLD game=%x shell=%x impose=%x focus=%x",app,unsigned(request.shell_app),impose,focus);
-    take_focus_managed();
+    const bool managed_ok=managed_route_available(),lnc_ok=lnc_route_available();
+    const bool lnc_first=(focus_mode()&4)!=0;
+    focus_router.hold(focus_edges.load());
+    const focus::Route first=focus_router.first(managed_ok,lnc_ok,lnc_first);
+    note("HOLD game=%x shell=%x impose=%x first=%s",app,unsigned(request.shell_app),impose,focus::route_name(first));
+    olog("FOCUS take game=%x shell=%x impose=%x managed_api=%d lnc_api=%d mode=%llu preferred=%s suspect_managed=%d suspect_lnc=%d -> %s",
+        app,unsigned(request.shell_app),impose,int(managed_ok),int(lnc_ok),(unsigned long long)focus_mode(),
+        focus::route_name(focus_router.preferred()),int(focus_router.suspect(focus::Route::managed)),
+        int(focus_router.suspect(focus::Route::lnc)),focus::route_name(first));
+    if(first!=focus::Route::none)engage_route(first,"first");
+    // ShellUI's own scenes (home menu): the input-event half rides along with LncUtil too.
+    if(first==focus::Route::lnc&&(focus_mode()&2)&&!input_suspended){
+        void* a=application_object();
+        if(a)input_suspended=invoke_logged("Application.SuspendInputEvents",method_app_suspend_input,a,nullptr);}
     log_focus_state("hold");
-    olog("FOCUS take game=%x lnc=%x managed_controller=%d input_suspended=%d",app,focus,int(managed_focus_held),int(input_suspended));
     game_app.store(app);last_input_ms.store(now_ms());holding.store(true);
+}
+// UI thread, every update while the panel holds: verification and fallback.
+void focus_route_tick(){
+    if(!holding.load())return;
+    const bool was_verified=focus_router.verified(),was_exhausted=focus_router.exhausted();
+    const focus::Route current=focus_router.current();
+    const focus::Route add=focus_router.tick(focus_edges.load(),now_ms(),managed_route_available(),lnc_route_available());
+    if(!was_verified&&focus_router.verified())
+        olog("FOCUS verified route=%s: the panel saw a press %llu ms after the take (presses=%llu)",
+            focus::route_name(current),(unsigned long long)focus_router.verified_after(),(unsigned long long)focus_edges.load());
+    if(add!=focus::Route::none){
+        olog("FOCUS fallback: %s %s -> adding %s",focus::route_name(current),
+            focus_router.failed_call()?"call failed or LayerManager's record disagrees":"returned OK but no press reached the panel in 2500 ms",
+            focus::route_name(add));
+        engage_route(add,"fallback");log_focus_state("fallback");}
+    if(!was_exhausted&&focus_router.exhausted()){
+        olog("FOCUS no route verified: layermanager engaged=%d lncutil engaged=%d presses=%llu pad_polls=%llu (the player may simply not have pressed)",
+            int(focus_router.engaged(focus::Route::managed)),int(focus_router.engaged(focus::Route::lnc)),
+            (unsigned long long)focus_edges.load(),(unsigned long long)pad_polls.load());
+        log_focus_state("exhausted");}
 }
 // ui: false only from the worker's own thread at teardown (the UI thread usually released first).
 void release_game(const char* why,bool ui=true){
     if(!holding.exchange(false))return;
     int app=game_app.load();
-    int focus=app>0?fn<int(*)(int)>(SetControllerFocus)(app):-1;
+    int focus=app>0&&request.functions[SetControllerFocus]?fn<int(*)(int)>(SetControllerFocus)(app):-1;
     int impose=request.functions[SetImposeStatus]?fn<int(*)(int)>(SetImposeStatus)(0):-1;
     note("RELEASE (%s) game=%x focus=%x impose=%x",why,app,focus,impose);
     give_focus_managed();
     log_focus_state("release",ui);
-    olog("FOCUS give (%s) game=%x lnc=%x input_suspended=%d",why,app,focus,int(input_suspended));
+    olog("FOCUS give (%s) game=%x lnc=%x input_suspended=%d routes=%s%s verified=%d presses=%llu",why,app,focus,
+        int(input_suspended),focus_router.engaged(focus::Route::managed)?"layermanager ":"",
+        focus_router.engaged(focus::Route::lnc)?"lncutil":"",int(focus_router.verified()),(unsigned long long)focus_edges.load());
+    focus_router.released();
 }
 // Closing the panel with a button still held (the press that closed it) would hand that button to
 // the game or menu the moment the controller goes back: the release waits until no button is held
@@ -921,6 +991,7 @@ void update_hook(Object* instance){
     if(release_pending.load(std::memory_order_acquire)&&
        (!last_buttons.load(std::memory_order_relaxed)||now_ms()-release_pending_since.load(std::memory_order_relaxed)>release_wait_ms)){
         release_pending.store(false);if(!capture.load())release_game("closed");}
+    focus_route_tick();
     if(widgets_created.load(std::memory_order_acquire)<=0){
         if(tick>=create_delay_ticks&&create_attempts.load(std::memory_order_relaxed)<create_attempt_limit){
             hook_diag::stage(hook_diag::upd,8); // widget creation
@@ -1028,6 +1099,12 @@ PadData pad_hook(int device){
     // Intercepted is PSM metadata, not a held physical button.
     std::uint32_t buttons=data.buttons&0x7fffffffu;
     last_buttons.store(buttons,std::memory_order_relaxed);
+    // Focus verification (focus_route.hpp): a new press while the panel holds the controller. The
+    // buttons held at the take (the opening press) leave the mask as they are let go.
+    {const std::uint32_t prev=focus_prev_buttons.exchange(buttons,std::memory_order_relaxed);
+     const std::uint32_t mask=focus_take_mask.fetch_and(buttons,std::memory_order_relaxed);
+     if(holding.load(std::memory_order_relaxed)&&focus::press_edges(buttons,prev,mask))
+         focus_edges.fetch_add(1,std::memory_order_relaxed);}
     const int d=pad_slot(device);
     held_by_pad[d].store(buttons,std::memory_order_relaxed);held_at[d].store(now_ms(),std::memory_order_relaxed);
     hook_diag::stage(hook_diag::pad,4); // opening gesture
