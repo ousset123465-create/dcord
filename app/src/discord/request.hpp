@@ -4,7 +4,10 @@
 
 #pragma once
 
+#include <cstdint>
+#include <memory>
 #include <string>
+#include <vector>
 
 namespace discord
 {
@@ -42,6 +45,10 @@ struct Request
         video_watch,  // the call view shows user_id's camera (sent every frame while it does; "" stops)
         add_friend,   // send user_id a friend request
         focus_guild,  // the server now on screen (guild_id, "" for Home): its voice members are resolved first
+        voice_note_start,  // L2 went down in a chat: start recording a voice message (the mic, main.cpp)
+        voice_note_cancel, // the recording is dropped (Circle, too short)
+        voice_note_send,   // L2 let go: send the recording (pcm, filled in by main.cpp) to channel_id
+        voice_note_play,   // play (or stop, when it is the one playing) the voice message at content (its URL)
         set_pref,     // a console-side setting (Prefs): content = its key, value
         sign_out,     // end the session with Discord and forget it on the console
         quit,         // stop the core (no alerts or calls) and close the app
@@ -69,6 +76,7 @@ struct Request
     std::string sticker_name;
     int sticker_format = 1;
     int value = 0;        // set_pref
+    std::shared_ptr<const std::vector<std::int16_t>> pcm; // voice_note_send: mono S16 48 kHz
 };
 
 } // namespace discord

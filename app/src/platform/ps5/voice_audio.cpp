@@ -179,7 +179,7 @@ void VoiceAudio::mic_run()
     std::int16_t grain[kGrainFrames];
     while (!stop_.load(std::memory_order_relaxed))
     {
-        if (!want_mic_.load(std::memory_order_relaxed))
+        if (!want_mic_.load(std::memory_order_relaxed) && !recording_.load(std::memory_order_relaxed))
         {
             if (handle >= 0)
             {
@@ -228,7 +228,14 @@ void VoiceAudio::mic_run()
             sum_sq += static_cast<double>(s) * s;
         const float rms = static_cast<float>(std::sqrt(sum_sq / kGrainFrames));
         level_.store(std::fmin(1.0f, rms / kLevelFullScale), std::memory_order_relaxed);
-        mic_ring_.push(grain, kGrainFrames);
+        if (recording_.load(std::memory_order_relaxed))
+        {
+            std::lock_guard<std::mutex> lock(record_mutex_);
+            if (record_.size() + kGrainFrames <= kRecordMax)
+                record_.insert(record_.end(), grain, grain + kGrainFrames);
+        }
+        if (want_mic_.load(std::memory_order_relaxed)) // only the call's mic goes to the call
+            mic_ring_.push(grain, kGrainFrames);
     }
     if (handle >= 0)
         mic_api().close(handle);

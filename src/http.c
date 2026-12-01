@@ -14,7 +14,8 @@
 
 // Sends head (and body) over a fresh TLS connection to host and reads the
 // whole reply (HTTP/1.0: no chunking, ends at close).
-static http_response exchange(const char *host, const char *head, size_t head_len, const char *body)
+static http_response exchange(const char *host, const char *head, size_t head_len, const char *body,
+                              size_t body_len)
 {
     http_response res = {.status = -1};
     tls_conn c;
@@ -22,7 +23,7 @@ static http_response exchange(const char *host, const char *head, size_t head_le
         tls_close(&c);
         return res;
     }
-    if (tls_write_all(&c, head, head_len) != 0 || (body && tls_write_all(&c, body, strlen(body)) != 0)) {
+    if (tls_write_all(&c, head, head_len) != 0 || (body && tls_write_all(&c, body, body_len) != 0)) {
         tls_close(&c);
         return res;
     }
@@ -90,7 +91,7 @@ http_response http_request(const char *method, const char *path, const char *jso
     free(props);
     if (n <= 0 || (size_t)n >= sizeof head)
         return (http_response){.status = -1};
-    return exchange(API_HOST, head, (size_t)n, json);
+    return exchange(API_HOST, head, (size_t)n, json, json ? strlen(json) : 0);
 }
 
 http_response http_get(const char *host, const char *path)
@@ -100,7 +101,18 @@ http_response http_get(const char *host, const char *path)
                      USER_AGENT);
     if (n <= 0 || (size_t)n >= sizeof head)
         return (http_response){.status = -1};
-    return exchange(host, head, (size_t)n, NULL);
+    return exchange(host, head, (size_t)n, NULL, 0);
+}
+
+http_response http_put(const char *host, const char *path, const char *content_type, const void *data, size_t len)
+{
+    char head[4096];
+    int n = snprintf(head, sizeof head,
+                     "PUT %s HTTP/1.0\r\nHost: %s\r\nUser-Agent: %s\r\nContent-Type: %s\r\nContent-Length: %zu\r\n\r\n",
+                     path, host, USER_AGENT, content_type, len);
+    if (n <= 0 || (size_t)n >= sizeof head)
+        return (http_response){.status = -1};
+    return exchange(host, head, (size_t)n, data ? (const char *)data : "", len);
 }
 
 int http_split_url(const char *url, char host[256], char path[3072])

@@ -679,6 +679,7 @@ static void push_event(const char *type, cJSON *d)
         copy(e, d, "mentions");
         copy(e, d, "referenced_message");
         copy(e, d, "type");
+        copy(e, d, "flags"); // 8192: a voice message (the app draws a player)
         copy(e, d, "sticker_items");
         if (cJSON_GetObjectItem(d, "notify")) { // MESSAGE_CREATE: worth a banner (message_created)
             copy(e, d, "notify");

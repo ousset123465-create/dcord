@@ -38,6 +38,7 @@
 #include "rp_pair.h"
 #include "stream.h"
 #include "browser_auth.h"
+#include "voice_note.h"
 #include "voice_video.h"
 #include "video_frame.h"
 
@@ -234,6 +235,171 @@ static void api_image(int c, const char *query)
         reply(c, "502 Bad Gateway", "text/plain", "fetch", 5);
     else
         reply(c, "200 OK", "application/octet-stream", res.body, res.body_len);
+    free(res.body);
+}
+
+// ---- voice messages (voice_note.h) ----
+// The app records on the console and sends the PCM here in pieces (a request is at most 16 KB:
+// handle()'s buffer), then asks for it to be sent: encoded to Ogg Opus, uploaded the way
+// Discord's clients do (POST attachments -> PUT the file -> POST the message with flag 8192).
+// One recording at a time; a new piece 0 starts over.
+static pthread_mutex_t note_lock = PTHREAD_MUTEX_INITIALIZER;
+static int16_t *note_pcm;
+static size_t note_n, note_cap;
+static char note_channel[32];
+
+// The body's length from Content-Length (the body may hold zero bytes, so no strlen).
+static size_t body_length(const char *req, const char *body)
+{
+    const char *cl = strstr(req, "Content-Length:");
+    return cl && cl < body ? strtoul(cl + 15, NULL, 10) : 0;
+}
+
+static void api_voice_note_chunk(int c, const char *query, const char *req, const char *body)
+{
+    char channel[32], seq[16];
+    const size_t len = body ? body_length(req, body) : 0;
+    if (query_get(query, "channel", channel, sizeof channel) != 0 || !is_id(channel) ||
+        query_get(query, "seq", seq, sizeof seq) != 0 || len % 2) {
+        reply(c, "400 Bad Request", "text/plain", "chunk", 5);
+        return;
+    }
+    pthread_mutex_lock(&note_lock);
+    if (strtol(seq, NULL, 10) == 0 || strcmp(channel, note_channel) != 0) { // a new recording
+        note_n = 0;
+        snprintf(note_channel, sizeof note_channel, "%s", channel);
+    }
+    const size_t add = len / 2, max = (size_t)VN_MAX_SECONDS * VN_RATE;
+    int ok = note_n + add <= max;
+    if (ok && note_n + add > note_cap) {
+        size_t cap = note_cap ? note_cap : VN_RATE * 8;
+        while (cap < note_n + add)
+            cap *= 2;
+        int16_t *p = realloc(note_pcm, cap * sizeof *p);
+        ok = p != NULL;
+        if (p) {
+            note_pcm = p;
+            note_cap = cap;
+        }
+    }
+    if (ok) {
+        memcpy(note_pcm + note_n, body, add * 2); // S16LE, as the console's mic gives it
+        note_n += add;
+    }
+    pthread_mutex_unlock(&note_lock);
+    if (ok)
+        reply(c, "200 OK", "application/json", "{\"ok\":true}", 11);
+    else
+        reply(c, "413 Payload Too Large", "text/plain", "too long", 8);
+}
+
+// {"channel", "nonce"?}: sends what was recorded for that channel. The answer is the final
+// message POST's, as /api/send answers ({"status", "body"}), or a 4xx/5xx with a reason.
+static void api_voice_note_send(int c, const char *body)
+{
+    cJSON *in = cJSON_Parse(body ? body : "");
+    const char *channel = cJSON_GetStringValue(cJSON_GetObjectItem(in, "channel"));
+    const char *nonce = cJSON_GetStringValue(cJSON_GetObjectItem(in, "nonce"));
+    char ch[24] = "", nc[24] = "";
+    if (channel && is_id(channel))
+        snprintf(ch, sizeof ch, "%s", channel);
+    if (nonce && is_id(nonce))
+        snprintf(nc, sizeof nc, "%s", nonce);
+    cJSON_Delete(in);
+    vn_file f;
+    pthread_mutex_lock(&note_lock);
+    const int have = ch[0] && strcmp(ch, note_channel) == 0 && note_n > 0;
+    const int enc = have ? vn_encode(note_pcm, note_n, &f) : -1;
+    note_n = 0;
+    note_channel[0] = 0;
+    pthread_mutex_unlock(&note_lock);
+    if (!have || enc != 0) {
+        reply(c, "400 Bad Request", "text/plain", have ? "encode" : "nothing recorded", have ? 6 : 16);
+        return;
+    }
+    LOG("voice note: %.1f s, %zu bytes for channel %s", f.duration_s, f.ogg_len, ch);
+    // 1. Where to put the file.
+    char path[96], json[512];
+    snprintf(path, sizeof path, "/channels/%s/attachments", ch);
+    snprintf(json, sizeof json,
+             "{\"files\":[{\"filename\":\"voice-message.ogg\",\"file_size\":%zu,\"id\":\"0\",\"is_clip\":false}]}",
+             f.ogg_len);
+    http_response r = rest("POST", path, json);
+    cJSON *a = r.status == 200 ? cJSON_Parse(r.body) : NULL;
+    cJSON *slot = cJSON_GetArrayItem(cJSON_GetObjectItem(a, "attachments"), 0);
+    const char *url = cJSON_GetStringValue(cJSON_GetObjectItem(slot, "upload_url"));
+    const char *uploaded = cJSON_GetStringValue(cJSON_GetObjectItem(slot, "upload_filename"));
+    char host[256], upath[3072];
+    // Only Discord's own upload storage: the file goes nowhere else.
+    const int host_ok = url && http_split_url(url, host, upath) == 0 &&
+                        (strcmp(host, "discord-attachments-uploads-prd.storage.googleapis.com") == 0 ||
+                         (strlen(host) > 23 && strcmp(host + strlen(host) - 23, ".storage.googleapis.com") == 0));
+    if (!host_ok || !uploaded) {
+        LOG("voice note: attachments answered %d", r.status);
+        free(r.body);
+        cJSON_Delete(a);
+        vn_free(&f);
+        reply(c, "502 Bad Gateway", "text/plain", "upload slot", 11);
+        return;
+    }
+    free(r.body);
+    // 2. The file itself.
+    http_response put = http_put(host, upath, "audio/ogg", f.ogg, f.ogg_len);
+    free(put.body);
+    if (put.status < 200 || put.status > 299) {
+        LOG("voice note: upload answered %d", put.status);
+        cJSON_Delete(a);
+        vn_free(&f);
+        reply(c, "502 Bad Gateway", "text/plain", "upload", 6);
+        return;
+    }
+    // 3. The message: no text, flag 8192 (IS_VOICE_MESSAGE), the attachment with its length and waveform.
+    cJSON *m = cJSON_CreateObject(), *atts = cJSON_AddArrayToObject(m, "attachments"), *att = cJSON_CreateObject();
+    cJSON_AddStringToObject(m, "content", "");
+    cJSON_AddNumberToObject(m, "flags", 8192);
+    cJSON_AddStringToObject(m, "channel_id", ch);
+    cJSON_AddNumberToObject(m, "type", 0);
+    cJSON_AddArrayToObject(m, "sticker_ids");
+    if (nc[0])
+        cJSON_AddStringToObject(m, "nonce", nc);
+    cJSON_AddStringToObject(att, "id", "0");
+    cJSON_AddStringToObject(att, "filename", "voice-message.ogg");
+    cJSON_AddStringToObject(att, "uploaded_filename", uploaded);
+    cJSON_AddNumberToObject(att, "duration_secs", f.duration_s);
+    cJSON_AddStringToObject(att, "waveform", f.waveform_b64);
+    cJSON_AddItemToArray(atts, att);
+    cJSON_Delete(a);
+    vn_free(&f);
+    char *out = cJSON_PrintUnformatted(m);
+    cJSON_Delete(m);
+    snprintf(path, sizeof path, "/channels/%s/messages", ch);
+    reply_rest(c, rest("POST", path, out));
+    free(out);
+}
+
+// ?url=: a received voice message (Discord's CDN only), decoded to mono S16LE 48 kHz PCM for the
+// app's player (the app has no Opus decoder of its own).
+static void api_voice_note_pcm(int c, const char *query)
+{
+    char url[1024], host[128];
+    if (query_get(query, "url", url, sizeof url) != 0) {
+        reply(c, "400 Bad Request", "text/plain", "url", 3);
+        return;
+    }
+    url_decode(url);
+    const char *path = image_target(url, host);
+    if (!path) {
+        reply(c, "403 Forbidden", "text/plain", "host", 4);
+        return;
+    }
+    http_response res = http_get(host, path);
+    int16_t *pcm = NULL;
+    size_t n = 0;
+    if (res.status != 200 || !res.body || vn_decode((const uint8_t *)res.body, res.body_len, &pcm, &n) != 0)
+        reply(c, "502 Bad Gateway", "text/plain", "decode", 6);
+    else
+        reply(c, "200 OK", "application/octet-stream", pcm, n * 2);
+    free(pcm);
     free(res.body);
 }
 
@@ -1073,6 +1239,13 @@ static void handle(int c, int local)
         api_messages(c, query);
     } else if (post && strcmp(path, "/api/send") == 0) {
         api_send(c, body);
+    } else if (post && strcmp(path, "/api/voice_note/chunk") == 0) {
+        api_voice_note_chunk(c, query, req, body);
+    } else if (post && strcmp(path, "/api/voice_note/send") == 0) {
+        if (signed_in(c))
+            api_voice_note_send(c, body);
+    } else if (get && strcmp(path, "/api/voice_note/pcm") == 0) {
+        api_voice_note_pcm(c, query);
     } else if (get && strcmp(path, "/api/mentions") == 0) {
         api_mentions(c);
     } else if (get && strcmp(path, "/api/image") == 0) {

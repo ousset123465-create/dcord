@@ -565,6 +565,39 @@ std::string readable(const std::string &content, const json &m, std::vector<Emoj
     return out;
 }
 
+// Standard base64 (Discord's voice message waveform), at most max bytes; "" or junk gives what decoded.
+std::vector<std::uint8_t> base64_bytes(const std::string &in, std::size_t max)
+{
+    std::vector<std::uint8_t> out;
+    unsigned value = 0;
+    int bits = 0;
+    for (const char c : in)
+    {
+        int v = c >= 'A' && c <= 'Z' ? c - 'A'
+                : c >= 'a' && c <= 'z' ? c - 'a' + 26
+                : c >= '0' && c <= '9' ? c - '0' + 52
+                : c == '+' || c == '-' ? 62
+                : c == '/' || c == '_' ? 63
+                                       : -1;
+        if (v < 0)
+        {
+            if (c == '=')
+                break;
+            continue;
+        }
+        value = (value << 6) | static_cast<unsigned>(v);
+        bits += 6;
+        if (bits >= 8)
+        {
+            bits -= 8;
+            out.push_back(static_cast<std::uint8_t>((value >> bits) & 0xff));
+            if (out.size() >= max)
+                break;
+        }
+    }
+    return out;
+}
+
 Message message_from(const json &m, const std::string &me_id)
 {
     Message out;
@@ -660,6 +693,16 @@ Message message_from(const json &m, const std::string &me_id)
                           size >= 1048576 ? size / 1048576 : size / 1024);
             att.size_text = sz;
             att.art = art_for(att.name, kSceneArt);
+            // A voice message: flag 8192 on the message, or an Ogg audio file with a length.
+            const double duration = num(a, "duration_secs", 0.0);
+            const bool voice_flag = (clamp_num<long long>(num(m, "flags", 0.0), 0) & 8192) != 0;
+            if (voice_flag || (text(a, "content_type").rfind("audio/ogg", 0) == 0 && duration > 0.0))
+            {
+                att.voice = true;
+                att.duration_s = std::isfinite(duration) ? std::clamp(duration, 0.0, 3600.0) : 0.0;
+                att.waveform = base64_bytes(text(a, "waveform"), 256);
+                att.url = text(a, "url"); // the Ogg itself (cdn.discordapp.com), not a proxy preview
+            }
             out.attachments.push_back(att);
         }
     if (m.contains("reactions") && m["reactions"].is_array())
@@ -1333,6 +1376,14 @@ void Client::want_image(const std::string &url)
     image_queue_.push_back(url);
 }
 
+
+std::vector<Client::Audio> Client::take_audio()
+{
+    std::lock_guard<std::mutex> lock(mutex_);
+    std::vector<Audio> out;
+    out.swap(audio_);
+    return out;
+}
 
 std::vector<Image> Client::take_images()
 {
@@ -2590,6 +2641,95 @@ void Client::handle(const Request &request)
         last_voice_ms_ = 0;
         break;
     }
+    case Request::Kind::video_watch: // taken by submit (watch_video), never queued
+    case Request::Kind::voice_note_start:  // the mic is the app's (main.cpp): nothing for the core
+    case Request::Kind::voice_note_cancel:
+        break;
+    case Request::Kind::voice_note_send: {
+        // The recording to the core in pieces (its requests hold 16 KB at most), then sent:
+        // the core encodes Ogg Opus and does Discord's three-step upload (web.c).
+        auto status = [&](const std::string &text) {
+            std::lock_guard<std::mutex> lock(mutex_);
+            snapshot_.note_status = text;
+            publish();
+        };
+        if (!request.pcm || request.pcm->empty())
+        {
+            status("Nothing was recorded. Check the controller's mic.");
+            break;
+        }
+        status("Sending voice message…");
+        const std::vector<std::int16_t> &pcm = *request.pcm;
+        constexpr std::size_t kPiece = 6000; // samples: 12000 bytes a request
+        bool ok = true;
+        for (std::size_t at = 0, seq = 0; ok && at < pcm.size(); at += kPiece, ++seq)
+        {
+            const std::size_t n = std::min(kPiece, pcm.size() - at);
+            const std::string body(reinterpret_cast<const char *>(pcm.data() + at), n * 2);
+            const Reply r = http(port_, "POST",
+                                 "/api/voice_note/chunk?channel=" + request.channel_id + "&seq=" + std::to_string(seq),
+                                 body);
+            ok = r.status == 200;
+            if (!ok)
+                hui::sys::log("[CLIENT] /api/voice_note/chunk answered %d", r.status);
+        }
+        const Reply reply = ok ? http(port_, "POST", "/api/voice_note/send",
+                                      json{{"channel", request.channel_id}}.dump(), kReplyMax, 60000)
+                               : Reply{};
+        const json r = json::parse(reply.body, nullptr, false);
+        const int discord = !r.is_discarded() && r.is_object() ? clamp_num(num(r, "status", 0.0), 0) : 0;
+        if (reply.status == 200 && discord >= 200 && discord < 300)
+            status("Voice message sent");
+        else
+        {
+            const std::string why = !r.is_discarded() && r.is_object() && r.contains("body") && r["body"].is_object()
+                                        ? text(r["body"], "message")
+                                        : std::string();
+            status("Voice message not sent" + (why.empty() ? std::string() : ": " + why));
+            hui::sys::log("[CLIENT] voice message: core %d, Discord %d", reply.status, discord);
+        }
+        chat_dirty_ = true;
+        break;
+    }
+    case Request::Kind::voice_note_play: {
+        std::string query;
+        for (const unsigned char c : request.content)
+        {
+            if (std::isalnum(c) || c == '-' || c == '_' || c == '.' || c == '~')
+                query += static_cast<char>(c);
+            else
+            {
+                char hex[4];
+                std::snprintf(hex, sizeof hex, "%%%02X", c);
+                query += hex;
+            }
+        }
+        Audio audio;
+        audio.url = request.content;
+        if (!request.on) // on: stop it instead
+        {
+            const Reply reply = http(port_, "GET", "/api/voice_note/pcm?url=" + query, {}, kChatMax, 30000);
+            if (reply.status == 200 && reply.body.size() >= 2)
+            {
+                audio.pcm.resize(reply.body.size() / 2);
+                std::memcpy(audio.pcm.data(), reply.body.data(), audio.pcm.size() * 2);
+            }
+            else
+                hui::sys::log("[CLIENT] /api/voice_note/pcm answered %d", reply.status);
+        }
+        std::lock_guard<std::mutex> lock(mutex_);
+        audio_.push_back(std::move(audio));
+        break;
+    }
+    case Request::Kind::focus_guild:
+        if (request.guild_id != focus_guild_)
+        {
+            focus_guild_ = request.guild_id;
+            focus_pending_ = !focus_guild_.empty();
+            members_.focus(focus_guild_, steady_ms());
+            last_chat_ms_ = 0; // ask now: its people resolve while the user looks
+        }
+        break;
     case Request::Kind::add_friend: {
         {
             std::lock_guard<std::mutex> lock(mutex_); // "Request sent" at once

@@ -18,6 +18,8 @@
 #include <atomic>
 #include <cstddef>
 #include <cstdint>
+#include <mutex>
+#include <vector>
 #include <pthread.h>
 
 namespace hui::ps5
@@ -45,6 +47,23 @@ class VoiceAudio
         want_link_.store(link, std::memory_order_relaxed);
         want_mic_.store(mic, std::memory_order_relaxed);
         want_playback_.store(playback, std::memory_order_relaxed);
+    }
+    // A voice message: the mic opens (in a call or not) and its PCM is kept, mono S16 48 kHz,
+    // up to kRecordMax samples, until stop_recording hands it over.
+    static constexpr std::size_t kRecordMax = 48000u * 120u;
+    void start_recording()
+    {
+        std::lock_guard<std::mutex> lock(record_mutex_);
+        record_.clear();
+        recording_.store(true, std::memory_order_relaxed);
+    }
+    std::vector<std::int16_t> stop_recording()
+    {
+        recording_.store(false, std::memory_order_relaxed);
+        std::lock_guard<std::mutex> lock(record_mutex_);
+        std::vector<std::int16_t> out;
+        out.swap(record_);
+        return out;
     }
     // Our mic level, 0..1 (RMS of the last grain, 0 while the mic is closed).
     float mic_level() const
@@ -107,6 +126,9 @@ class VoiceAudio
     std::atomic<bool> want_mic_{false};
     std::atomic<bool> want_playback_{false};
     std::atomic<float> level_{0.0f};
+    std::atomic<bool> recording_{false};
+    std::mutex record_mutex_;
+    std::vector<std::int16_t> record_; // under record_mutex_
     PcmRing mic_ring_;
     audio::StreamRing playback_{1u << 14};
     pthread_t mic_thread_{};

@@ -15,6 +15,9 @@ http_response http_request(const char *method, const char *path, const char *jso
 
 // GET https://host/path with no Discord headers (CDN images). Body may be binary.
 http_response http_get(const char *host, const char *path);
+// PUT len bytes of data (binary) to https://host/path with no Discord headers: a voice message's
+// file to the upload URL Discord handed out (POST /channels/{id}/attachments).
+http_response http_put(const char *host, const char *path, const char *content_type, const void *data, size_t len);
 // A whole HTTP/1.0 reply (len bytes, buf[len] == 0) into status and body; takes buf (freed
 // when it is not a reply: status -1, no header end).
 http_response http_parse_reply(char *buf, size_t len);

@@ -5,6 +5,7 @@
 // unrelated changes, friends by status with Discord's activity line, DMs latest first.
 #include "../app/src/discord/client.cpp"
 #include "../app/src/screens/hub_model.hpp"
+#include "../app/src/audio/voice_note_player.hpp"
 
 #include <cassert>
 #include <cstdio>
@@ -394,5 +395,43 @@ int main()
              "leave/move, m:ss and h:mm:ss passed");
     }
 
+    // ---- 4. received voice messages: parsed as such, with length and waveform; the player ----
+    {
+        json m = {{"id", flake(50)}, {"channel_id", "501"}, {"content", ""}, {"flags", 8192},
+                  {"author", {{"id", "2"}, {"username", "zed"}}},
+                  {"attachments", json::array({{{"filename", "voice-message.ogg"},
+                                                {"url", "https://cdn.discordapp.com/attachments/1/2/voice-message.ogg"},
+                                                {"proxy_url", "https://media.discordapp.net/attachments/1/2/voice-message.ogg"},
+                                                {"content_type", "audio/ogg"}, {"size", 4096},
+                                                {"duration_secs", 3.48}, {"waveform", "AP8A/w=="}}})}};
+        discord::Message msg = discord::message_from(m, "1");
+        assert(msg.attachments.size() == 1);
+        const discord::Attachment &a = msg.attachments[0];
+        assert(a.voice && !a.image && a.duration_s > 3.47 && a.duration_s < 3.49);
+        assert((a.waveform == std::vector<std::uint8_t>{0, 255, 0, 255}));
+        assert(a.url == "https://cdn.discordapp.com/attachments/1/2/voice-message.ogg"); // the file, not the proxy
+        // A live event without flags (older cores): an Ogg with a length still is one.
+        m.erase("flags");
+        assert(discord::message_from(m, "1").attachments[0].voice);
+        // A plain Ogg file without a length is a file.
+        m["attachments"][0].erase("duration_secs");
+        assert(!discord::message_from(m, "1").attachments[0].voice);
+        // The player: mono S16 into the stereo ring as it has room, then done.
+        hui::audio::StreamRing ring(1024);
+        hui::audio::VoiceNotePlayer player;
+        player.play("u", std::vector<std::int16_t>(1500, 16384));
+        assert(player.playing() == "u");
+        player.pump(ring);
+        assert(ring.available() == 1024 && player.playing() == "u"); // the rest waits for room
+        float out[2 * 1024];
+        ring.read(out, 1024);
+        assert(out[0] == 0.5f && out[1] == 0.5f);
+        player.pump(ring);
+        assert(ring.available() == 476 && player.playing().empty()); // all of it queued: done
+        player.play("v", {});
+        assert(player.playing().empty()); // nothing decoded: nothing plays
+        puts("voice messages: flag 8192 / audio/ogg + length parsed with duration and waveform, file URL kept, "
+             "player feeds the ring and finishes passed");
+    }
     return 0;
 }

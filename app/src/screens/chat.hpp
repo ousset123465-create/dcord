@@ -129,6 +129,9 @@ class Chat
     hui::tween::Spring scroll_; // pixels the list is pushed down (history above revealed)
     hui::tween::Spring menu_show_;
     bool voice_ = false; // see take_voice
+    // A voice message being recorded: L2 held in the chat (release sends, Circle drops it).
+    bool recording_ = false;
+    float record_s_ = 0.0f;
 };
 
 } // namespace screens

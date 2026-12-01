@@ -214,6 +214,11 @@ struct Attachment
     std::string size_text; // "1.8 MB"
     bool image = false;
     ArtIndex art = 0; // stand-in thumbnail while the image loads (and in samples)
+    // A voice message (message flag 8192, audio/ogg Opus): its length and Discord's waveform
+    // (up to 256 loudness samples 0..255, from the attachment's base64 "waveform").
+    bool voice = false;
+    double duration_s = 0.0;
+    std::vector<std::uint8_t> waveform;
 };
 
 
@@ -635,6 +640,10 @@ struct Snapshot
     std::map<std::string, std::vector<VoiceSeat>> seats; // by channel id: rooms and DM calls
     std::vector<Call> calls;
     int friends_online = 0;
+    // Voice messages: the last send's progress for the chat ("" none) and the message playing
+    // (its URL, set by the app from its player each frame, "" none).
+    std::string note_status;
+    std::string note_playing;
     // The camera being watched in the call view (discord/video_viewer.hpp), set by the app each
     // frame from the client's video thread: whose, the viewer's state, and the newest frame as a
     // texture (0 none yet).

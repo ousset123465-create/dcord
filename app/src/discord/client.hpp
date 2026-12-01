@@ -62,6 +62,30 @@ class Client
     // Queues a CDN image (avatar, icon) for download; take_images hands back the results.
     void want_image(const std::string &url);
     std::vector<Image> take_images();
+    // A voice message to play (Request::voice_note_play): mono S16 48 kHz PCM the core decoded;
+    // an empty pcm means stop. take_audio hands them over, oldest first.
+    struct Audio
+    {
+        std::string url;
+        std::vector<std::int16_t> pcm;
+    };
+    std::vector<Audio> take_audio();
+    // A watched camera's newest frame (GET /api/video_frame, src/video_frame.h), converted to
+    // RGBA on the client's video thread so the UI thread only uploads it.
+    struct VideoFrame
+    {
+        std::string user_id;
+        int width = 0, height = 0;
+        unsigned src_width = 0, src_height = 0;
+        std::uint64_t seq = 0;
+        std::vector<std::uint8_t> rgba;
+    };
+    // Request::video_watch lands here (submit): the call view asks every frame while it shows
+    // user_id's stream; "" (or no ask for VideoViewer::kKeepAliveMs) stops all fetching.
+    void watch_video(const std::string &user_id);
+    // The viewer's state and whose; the newest frame when one arrived since the last call.
+    VideoViewer::State video_state(std::string &user_id);
+    bool take_video_frame(VideoFrame &out);
     // The on-disk avatar cache (before start()): avatars and server icons fetched once are kept
     // there as PNGs named by user id + avatar hash, and the people last seen (id, name, avatar
     // URL) beside them, so a relaunch draws faces at once instead of blank placeholders.
@@ -122,6 +146,7 @@ class Client
     std::atomic<unsigned> account_{0}; // grows when the account's data is reset
     std::deque<std::string> image_queue_; // guarded by mutex_
     std::vector<Image> images_;           // guarded by mutex_
+    std::vector<Audio> audio_;            // guarded by mutex_
     std::atomic<long> events_next_{-1}; // -1: skip the backlog on first contact
     std::atomic<std::int64_t> last_chat_ms_{0}; // zeroed for a refresh now
     std::atomic<bool> chat_dirty_{false};        // an event changed the tree: refresh within a second

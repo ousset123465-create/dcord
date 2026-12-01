@@ -104,6 +104,7 @@ constexpr float kReactEmoji = 28.0f;
 
 enum class Act
 {
+    play, // a voice message: play it, or stop it
     view, // the message's pictures, full screen
     reply,
     react,
@@ -117,6 +118,17 @@ struct Action_
     ui::Button button;
     const char *label;
 };
+
+const discord::Attachment *voice_note(const discord::Message &m)
+{
+    for (const discord::Attachment &a : m.attachments)
+        if (a.voice)
+            return &a;
+    return nullptr;
+}
+
+constexpr float kNoteMaxSeconds = 120.0f; // a recording stops and sends itself here
+constexpr float kNoteMinSeconds = 0.5f;   // shorter: dropped as a slip of the finger
 
 bool has_image(const discord::Message &m)
 {
@@ -138,6 +150,8 @@ std::vector<Action_> actions_for(const discord::Message &m, bool mine)
         a.push_back({Act::remove, ui::Button::none, "Delete"});
         return a;
     }
+    if (voice_note(m))
+        a.push_back({Act::play, ui::Button::none, "Play voice message"});
     if (has_image(m))
         a.push_back({Act::view, ui::Button::none, "View image"});
     a.push_back({Act::reply, ui::Button::cross, "Reply"});
@@ -704,6 +718,19 @@ bool Chat::update(const discord::Snapshot &s, const hui::InputFrame &input, floa
             mode_ = Mode::browse;
             feedback.play(hui::audio::Cue::modal_close);
         }
+        else if (chosen(Act::play))
+        {
+            if (const discord::Attachment *note = voice_note(fm))
+            {
+                discord::Request r;
+                r.kind = discord::Request::Kind::voice_note_play;
+                r.content = note->url;
+                r.on = s.note_playing == note->url; // the one playing: stop it
+                requests.push_back(r);
+            }
+            mode_ = Mode::browse;
+            feedback.play(hui::audio::Cue::select);
+        }
         else if (chosen(Act::view))
         {
             mode_ = Mode::image;
@@ -939,6 +966,47 @@ bool Chat::update(const discord::Snapshot &s, const hui::InputFrame &input, floa
     // Browsing. Where nothing can be sent the message bar takes no focus: the newest message has it.
     if (focus_ < 0 && count > 0 && !can_send(s))
         focus_ = count - 1;
+    // L2 held: a voice message. Down starts the recording, up sends it, Circle drops it.
+    if (recording_)
+    {
+        record_s_ += dt;
+        auto stop = [&](discord::Request::Kind kind) {
+            discord::Request r;
+            r.kind = kind;
+            r.guild_id = guild_id_;
+            r.channel_id = channel_id_;
+            requests.push_back(r);
+            recording_ = false;
+        };
+        if (input.is_pressed(Action::back))
+        {
+            stop(discord::Request::Kind::voice_note_cancel);
+            feedback.play(hui::audio::Cue::modal_close);
+        }
+        else if (!input.is_held(Action::jump_prev) || record_s_ >= kNoteMaxSeconds)
+        {
+            const bool enough = record_s_ >= kNoteMinSeconds;
+            stop(enough ? discord::Request::Kind::voice_note_send : discord::Request::Kind::voice_note_cancel);
+            feedback.play(enough ? hui::audio::Cue::select : hui::audio::Cue::error);
+        }
+        return true;
+    }
+    if (input.is_pressed(Action::jump_prev)) // L2 down: record
+    {
+        if (!can_send(s))
+        {
+            feedback.play(hui::audio::Cue::error);
+            return true;
+        }
+        discord::Request r;
+        r.kind = discord::Request::Kind::voice_note_start;
+        r.channel_id = channel_id_;
+        requests.push_back(r);
+        recording_ = true;
+        record_s_ = 0.0f;
+        feedback.play(hui::audio::Cue::toggle);
+        return true;
+    }
     if (input.is_pressed(Action::west)) // Square: call the DM, or open the voice room you are in
         voice_ = true;
     if (input.is_pressed(Action::l3)) // emoji into the message bar, or a sticker sent
@@ -1272,6 +1340,43 @@ void Chat::draw_message(const discord::Snapshot &s, DrawList &list, const Row &r
     {
         const Rect card{text_x, y + 6.0f, 560.0f, kAttachH};
         list.rounded_rect(card, 16.0f, kRaisedHigh);
+        if (a.voice)
+        {
+            // A voice message: play (or stop) button, its waveform, its length.
+            const bool playing = !a.url.empty() && s.note_playing == a.url;
+            const float bx = card.x + 56.0f, by = card.cy();
+            list.circle(bx, by, 34.0f, kCoral);
+            if (playing)
+            {
+                list.rounded_rect({bx - 12.0f, by - 13.0f, 9.0f, 26.0f}, 2.0f, kOnCoral);
+                list.rounded_rect({bx + 3.0f, by - 13.0f, 9.0f, 26.0f}, 2.0f, kOnCoral);
+            }
+            else
+                for (int k = 0; k < 13; ++k) // a play triangle of bars
+                {
+                    const float t = static_cast<float>(k) / 12.0f;
+                    list.line(bx - 9.0f + t * 22.0f, by - 14.0f * (1.0f - t), bx - 9.0f + t * 22.0f,
+                              by + 14.0f * (1.0f - t), 2.2f, kOnCoral);
+                }
+            const float wx = card.x + 110.0f, ww = card.w - 220.0f;
+            const int bars = 40;
+            for (int k = 0; k < bars; ++k)
+            {
+                int v = 60;
+                if (!a.waveform.empty())
+                    v = a.waveform[static_cast<std::size_t>(k) * a.waveform.size() / bars];
+                const float h = 6.0f + 50.0f * static_cast<float>(v) / 255.0f;
+                list.rounded_rect({wx + static_cast<float>(k) * ww / bars, by - h * 0.5f, ww / bars - 4.0f, h}, 2.0f,
+                                  playing ? kCoral : kDim);
+            }
+            char len[16];
+            const int secs = static_cast<int>(a.duration_s + 0.5);
+            std::snprintf(len, sizeof len, "%d:%02d", secs / 60, secs % 60);
+            ui::text(list, ink_.fonts.semibold, len, card.x + card.w - 24.0f, by + 9.0f, 24.0f, kText,
+                     gfx::Align::right);
+            y += kAttachH + 10.0f;
+            continue;
+        }
         if (a.image)
             scene(list, ink_, a.art, {card.x + 10.0f, card.y + 10.0f, 220.0f, card.h - 20.0f}, 10.0f, a.url);
         else
@@ -1603,6 +1708,8 @@ void Chat::draw(const discord::Snapshot &s, DrawList &list) const
     {
         if (can_send(s))
             hints[count++] = {ui::Button::left_stick, "Emoji"};
+        if (can_send(s) && count < 6)
+            hints[count++] = {ui::Button::l2, "Hold: voice message"};
         if (!dm())
             hints[count++] = {ui::Button::options, "Channels"};
         if (dm())
@@ -1626,6 +1733,24 @@ void Chat::draw(const discord::Snapshot &s, DrawList &list) const
     }
     if (mode_ == Mode::image)
         draw_image(s, list);
+    // Recording a voice message, or how the last one went.
+    if (recording_ || !s.note_status.empty())
+    {
+        char line[96];
+        if (recording_)
+        {
+            const int secs = static_cast<int>(record_s_);
+            std::snprintf(line, sizeof line, "Recording %d:%02d · let go of L2 to send, Circle to cancel", secs / 60,
+                          secs % 60);
+        }
+        const std::string text = recording_ ? std::string(line) : s.note_status;
+        const float w = ink_.fonts.semibold.measure(text, 24.0f) + 80.0f;
+        const Rect pill{960.0f - w * 0.5f, 880.0f, w, 56.0f};
+        list.shadow(pill, 28.0f, 24.0f, Color::rgb(0, 0.45f));
+        list.rounded_rect(pill, 28.0f, kRaised);
+        list.circle(pill.x + 32.0f, pill.cy(), 10.0f, recording_ ? kDnd : kOnline);
+        ui::text(list, ink_.fonts.semibold, text, pill.x + 56.0f, pill.cy() + 8.0f, 24.0f, kText);
+    }
     if (mode_ == Mode::profile)
         if (const discord::User *u = dm_person(s))
         {

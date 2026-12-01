@@ -11,6 +11,7 @@
 #include "audio/cues.hpp"
 #include "audio/mixer.hpp"
 #include "audio/music.hpp"
+#include "audio/voice_note_player.hpp"
 #include "core/frame_stats.hpp"
 #include "core/input.hpp"
 #include "core/save_file.hpp"
@@ -397,6 +398,13 @@ int main()
     ps5::VoiceAudio voice_audio;
     voice_audio.start(pad.user());
     mixer.attach_voice(&voice_audio.playback());
+    // Voice messages: the mic records here (voice_audio), the client uploads, and a received one
+    // plays on the mixer's second stream deck (the first is the music), attached before the
+    // audio thread starts.
+    audio::StreamRing note_ring{1u << 15};
+    audio::VoiceNotePlayer note_player;
+    mixer.attach_stream(1, &note_ring);
+    mixer.set_stream_gain(1, 1.0f, 0.0f);
     ps5::AudioOut audio_out;
     audio_out.start(mixer);
     audio::SoundBank sounds;
@@ -405,7 +413,25 @@ int main()
     for (const std::string &error : bank.errors)
         sys::log("[HUI] sound rejected %s", error.c_str());
 
-    const std::function<void(const discord::Request &)> submit = [&client](const discord::Request &r) {
+    const std::function<void(const discord::Request &)> submit = [&client, &voice_audio](const discord::Request &r) {
+        if (r.kind == discord::Request::Kind::voice_note_start)
+        {
+            voice_audio.start_recording();
+            return;
+        }
+        if (r.kind == discord::Request::Kind::voice_note_cancel)
+        {
+            voice_audio.stop_recording();
+            return;
+        }
+        if (r.kind == discord::Request::Kind::voice_note_send)
+        {
+            discord::Request send = r;
+            send.pcm = std::make_shared<const std::vector<std::int16_t>>(voice_audio.stop_recording());
+            sys::log("[HUI] voice message recorded: %zu samples", send.pcm->size());
+            client.submit(send);
+            return;
+        }
         client.submit(r);
     };
     app::Shell shell(fonts, snapshot, art, submit, kDataRoot, renderer.glass_texture());
@@ -573,6 +599,15 @@ int main()
             voice_audio.set_wanted(linked, linked && hearing && !snapshot.voice.muted && !snapshot.voice.system_mute, linked && hearing);
             snapshot.voice.mic_level = voice_audio.mic_level();
         }
+        for (discord::Client::Audio &a : client.take_audio())
+        {
+            if (a.pcm.empty() || a.url == note_player.playing())
+                note_player.stop();
+            else
+                note_player.play(std::move(a.url), std::move(a.pcm));
+        }
+        note_player.pump(note_ring);
+        snapshot.note_playing = note_player.playing();
         {
             std::string watched;
             const discord::VideoViewer::State vs = client.video_state(watched);
