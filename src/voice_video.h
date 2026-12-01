@@ -70,6 +70,32 @@ typedef vdec_ring_info vau_video_frame_info;
 int vau_video_latest_frame(const char *user_id, uint64_t after_seq, uint8_t *nv12, size_t cap,
                            vau_video_frame_info *info);
 
+// ---- video_mode, the quality ladder and the app's views (video_policy.h) -------------------
+// The mode the video path obeys (prefs video_mode, refreshed by the voice thread): Off makes
+// rx() drop video datagrams and the video thread close every decoder at once.
+void vau_video_set_mode(int mode);
+// The mode in effect: VMODE_OFF also while the app is not on screen (vfocus below).
+int vau_video_mode(void);
+// The app's focus heartbeat (POST /api/video_focus, and every GET /api/video_frame as focused).
+// No focused beat for VFOCUS_TIMEOUT_MS, or a beat saying not focused: every decoder closes and
+// rx drops video until the next focused beat. Audio is not affected.
+void vau_video_focus_beat(int focused);
+// The app's view of a user, from GET /api/video_frame: role VROLE_THUMB or VROLE_FULL, and the
+// app's cumulative frames shown and frames dropped as stale for that user. Any thread.
+void vau_video_note_view(const char *user_id, int role, unsigned consumed, unsigned stale);
+typedef struct {
+    int tier;               // the current tier (video_policy.h vq_tier_table)
+    unsigned changes;       // tier changes since the decoder opened
+    int role;               // VROLE_THUMB or VROLE_FULL (who is looking now)
+    int single_layer;       // the sender maps one SSRC: tiers scale the transport only
+    unsigned max_w, max_h;  // what GET /api/video_frame sends at this tier
+    unsigned interval_ms;   // and how often
+} vau_video_quality;
+// 1 when the user has a decoder and so a ladder; else 0 (q untouched).
+int vau_video_get_quality(const char *user_id, vau_video_quality *q);
+// Grows whenever a tier, a role or a decoder changes: the voice thread then re-sends op 15.
+unsigned vau_video_quality_gen(void);
+
 // ---- the decrypt step, pure (tests/dave_video.c) ---------------------------------------
 // Per-SSRC state, owned by the video thread.
 typedef struct {

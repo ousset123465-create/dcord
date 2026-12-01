@@ -94,12 +94,17 @@ char *voice_json_select_udp_video(const char *address, uint16_t port, const char
 char *voice_json_video_off(uint32_t audio_ssrc);
 // Op 15 MEDIA_SINK_WANTS {"any": quality}: 0..100, 0 disables every stream.
 char *voice_json_sink_wants_any(int quality);
+// Op 15 with per-SSRC wants {"any": any, "<ssrc>": quality, ...} (quality 0..100; 0 stops that
+// SSRC). HYPOTHESIS (not checked against Discord's SFU here): it forwards the simulcast layer
+// whose quality best matches, as Discord's own clients ask for one layer per user this way.
+char *voice_json_sink_wants(int any, const uint32_t *ssrcs, const int *quality, int n);
 
 // Op 12 from the server: one user's video SSRCs. video_ssrc 0 means the camera is off.
 #define VOICE_VIDEO_STREAMS 4
 typedef struct {
     uint32_t ssrc, rtx_ssrc;
     char rid[8];
+    char type[8]; // "video", "screen", or "" when absent
     int quality; // -1 when absent
     int active;  // 1, 0, or -1 when absent
 } voice_video_stream;

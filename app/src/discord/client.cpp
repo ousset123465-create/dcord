@@ -1467,6 +1467,11 @@ void Client::fetch_images()
 void Client::watch_video(const std::string &user_id)
 {
     std::lock_guard<std::mutex> lock(video_mutex_);
+    if (!g_front && !user_id.empty()) // no watching in the background: remembered for the return
+    {
+        vfocus_app_leave(&focus_app_, user_id.c_str());
+        return;
+    }
     const VideoViewer::State before = viewer_.state();
     const std::string was = viewer_.user();
     viewer_.watch(user_id, steady_ms());
@@ -1490,43 +1495,186 @@ bool Client::take_video_frame(VideoFrame &out)
         return false;
     std::swap(out, video_frame_); // out's old buffer comes back for the next frame
     video_fresh_ = false;
+    ++shown_[out.user_id].consumed;
     return true;
+}
+
+std::vector<Client::VideoFrame> Client::take_thumb_frames()
+{
+    std::vector<VideoFrame> out;
+    std::lock_guard<std::mutex> lock(video_mutex_);
+    for (auto &kv : thumb_frames_)
+    {
+        ++shown_[kv.first].consumed;
+        out.push_back(std::move(kv.second));
+    }
+    thumb_frames_.clear();
+    return out;
+}
+
+std::vector<std::string> Client::thumb_users()
+{
+    std::vector<std::string> out;
+    std::lock_guard<std::mutex> lock(video_mutex_);
+    for (const vthumb &t : thumbs_.t)
+        if (t.active)
+            out.emplace_back(t.user);
+    return out;
 }
 
 // Idle: asleep on the condition (no request at all). Watching: one GET at a time, paced by the
 // viewer; the body is checked (vframe_header_decode) and converted to RGBA here, off the UI
 // thread. A late answer for another watch, or an older seq, is dropped by the viewer.
+// Live tiles (src/video_policy.h vthumbs) share this thread: after the watched stream's request,
+// the earliest due tile is fetched (5 fps each, at most VTHUMB_MAX), so joining a call never waits
+// on them and each tile repaints as its own frame arrives. The call's cameras and video_mode are
+// read from the snapshot each pass; Off drops every tile at once and asks the core for nothing.
 void Client::run_video()
 {
     std::vector<std::uint8_t> rgba;
+    vthumbs_init(&thumbs_);
     while (!stop_)
     {
+        std::vector<std::string> cams;
+        int mode = VMODE_DEFAULT;
+        {
+            std::lock_guard<std::mutex> lock(mutex_);
+            mode = snapshot_.prefs.video_mode;
+            if (snapshot_.voice.state == VoiceState::connected)
+                cams.assign(snapshot_.voice.cameras.begin(), snapshot_.voice.cameras.end());
+        }
+        // App focus (src/video_policy.h vfocus): main.cpp's sceSystemServiceGetStatus check
+        // (g_front, every 30 frames) is the signal; nothing new is polled. Off screen: the viewer
+        // closes (its user remembered), every tile goes, no frame is asked for, and the core is
+        // told so it closes its decoders; a beat every 2 s keeps its 5 s timeout fed.
+        const bool front = g_front;
+        bool post = false;
+        {
+            std::lock_guard<std::mutex> lock(video_mutex_);
+            int changed = 0;
+            post = vfocus_app_update(&focus_app_, front, steady_ms(), &changed) != 0;
+            if (changed && !front)
+            {
+                vfocus_app_leave(&focus_app_, viewer_.user().c_str());
+                viewer_.stop();
+                video_fresh_ = false, video_frame_ = VideoFrame{};
+                hui::sys::log("[CLIENT] video focus: app left the screen, viewer closed (resume %s)",
+                              focus_app_.resume_user[0] ? focus_app_.resume_user : "-");
+            }
+            else if (changed && front)
+            {
+                std::vector<const char *> ids;
+                for (const std::string &c : cams)
+                    ids.push_back(c.c_str());
+                const char *again = vfocus_app_resume(&focus_app_, ids.data(), static_cast<int>(ids.size()));
+                if (again)
+                    viewer_.watch(again, steady_ms());
+                hui::sys::log("[CLIENT] video focus: app back on screen, viewer %s", again ? again : "not restored");
+            }
+        }
+        if (post)
+            http(port_, "POST", "/api/video_focus", front ? "{\"focused\":true}" : "{\"focused\":false}", 4096, 1000);
+        if (!front)
+            mode = VMODE_OFF; // tiles drop, nothing fetched
+        bool thumb = false;
+        vthumb_ticket tt{};
         VideoViewer::Ticket ticket;
         std::string user;
+        Shown shown;
         {
             std::unique_lock<std::mutex> lock(video_mutex_);
             if (stop_) // checked under the lock the destructor notifies under: no lost wake-up
                 break;
             const std::int64_t now = steady_ms();
             viewer_.tick(now);
-            if (viewer_.state() == VideoViewer::State::idle)
+            if (!front && viewer_.state() != VideoViewer::State::idle)
+                viewer_.stop();
+            std::vector<const char *> ids;
+            for (const std::string &c : cams)
+                ids.push_back(c.c_str());
+            vthumbs_sync(&thumbs_, mode, ids.data(), static_cast<int>(ids.size()), viewer_.user().c_str(), now);
+            for (auto it = thumb_frames_.begin(); it != thumb_frames_.end();) // tiles that went: frames go
             {
-                video_cv_.wait(lock); // watch_video or the destructor wakes it
-                continue;
+                bool active = false;
+                for (const vthumb &t : thumbs_.t)
+                    active |= t.active && it->first == t.user;
+                it = active ? std::next(it) : thumb_frames_.erase(it);
             }
-            if (!viewer_.due(now))
+            std::int64_t thumb_wait = -1;
+            const int slot = vthumbs_next(&thumbs_, now, &thumb_wait);
+            if (viewer_.state() != VideoViewer::State::idle && viewer_.due(now))
             {
-                const std::int64_t wait = std::clamp<std::int64_t>(viewer_.next_at() - now, 1, 100);
+                ticket = viewer_.begin(now);
+                user = viewer_.user();
+            }
+            else if (slot >= 0)
+            {
+                tt = vthumbs_begin(&thumbs_, slot);
+                user = thumbs_.t[slot].user;
+                thumb = true;
+            }
+            else
+            {
+                std::int64_t wait = 500; // no tile, nobody watched: look at the call again soon
+                if (viewer_.state() != VideoViewer::State::idle)
+                    wait = std::clamp<std::int64_t>(viewer_.next_at() - now, 1, 100);
+                if (thumb_wait >= 0)
+                    wait = std::min<std::int64_t>(wait, std::max<std::int64_t>(thumb_wait, 1));
                 video_cv_.wait_for(lock, std::chrono::milliseconds(wait));
                 continue;
             }
-            ticket = viewer_.begin(now);
-            user = viewer_.user();
+            shown = shown_[user];
+        }
+        const std::string counters =
+            "&consumed=" + std::to_string(shown.consumed) + "&stale=" + std::to_string(shown.stale);
+        if (thumb)
+        {
+            const Reply reply = http(port_, "GET",
+                                     "/api/video_frame?view=thumb&user=" + user + "&after=" + std::to_string(tt.after) +
+                                         "&max_w=" + std::to_string(vq_tier_table[0].w) +
+                                         "&max_h=" + std::to_string(vq_tier_table[0].h) + counters,
+                                     {}, VFRAME_HEADER + VFRAME_MAX_PAYLOAD + 4096, 2000);
+            int result = VTHUMB_FAILED;
+            vframe_header h{};
+            if (reply.status == 200)
+            {
+                const auto *body = reinterpret_cast<const std::uint8_t *>(reply.body.data());
+                if (vframe_header_decode(body, reply.body.size(), VFRAME_MAX_PAYLOAD, &h) == VFRAME_OK)
+                {
+                    rgba.resize(static_cast<std::size_t>(h.width) * h.height * 4);
+                    const std::uint8_t *y = body + VFRAME_HEADER;
+                    vframe_nv12_to_rgba(y, h.y_stride, y + static_cast<std::size_t>(h.y_stride) * h.height,
+                                        h.uv_stride, h.width, h.height, rgba.data());
+                    result = VTHUMB_FRAME;
+                }
+            }
+            else if (reply.status == 204)
+                result = VTHUMB_NONE;
+            else if (reply.status == 404)
+                result = VTHUMB_GONE;
+            else if (reply.status == 409)
+                result = VTHUMB_DISABLED;
+            std::lock_guard<std::mutex> lock(video_mutex_);
+            if (vthumbs_finish(&thumbs_, tt, result, h.seq, steady_ms()))
+            {
+                auto it = thumb_frames_.find(user);
+                if (it != thumb_frames_.end()) // the UI never took the last one: it went stale
+                    ++shown_[user].stale;
+                VideoFrame &f = thumb_frames_[user];
+                f.user_id = user;
+                f.width = static_cast<int>(h.width);
+                f.height = static_cast<int>(h.height);
+                f.src_width = h.src_width;
+                f.src_height = h.src_height;
+                f.seq = h.seq;
+                std::swap(f.rgba, rgba);
+            }
+            continue;
         }
         const Reply reply =
             http(port_, "GET",
-                 "/api/video_frame?user=" + user + "&after=" + std::to_string(ticket.after) + "&max_w=" +
-                     std::to_string(VFRAME_SEND_MAX_W) + "&max_h=" + std::to_string(VFRAME_SEND_MAX_H),
+                 "/api/video_frame?view=full&user=" + user + "&after=" + std::to_string(ticket.after) + "&max_w=" +
+                     std::to_string(VFRAME_SEND_MAX_W) + "&max_h=" + std::to_string(VFRAME_SEND_MAX_H) + counters,
                  {}, VFRAME_HEADER + VFRAME_MAX_PAYLOAD + 4096, 2000);
         VideoViewer::Result result = VideoViewer::Result::failed;
         vframe_header h{};
@@ -1558,6 +1706,8 @@ void Client::run_video()
         std::lock_guard<std::mutex> lock(video_mutex_);
         if (viewer_.finish(ticket, result, h.seq, steady_ms()))
         {
+            if (video_fresh_ && video_frame_.user_id == user) // replaced before the UI showed it
+                ++shown_[user].stale;
             video_frame_.user_id = user;
             video_frame_.width = static_cast<int>(h.width);
             video_frame_.height = static_cast<int>(h.height);
@@ -2029,6 +2179,7 @@ void Client::poll_voice()
             prefs.overlay_autoload = num(p, "overlay_autoload", 0.0) != 0.0;
             prefs.video_receive = clamp_num(num(p, "video_receive", 0.0), 0, 0, 1);
             prefs.video_decode = clamp_num(num(p, "video_decode", 0.0), 0, 0, 4);
+            prefs.video_mode = clamp_num(num(p, "video_mode", 1.0), 1, 0, 2);
             prefs.overlay_glance = clamp_num(num(p, "overlay_glance", 1.0), 1, 0, 2);
             prefs.overlay_pill_corner = clamp_num(num(p, "overlay_pill_corner", 1.0), 1, 0, 3);
             prefs.overlay_card_corner = clamp_num(num(p, "overlay_card_corner", 1.0), 1, 0, 3);

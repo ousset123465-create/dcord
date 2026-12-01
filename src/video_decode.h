@@ -22,7 +22,7 @@
 #include <stddef.h>
 #include <stdint.h>
 
-#define VDEC_MAX_DECODERS 2    // concurrent decoders (process-wide)
+#define VDEC_MAX_DECODERS 4    // concurrent decoders (process-wide): the 4 auto thumbnails (video_policy.h VTHUMB_MAX)
 #define VDEC_MAX_W 1920        // larger pictures are refused (memory bound)
 #define VDEC_MAX_H 1088
 #define VDEC_MAX_THREADS 4

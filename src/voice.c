@@ -21,6 +21,7 @@
 #include "bc_diag.h"
 #include "voice_proto.h"
 #include "voice_video.h"
+#include "video_policy.h"
 #include "prefs.h"
 #include "ws.h"
 
@@ -60,6 +61,10 @@ typedef struct {
     int readds;                 // op 31 re-add requests in a row
     int n_users;
     int video;                  // this connection negotiated video receive (prefs video_receive)
+    // Op 15 follows video_mode and the tiers (video_wants_tick): what was last sent.
+    int64_t wants_at;
+    unsigned wants_gen;
+    int wants_mode, wants_sent;
     char err[256];
 } vthread;
 
@@ -564,6 +569,7 @@ char *voice_state_json(void)
         cJSON_AddItemToArray(speaking, cJSON_CreateString(ids[i]));
     // Video receive (docs/VIDEO-RECEIVE-PLAN.md): who has a camera on, and what we reassemble.
     cJSON_AddBoolToObject(o, "video_receive", video_negotiated);
+    cJSON_AddNumberToObject(o, "video_mode", vmode_clamp(prefs_get("video_mode")));
     cJSON_AddStringToObject(o, "video_codec", video_codec);
     cJSON *video = cJSON_AddArrayToObject(o, "video");
     for (int i = 0; i < n_vpeers; i++) {
@@ -617,6 +623,22 @@ char *voice_state_json(void)
             cJSON_AddNumberToObject(v, "decode_height", c.height);
             cJSON_AddStringToObject(v, "decode_last_error", c.decode_error);
         }
+        // The quality ladder (video_policy.h): the user's runtime tier while decoded.
+        vau_video_quality q;
+        if (vau_video_get_quality(p->u.user_id, &q)) {
+            cJSON_AddNumberToObject(v, "quality_tier", q.tier);
+            cJSON_AddNumberToObject(v, "quality_changes", q.changes);
+            cJSON_AddStringToObject(v, "quality_role", q.role == VROLE_FULL ? "full" : "thumb");
+            cJSON_AddNumberToObject(v, "quality_w", q.max_w);
+            cJSON_AddNumberToObject(v, "quality_h", q.max_h);
+            cJSON_AddNumberToObject(v, "quality_fps", q.interval_ms ? 1000 / q.interval_ms : 0);
+            cJSON_AddBoolToObject(v, "single_layer", q.single_layer);
+        }
+        // A screen share over the voice connection (an active op 12 stream of type "screen").
+        int screen = 0;
+        for (int k = 0; p->has_op12 && k < p->u.n_streams; k++)
+            screen |= !strcmp(p->u.streams[k].type, "screen") && p->u.streams[k].active != 0;
+        cJSON_AddBoolToObject(v, "screen", screen);
         cJSON_AddItemToArray(video, v);
     }
     pthread_mutex_unlock(&lock);
@@ -1151,6 +1173,73 @@ static int on_text(vthread *t, const char *json)
     return r;
 }
 
+// Op 15 MEDIA_SINK_WANTS follows video_mode and each decoded user's tier (video_policy.h), re-sent
+// when either changes (checked every 250 ms). Off: {"any":0}, every stream stopped. Otherwise each
+// user with a camera is asked at their tier's quality (users not decoded yet: T0 while a decoder
+// slot is free, 0 beyond VDEC_MAX_DECODERS: the bandwidth cap), anyone not listed at T0.
+static int video_wants_tick(vthread *t, int64_t now)
+{
+    if (!t->video || now - t->wants_at < 250)
+        return 0;
+    t->wants_at = now;
+    pthread_mutex_lock(&lock);
+    const int up = att_owner == t; // the session description came (attach_audio): op 15 may go
+    pthread_mutex_unlock(&lock);
+    if (!up)
+        return 0;
+    vau_video_set_mode(vmode_clamp(prefs_get("video_mode")));
+    const int mode = vau_video_mode(); // Off also while the app is not on screen (vfocus)
+    const unsigned gen = vau_video_quality_gen();
+    if (t->wants_sent && mode == t->wants_mode && gen == t->wants_gen)
+        return 0;
+    enum { WANTS_MAX = 16 };
+    uint32_t ssrcs[WANTS_MAX];
+    int quality[WANTS_MAX], n = 0;
+    char line[400];
+    int at = snprintf(line, sizeof line, "video wants: mode %s", vmode_name(mode));
+    if (mode != VMODE_OFF) {
+        pthread_mutex_lock(&lock);
+        int decoding = 0;
+        vau_video_quality q;
+        for (int i = 0; i < n_vpeers; i++)
+            decoding += vpeers[i].has_op12 && vau_video_get_quality(vpeers[i].u.user_id, &q);
+        int free_slots = VDEC_MAX_DECODERS - decoding;
+        for (int i = 0; i < n_vpeers && n < WANTS_MAX; i++) {
+            const voice_video_user *u = &vpeers[i].u;
+            if (!vpeers[i].has_op12 || !voice_video_user_on(u))
+                continue;
+            const uint32_t ssrc = u->video_ssrc ? u->video_ssrc : u->n_streams ? u->streams[0].ssrc : 0;
+            if (!ssrc)
+                continue;
+            int tier = -1;
+            if (vau_video_get_quality(u->user_id, &q))
+                tier = q.tier;
+            else if (free_slots > 0)
+                tier = 0, free_slots--;
+            int qs[VOICE_VIDEO_STREAMS], act[VOICE_VIDEO_STREAMS], single = 1;
+            for (int k = 0; k < u->n_streams; k++)
+                qs[k] = u->streams[k].quality, act[k] = u->streams[k].active;
+            const int layer = tier >= 0 ? vq_pick_layer(qs, act, u->n_streams, tier, &single) : -1;
+            ssrcs[n] = ssrc;
+            quality[n] = tier >= 0 ? vq_tier_table[tier].quality : 0;
+            if (at > 0 && at < (int)sizeof line - 80)
+                at += snprintf(line + at, sizeof line - at, "; %s ssrc %u T%d q%d layer %s%s", u->user_id, ssrc, tier,
+                               quality[n], layer >= 0 ? u->streams[layer].rid : "-",
+                               single ? " (one layer offered: transport scaled)" : "");
+            n++;
+        }
+        pthread_mutex_unlock(&lock);
+    }
+    const int any = mode == VMODE_OFF ? 0 : vq_tier_table[0].quality;
+    LOG("%s; any %d", line, any);
+    if (send_json(t, voice_json_sink_wants(any, ssrcs, quality, n)) != 0)
+        return -1;
+    t->wants_sent = 1;
+    t->wants_mode = mode;
+    t->wants_gen = gen;
+    return 0;
+}
+
 // One voice websocket: identify or resume, then serve it until it ends.
 // Returns the close code, 0 when stopped, -1 for a dropped connection, -2 fatal.
 static int run_session(vthread *t)
@@ -1158,7 +1247,8 @@ static int run_session(vthread *t)
     // A fresh identify reads the switch (prefs video_receive, 0 turns video off without a
     // rebuild); a resume keeps what this connection negotiated.
     if (!t->ready)
-        t->video = prefs_get("video_receive") != 0;
+        t->video = prefs_get("video_receive") != 0; // derived from video_mode (prefs.c): Off negotiates none
+    t->wants_sent = 0; // a new connection: op 15 again
     char *first = t->ready
         ? voice_json_resume(t->server_id, t->session_id, t->token, t->seq_ack)
         : voice_json_identify_video(t->server_id, t->user_id, t->session_id, t->token,
@@ -1205,6 +1295,8 @@ static int run_session(vthread *t)
             t->ready = 0;
             return -1;
         }
+        if (video_wants_tick(t, now) != 0)
+            return -1;
         // Keep PR #10's 20 ms idle wait as fallback if the wake pipe is unavailable.
         int wait = vau_speaking_pending() ? 5 : 20;
         if (t->next_hb && t->next_hb - now < wait)

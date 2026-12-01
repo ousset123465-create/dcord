@@ -124,9 +124,8 @@ constexpr const char *kCorners[] = {"Top left", "Top right", "Bottom left", "Bot
 constexpr const char *kHold[] = {"0.3 s", "0.4 s", "0.5 s", "0.6 s", "0.7 s", "0.8 s", "0.9 s",
                                  "1.0 s", "1.1 s", "1.2 s", "1.3 s", "1.4 s", "1.5 s"};
 constexpr const char *kQuiet[] = {"Off", "22:00 – 07:00", "23:00 – 08:00", "00:00 – 08:00", "21:00 – 06:00"};
-// Prefs::video_decode (experimental): the core H.264-decodes received cameras and streams for the
-// call view's Watch stream; 0 off, n: n decode threads (src/prefs.c, src/video_decode.h).
-constexpr const char *kVideoDecode[] = {"Off", "1 thread", "2 threads", "3 threads", "4 threads"};
+// Prefs::video_mode, the one video switch (src/video_policy.h): the core derives the old pair.
+constexpr const char *kVideoMode[] = {"Off", "Thumbnails only", "Full"};
 
 template <int N>
 Row choice_row(const char *title, const char *desc, const char *key, const char *const (&options)[N], int level)
@@ -222,10 +221,10 @@ std::vector<Row> build_rows(int section, const discord::Snapshot &s, const hui::
                 choice_row("Discord audio", "Controller plays the call on its speaker or headphone jack; the game stays on the TV.",
                            "discord_audio_target", kAudioTarget, s.prefs.discord_audio_target),
                 toggle_row("Mute TV when using a headset", "", "mute_tv", s.prefs.mute_tv),
-                choice_row("Watch video (experimental)",
-                           "Experimental. Decodes cameras and streams in calls so Watch stream can show them. "
-                           "From the next call you join; more threads use more CPU.",
-                           "video_decode", kVideoDecode, s.prefs.video_decode)};
+                choice_row("Video feeds",
+                           "Off: no video at all. Thumbnails only: small live cameras in calls. Full: Watch stream "
+                           "sharpens up to 640×360. Video pauses while a game or another app is in front.",
+                           "video_mode", kVideoMode, s.prefs.video_mode)};
     }
     case 3: {
         std::vector<Row> rows = {

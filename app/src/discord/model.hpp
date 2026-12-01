@@ -492,6 +492,9 @@ struct Prefs
     bool overlay_autoload = false; // not loaded when Discord starts: reload the home screen by itself
     int video_receive = 0; // the core asks Discord for participants' video (src/prefs.c)
     int video_decode = 0;  // the core decodes it (0 off, 1..4 threads): the call view's Watch stream needs it
+    // The one video switch (src/video_policy.h): 0 Off, 1 Thumbnails only (default), 2 Full. The
+    // core derives video_receive / video_decode above from it.
+    int video_mode = 1;
 
     void set(const std::string &key, int value) // a set_pref request, applied here
     {
@@ -571,6 +574,12 @@ struct Prefs
             video_receive = value;
         else if (key == "video_decode")
             video_decode = value;
+        else if (key == "video_mode") // the core derives the old pair: mirror it until the next poll
+        {
+            video_mode = value;
+            video_receive = value > 0 ? 1 : 0;
+            video_decode = value > 0 ? (video_decode > 0 ? video_decode : (value == 2 ? 2 : 1)) : 0;
+        }
     }
 };
 

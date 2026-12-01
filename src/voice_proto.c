@@ -358,6 +358,20 @@ char *voice_json_sink_wants_any(int quality)
     return op_json(15, d);
 }
 
+char *voice_json_sink_wants(int any, const uint32_t *ssrcs, const int *quality, int n)
+{
+    cJSON *d = cJSON_CreateObject();
+    cJSON_AddNumberToObject(d, "any", any);
+    for (int i = 0; i < n; i++) {
+        if (!ssrcs[i])
+            continue;
+        char key[16];
+        snprintf(key, sizeof key, "%u", (unsigned)ssrcs[i]);
+        cJSON_AddNumberToObject(d, key, quality[i] < 0 ? 0 : quality[i] > 100 ? 100 : quality[i]);
+    }
+    return op_json(15, d);
+}
+
 static uint32_t ssrc_of(const cJSON *o, const char *key)
 {
     const cJSON *v = cJSON_GetObjectItemCaseSensitive(o, key);
@@ -388,6 +402,8 @@ int voice_op12_parse(const struct cJSON *d, voice_video_user *out)
         v->rtx_ssrc = ssrc_of(s, "rtx_ssrc");
         const char *rid = cJSON_GetStringValue(cJSON_GetObjectItemCaseSensitive(s, "rid"));
         snprintf(v->rid, sizeof v->rid, "%s", rid ? rid : "");
+        const char *type = cJSON_GetStringValue(cJSON_GetObjectItemCaseSensitive(s, "type"));
+        snprintf(v->type, sizeof v->type, "%s", type ? type : "");
         const cJSON *q = cJSON_GetObjectItemCaseSensitive(s, "quality");
         v->quality = cJSON_IsNumber(q) ? (int)q->valuedouble : -1;
         const cJSON *a = cJSON_GetObjectItemCaseSensitive(s, "active");

@@ -7,6 +7,7 @@
 #include <stdatomic.h>
 
 #include "log.h"
+#include "video_policy.h"
 
 typedef struct {
     const char *key;
@@ -67,6 +68,10 @@ static pref prefs[] = {
     // Phase 2a (video_decode.h): with video_receive on, H.264-decode received video in the core
     // (at most 2 users) into NV12 frame rings. 0 off (default), 1..4 = on with that many decode threads.
     {"video_decode", 0, 4, 0, 0},
+    // The one video switch (video_policy.h): 0 Off (no negotiation, no decode, no frames to the
+    // app), 1 Thumbnails only (default), 2 Full. video_receive and video_decode above are read
+    // DERIVED from it (effective_value); video_decode's stored 1..4 only picks the thread count.
+    {"video_mode", 0, 2, VMODE_DEFAULT, VMODE_DEFAULT},
 };
 #define COUNT ((int)(sizeof prefs / sizeof *prefs))
 
@@ -124,6 +129,12 @@ static int effective_value(const pref *p)
 {
     if (!strcmp(p->key, "golive_method") || !strcmp(p->key, "controller_audio")) return 0;
     if ((!strcmp(p->key, "speaker") || !strcmp(p->key, "microphone")) && p->value == 2) return 1;
+    // The old video switches follow video_mode (lock held: find is safe here).
+    if (!strcmp(p->key, "video_receive") || !strcmp(p->key, "video_decode")) {
+        const pref *mode = find("video_mode"), *threads = find("video_decode");
+        const vmode_flags f = vmode_derive(mode ? mode->value : VMODE_DEFAULT, threads ? threads->value : 0);
+        return p->key[6] == 'r' ? f.receive : f.decode_threads;
+    }
     return p->value;
 }
 
@@ -142,6 +153,19 @@ int prefs_set(const char *key, int value)
     if (!p || value < p->min || value > p->max)
         return -1;
     pthread_mutex_lock(&lock);
+    // An older app writing the old video keys moves video_mode with them (0 = Off, a nonzero
+    // value while Off = the default mode); video_decode keeps its value as the thread count.
+    if (!strcmp(key, "video_receive") || !strcmp(key, "video_decode")) {
+        pref *mode = find("video_mode");
+        const int was = mode->value;
+        mode->value = vmode_after_legacy_set(mode->value, value);
+        if (mode->value != was)
+            LOG("prefs: %s %d moves video_mode %s -> %s", key, value, vmode_name(was), vmode_name(mode->value));
+        if (key[6] == 'r')
+            value = p->value; // receive is derived: nothing of its own to store
+    }
+    if (!strcmp(key, "video_mode") && p->value != value)
+        LOG("prefs: video_mode %s -> %s", vmode_name(p->value), vmode_name(value));
     p->value = value;
     char tmp[240];
     snprintf(tmp, sizeof tmp, "%s.tmp", file);

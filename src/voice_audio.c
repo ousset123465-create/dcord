@@ -34,6 +34,8 @@
 #include "voice_proto.h"
 #include "voice_video.h"
 #include "video_decode.h"
+#include "video_policy.h"
+#include <stdatomic.h>
 #include "voice.h"
 
 #ifdef __PROSPERO__
@@ -1268,6 +1270,17 @@ static uint32_t vq_self_ssrc;
 static vmap_entry vmap[VMAP_MAX];
 static unsigned st_vq_in, st_vq_full;
 static int video_on; // mu: this connection negotiated video receive
+static _Atomic int video_mode_now = VMODE_DEFAULT; // video_policy.h; vau_video_set_mode (the voice thread)
+// App focus (video_policy.h vfocus): video runs only while the app says it is on screen.
+static _Atomic int video_focus_ok;     // 0 until the app's first focused beat
+static _Atomic int video_focus_bypass; // host tests (DCORD_VIDEO_DECODE_TEST / DCORD_VIDEO_FOCUS_BYPASS)
+static _Atomic int video_focus_event;  // the last transition, logged by the video thread
+static vfocus_core video_focus;        // vq_mu
+static int video_off_now(void)
+{
+    return atomic_load(&video_mode_now) == VMODE_OFF ||
+           (!atomic_load(&video_focus_ok) && !atomic_load(&video_focus_bypass));
+}
 static pthread_once_t video_once = PTHREAD_ONCE_INIT;
 static int video_thread_ok;
 
@@ -1299,6 +1312,10 @@ static int video_take(const uint8_t *pkt, size_t n)
     pthread_mutex_lock(&vq_mu);
     int is_rtx = 0;
     int video = pt == VRTP_PT_H264 || pt == VRTP_PT_H264_RTX || vmap_find(ssrc, &is_rtx);
+    if (video && video_off_now()) {
+        pthread_mutex_unlock(&vq_mu);
+        return 1; // video_mode Off or the app not on screen: off the audio path, dropped, no work
+    }
     if (video && vq) {
         if (vq_count == VQ_SLOTS) {
             st_vq_full++; // the video thread is behind: the newest goes, a PLI follows the gap
@@ -1498,8 +1515,206 @@ typedef struct {
     uint32_t ssrc;
     char user[VAU_ID];
     vdec_ring ring;
+    // The quality ladder (video_policy.h): written by the video thread under vq_mu, read by
+    // vau_video_get_quality (GET /api/voice, GET /api/video_frame, op 15) under vq_mu.
+    int ladder_on;
+    int role; // VROLE_THUMB / VROLE_FULL when the ladder last looked
+    vq_ladder ladder;
 } vdec_slot;
 static vdec_slot vslots[VDEC_MAX_DECODERS];
+
+// ---- video_mode, the app's views, the ladder (voice_video.h) ---------------------------------
+static _Atomic unsigned video_quality_gen;         // op 15 must follow
+#define VVIEW_MAX 8
+#define VVIEW_FULL_MS 1500 // a Watch-stream request this recent makes the user's role FULL
+static struct {
+    char user[VAU_ID];
+    int64_t full_ms;               // last FULL request, 0 none
+    unsigned consumed, stale;      // the app's cumulative counters for that user
+} vviews[VVIEW_MAX];               // vq_mu
+
+void vau_video_set_mode(int mode)
+{
+    mode = vmode_clamp(mode);
+    const int was = atomic_exchange(&video_mode_now, mode);
+    if (was != mode) {
+        LOG("video: mode %s -> %s%s", vmode_name(was), vmode_name(mode),
+            mode == VMODE_OFF ? " (rx drops video, decoders close, no frames to the app)" : "");
+        atomic_fetch_add(&video_quality_gen, 1);
+    }
+}
+int vau_video_mode(void) { return video_off_now() ? VMODE_OFF : atomic_load(&video_mode_now); }
+
+void vau_video_focus_beat(int focused)
+{
+    pthread_mutex_lock(&vq_mu);
+    const int ev = vfocus_core_beat(&video_focus, focused, now_ms());
+    atomic_store(&video_focus_ok, vfocus_core_allowed(&video_focus));
+    pthread_mutex_unlock(&vq_mu);
+    if (ev != VFOCUS_EV_NONE) {
+        atomic_store(&video_focus_event, ev); // the video thread closes or reopens, and logs it
+        atomic_fetch_add(&video_quality_gen, 1); // op 15 follows (any 0 / back to T0)
+    }
+}
+
+static void video_decoder_release(video_stream *s, const char *why);
+// Video thread, every pass: the heartbeat timeout, then the teardown or the restart. Off closes
+// every decoder now (not only skips drawing); back on asks each stream for a keyframe so the
+// decoders reopen at their start tier (T0 tiles, T1 watched) and the ladder climbs again.
+static void video_focus_tick(video_stream *vs, int nvs, int64_t now)
+{
+    pthread_mutex_lock(&vq_mu);
+    const int lost = vfocus_core_tick(&video_focus, now);
+    if (lost)
+        atomic_store(&video_focus_ok, 0);
+    pthread_mutex_unlock(&vq_mu);
+    if (lost) {
+        atomic_store(&video_focus_event, lost);
+        atomic_fetch_add(&video_quality_gen, 1);
+    }
+    const int ev = atomic_exchange(&video_focus_event, VFOCUS_EV_NONE);
+    if (atomic_load(&video_focus_bypass))
+        return;
+    if (video_off_now()) {
+        int closed = 0;
+        for (int i = 0; i < nvs; i++)
+            if (vs[i].used && vs[i].dec) {
+                video_decoder_release(&vs[i], "app not focused");
+                closed++;
+            }
+        if (ev == VFOCUS_EV_BACKGROUNDED)
+            LOG("video focus: app backgrounded, decoders closed (%d)", closed);
+        else if (ev == VFOCUS_EV_LOST)
+            LOG("video focus: heartbeat lost 5s, decoders closed (%d)", closed);
+        else if (closed)
+            LOG("video focus: video off, decoders closed (%d)", closed);
+    } else if (ev == VFOCUS_EV_RESUMED) {
+        for (int i = 0; i < nvs; i++)
+            if (vs[i].used)
+                vs[i].rx.want_pli = 1, vs[i].dec_refused = 0;
+        LOG("video focus: app resumed, restarting at T0");
+    }
+}
+unsigned vau_video_quality_gen(void) { return atomic_load(&video_quality_gen); }
+
+void vau_video_note_view(const char *user_id, int role, unsigned consumed, unsigned stale)
+{
+    if (!user_id || !*user_id)
+        return;
+    pthread_mutex_lock(&vq_mu);
+    int slot = -1, oldest = 0;
+    for (int i = 0; i < VVIEW_MAX; i++) {
+        if (!strcmp(vviews[i].user, user_id))
+            slot = i;
+        if (vviews[i].full_ms < vviews[oldest].full_ms)
+            oldest = i;
+    }
+    if (slot < 0) {
+        slot = oldest;
+        memset(&vviews[slot], 0, sizeof vviews[slot]);
+        snprintf(vviews[slot].user, sizeof vviews[slot].user, "%s", user_id);
+    }
+    if (role == VROLE_FULL)
+        vviews[slot].full_ms = now_ms();
+    vviews[slot].consumed = consumed;
+    vviews[slot].stale = stale;
+    pthread_mutex_unlock(&vq_mu);
+}
+
+// vq_mu held.
+static int vview_find(const char *user)
+{
+    for (int i = 0; i < VVIEW_MAX; i++)
+        if (vviews[i].user[0] && !strcmp(vviews[i].user, user))
+            return i;
+    return -1;
+}
+
+int vau_video_get_quality(const char *user_id, vau_video_quality *q)
+{
+    int found = 0;
+    pthread_mutex_lock(&vq_mu);
+    for (int i = 0; user_id && i < VDEC_MAX_DECODERS && !found; i++) {
+        const vdec_slot *v = &vslots[i];
+        if (!v->used || !v->ladder_on || strcmp(v->user, user_id))
+            continue;
+        found = 1;
+        q->tier = v->ladder.tier;
+        q->changes = v->ladder.changes;
+        q->role = v->role;
+        q->single_layer = v->ladder.single_layer;
+        vq_transport(v->ladder.tier, &q->max_w, &q->max_h, &q->interval_ms);
+    }
+    pthread_mutex_unlock(&vq_mu);
+    return found;
+}
+
+// Once a second on the video thread: one sample per decoded stream into its ladder; tier
+// changes are logged with their reason and metrics, and op 15 is asked to follow.
+static void video_ladder_tick(video_stream *vs, int nvs, int64_t now)
+{
+    const int mode = vau_video_mode();
+    for (int i = 0; i < nvs; i++) {
+        video_stream *s = &vs[i];
+        if (!s->used || !s->dec)
+            continue;
+        vdec_slot *v = &vslots[s->slot];
+        pthread_mutex_lock(&vq_mu);
+        const int w = vview_find(v->user);
+        const int role = w >= 0 && vviews[w].full_ms && now - vviews[w].full_ms <= VVIEW_FULL_MS ? VROLE_FULL : VROLE_THUMB;
+        const unsigned consumed = w >= 0 ? vviews[w].consumed : 0, stale = w >= 0 ? vviews[w].stale : 0;
+        int layers = 0;
+        for (int k = 0; k < VMAP_MAX; k++)
+            layers += vmap[k].ssrc && !strcmp(vmap[k].user, v->user);
+        vq_ladder l = v->ladder;
+        const int on = v->ladder_on, was_role = v->role;
+        pthread_mutex_unlock(&vq_mu);
+        const int cap = vmode_role_cap(mode, role);
+        if (cap < 0)
+            continue; // Off: video_decode_unit closes the decoder on its next unit
+        const int from = l.tier;
+        int moved = 0;
+        if (!on) {
+            vq_ladder_start(&l, vmode_start_tier(mode, role), cap);
+            LOG("video quality: ssrc %u user %s starts at T%d (%s, cap T%d, %d layer%s)", s->rx.ssrc, v->user, l.tier,
+                role == VROLE_FULL ? "watched" : "thumbnail", cap, layers, layers == 1 ? "" : "s");
+            moved = 1;
+        } else if (role != was_role) { // a tile became the watched stream, or back
+            vq_ladder_set_cap(&l, cap);
+            const int start = vmode_start_tier(mode, role);
+            if (role == VROLE_FULL && l.tier < start)
+                l.tier = start, l.changes++;
+            l.good_since = -1;
+            LOG("video quality: ssrc %u user %s T%d->T%d because role %s (cap T%d)", s->rx.ssrc, v->user, from, l.tier,
+                role == VROLE_FULL ? "watched" : "thumbnail", cap);
+            moved = 1;
+        } else if (vq_ladder_set_cap(&l, cap) < 0) {
+            LOG("video quality: ssrc %u T%d->T%d because video_mode %s caps it", s->rx.ssrc, from, l.tier,
+                vmode_name(mode));
+            moved = 1;
+        }
+        l.single_layer = layers <= 1;
+        vq_sample smp = {s->dv.decrypted,  s->dstat.errors, s->dropped_overload + v->ring.dropped,
+                         s->dstat.total_us, s->dstat.timed,  consumed,
+                         stale};
+        const int before = l.tier;
+        if (vq_ladder_step(&l, &smp, now) != 0) {
+            char line[240];
+            vq_ladder_describe(&l, s->rx.ssrc, before, line, sizeof line);
+            LOG("%s", line);
+            moved = 1;
+        }
+        pthread_mutex_lock(&vq_mu);
+        if (v->used && v->ssrc == s->rx.ssrc) {
+            v->ladder = l;
+            v->ladder_on = 1;
+            v->role = role;
+        }
+        pthread_mutex_unlock(&vq_mu);
+        if (moved)
+            atomic_fetch_add(&video_quality_gen, 1);
+    }
+}
 static vdump_dec video_ddump; // the decoded-frame dump (video thread only)
 #define VDEC_BACKLOG (VQ_SLOTS / 2) // queued datagrams that mean decode is behind: skip to a keyframe
 
@@ -1536,7 +1751,9 @@ static void video_decoder_release(video_stream *s, const char *why)
     v->used = 0;
     v->ssrc = 0;
     v->user[0] = 0;
+    v->ladder_on = 0; // the next decoder starts low again
     pthread_mutex_unlock(&vq_mu);
+    atomic_fetch_add(&video_quality_gen, 1);
     vdec_ring_reset(&v->ring, 0);
     LOG("video decode: ssrc %u decoder closed (%s): decoded %u (key %u) errors %u", s->rx.ssrc, why,
         s->dstat.decoded, s->dstat.keyframes_decoded, s->dstat.errors);
@@ -1545,17 +1762,15 @@ static void video_decoder_release(video_stream *s, const char *why)
 // A decoder for this stream. NULL, or a static reason it was refused.
 static const char *video_decoder_acquire(video_stream *s, const char *who, int threads)
 {
-    int slot = -1;
+    int used[VDEC_MAX_DECODERS];
+    const char *users[VDEC_MAX_DECODERS];
     pthread_mutex_lock(&vq_mu);
-    for (int i = 0; i < VDEC_MAX_DECODERS; i++) {
-        if (vslots[i].used && who[0] && strcmp(vslots[i].user, who) == 0) {
-            pthread_mutex_unlock(&vq_mu);
-            return "this user has a decoder already (another layer)";
-        }
-        if (!vslots[i].used && slot < 0)
-            slot = i;
-    }
+    for (int i = 0; i < VDEC_MAX_DECODERS; i++)
+        used[i] = vslots[i].used, users[i] = vslots[i].user;
+    const int slot = vslot_choose(used, users, VDEC_MAX_DECODERS, who); // video_policy.h (tested)
     pthread_mutex_unlock(&vq_mu);
+    if (slot == -2)
+        return "this user has a decoder already (another layer)";
     if (slot < 0)
         return "every decoder is in use (VDEC_MAX_DECODERS)";
     vdec *d = vdec_open(threads);
@@ -1593,6 +1808,11 @@ static void video_decode_unit(video_stream *s, const char *who, const vrtp_frame
     if (threads <= 0) { // off: exactly the Phase 1 path
         if (s->dec)
             video_decoder_release(s, "video_decode off");
+        return;
+    }
+    if (vau_video_mode() == VMODE_OFF) { // the app is not on screen (vfocus): nothing decoded
+        if (s->dec)
+            video_decoder_release(s, "app not focused");
         return;
     }
     if (!s->dec) {
@@ -1938,6 +2158,12 @@ static void *video_main(void *arg)
         if (now - st_at >= 5000)
             st_vq_in = st_vq_full = 0;
         pthread_mutex_unlock(&vq_mu);
+        video_focus_tick(vs, VRX_MAX, now);
+        static int64_t ladder_at;
+        if (now - ladder_at >= 1000) { // the quality ladder samples once a second
+            ladder_at = now;
+            video_ladder_tick(vs, VRX_MAX, now);
+        }
         if (now - st_at >= 5000) {
             if (in || full || st_open_fail || st_pli)
                 LOG("video rx: 5 s queued %u (queue full %u, open failed %u, bad %u, other pt %u, rtx unmapped %u), "
@@ -2007,6 +2233,8 @@ void vau_video_enable(int on)
 {
     if (on)
         pthread_once(&video_once, video_start);
+    const char *tb = getenv("DCORD_VIDEO_DECODE_TEST"), *fb = getenv("DCORD_VIDEO_FOCUS_BYPASS");
+    atomic_store(&video_focus_bypass, (tb && atoi(tb) > 0) || (fb && atoi(fb) > 0)); // host runs: no app
     pthread_mutex_lock(&mu);
     video_on = on && attached && video_thread_ok; // SO_RCVBUF: voice.c udp_open, before connect
     pthread_mutex_unlock(&mu);

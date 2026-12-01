@@ -110,6 +110,7 @@ constexpr const char* kCorners[]={"Top left","Top right","Bottom left","Bottom r
 constexpr const char* kPlaces[]={"Top right","Top left","Bottom right","Bottom left","Middle right","Middle left"};
 constexpr const char* kOpenModes[]={"Hold Options","Custom buttons"};
 constexpr const char* kOnOff[]={"Off","On"};
+constexpr const char* kVideoModes[]={"Off","Thumbnails only","Full"};
 constexpr const char* kServer[]={"Off","Follow Discord","All messages"};
 constexpr const char* kQuiet[]={"Off","22:00 \xe2\x80\x93 07:00","23:00 \xe2\x80\x93 08:00","00:00 \xe2\x80\x93 08:00","21:00 \xe2\x80\x93 06:00"};
 // Low latency: hands-free in calls (less delay, phone-quality sound).
@@ -141,20 +142,22 @@ constexpr Setting kSettings[]={
     {"Discord volume","discord_volume",0,100,nullptr,1,"%",5}, // the call's voices only (voice_audio.c play)
     // The app's Settings own this row (experimental, default off); the panel only reads it.
     {"Video in overlay (experimental)","overlay_video",0,1,kOnOff,0,nullptr},
+    // The one video switch (src/video_policy.h), the same row as the app's Settings > Voice.
+    {"Video feeds","video_mode",0,2,kVideoModes,0,nullptr},
 };
 constexpr int kSettingCount=int(sizeof kSettings/sizeof *kSettings);
 constexpr int kInput=-3,kOutput=-4; // dynamic call devices, sharing the choice widgets
 constexpr int kHeadset=-1;   // the headset row: the paired headsets and Disconnect
 constexpr int kBluetooth=-2; // Bluetooth on or off (the adapter)
 constexpr int kPillCorner=11,kCardCorner=12;
-constexpr int kHeadsetVolume=13,kOpenMode=14,kOpenCombo=15,kMuteChord=16,kDiscordVolume=17,kOverlayVideo=18,kSetButtons=-5;
+constexpr int kHeadsetVolume=13,kOpenMode=14,kOpenCombo=15,kMuteChord=16,kDiscordVolume=17,kOverlayVideo=18,kVideoMode=19,kSetButtons=-5;
 constexpr int kCallMode=10;  // Other headsets always use hands-free in calls.
 // The tabs and their rows (kSettings indexes).
 struct Tab { const char* name; float w; int rows[6]; int count; };
 constexpr Tab kTabs[]={
     // Discord volume took Headset volume's row here (six rows at most); that one went to Headset.
     {"Voice",76,{1,2,kDiscordVolume,kInput,kOutput,kMuteChord},6},
-    {"Go Live",92,{0},1},
+    {"Go Live",92,{0,kVideoMode},2}, // the video tab: stream quality, and the video feeds switch
     {"Overlay",80,{kOpenMode,kSetButtons,5,3,kCardCorner,kPillCorner},6},
     // Notifications needs ~124 px at 18 px; the fixed strip has room for 76.
     {"Alerts",76,{6,7,8,9},4},

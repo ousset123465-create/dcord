@@ -41,6 +41,7 @@
 #include "voice_note.h"
 #include "voice_video.h"
 #include "video_frame.h"
+#include "video_policy.h"
 
 #ifdef __PROSPERO__
 #include <ps5/kernel.h>
@@ -422,7 +423,7 @@ static int64_t web_mono_ms(void)
 }
 
 // 1 when user may have a frame now (and records it as sent: the caller sends one), 0 paced.
-static int vframe_pace_take(const char *user, int64_t now)
+static int vframe_pace_take(const char *user, int64_t now, int interval_ms)
 {
     pthread_mutex_lock(&vframe_pace_mu);
     int slot = -1, oldest = 0;
@@ -437,7 +438,7 @@ static int vframe_pace_take(const char *user, int64_t now)
         snprintf(vframe_pace[slot].user, sizeof vframe_pace[slot].user, "%s", user);
         vframe_pace[slot].last_ms = -1;
     }
-    const int ok = vframe_pace_ok(vframe_pace[slot].last_ms, now, VFRAME_MIN_INTERVAL_MS);
+    const int ok = vframe_pace_ok(vframe_pace[slot].last_ms, now, interval_ms);
     if (ok)
         vframe_pace[slot].last_ms = now;
     pthread_mutex_unlock(&vframe_pace_mu);
@@ -454,10 +455,27 @@ static void api_video_frame(int c, const char *query)
     query_get(query, "after", after, sizeof after);
     query_get(query, "max_w", mw, sizeof mw);
     query_get(query, "max_h", mh, sizeof mh);
-    if (prefs_get("video_decode") <= 0) {
+    if (prefs_get("video_decode") <= 0) { // derived from video_mode (prefs.c): Off sends no frames
         reply(c, "409 Conflict", "text/plain", "decode off", 10);
         return;
     }
+    // The app's view (video_policy.h): view=thumb|full, and its own shown/stale counters for this
+    // user, which the quality ladder needs to see (it never climbs on frames nobody shows).
+    char view[8] = "full", used[16] = "0", stale[16] = "0";
+    query_get(query, "view", view, sizeof view);
+    query_get(query, "consumed", used, sizeof used);
+    query_get(query, "stale", stale, sizeof stale);
+    const int role = strcmp(view, "thumb") == 0 ? VROLE_THUMB : VROLE_FULL;
+    vau_video_note_view(user, role, (unsigned)strtoul(used, NULL, 10), (unsigned)strtoul(stale, NULL, 10));
+    // The tier sizes and paces what is sent: never more than the ladder reached.
+    unsigned tier_w = VFRAME_SEND_MAX_W, tier_h = VFRAME_SEND_MAX_H, tier_iv = VFRAME_MIN_INTERVAL_MS;
+    vau_video_quality q;
+    if (vau_video_get_quality(user, &q))
+        tier_w = q.max_w, tier_h = q.max_h, tier_iv = q.interval_ms;
+    else if (role == VROLE_THUMB) // no decoder yet: a tile never asks for more than T0
+        vq_transport(0, &tier_w, &tier_h, &tier_iv);
+    if (tier_iv < VFRAME_MIN_INTERVAL_MS)
+        tier_iv = VFRAME_MIN_INTERVAL_MS;
     const uint64_t after_seq = strtoull(after, NULL, 10);
     vau_video_frame_info info;
     memset(&info, 0, sizeof info);
@@ -472,7 +490,7 @@ static void api_video_frame(int c, const char *query)
             reply(c, "404 Not Found", "text/plain", "no stream", 9);
         return;
     }
-    if (!vframe_pace_take(user, web_mono_ms())) {
+    if (!vframe_pace_take(user, web_mono_ms(), (int)tier_iv)) {
         reply(c, "204 No Content", "application/octet-stream", "", 0);
         return;
     }
@@ -491,7 +509,11 @@ static void api_video_frame(int c, const char *query)
         reply(c, "204 No Content", "application/octet-stream", "", 0);
         return;
     }
-    const unsigned max_w = (unsigned)strtoul(mw, NULL, 10), max_h = (unsigned)strtoul(mh, NULL, 10);
+    unsigned max_w = (unsigned)strtoul(mw, NULL, 10), max_h = (unsigned)strtoul(mh, NULL, 10);
+    if (!max_w || max_w > tier_w)
+        max_w = tier_w;
+    if (!max_h || max_h > tier_h)
+        max_h = tier_h;
     const size_t cap = vframe_reply_bound(info.width, info.height, max_w, max_h);
     uint8_t *out = cap ? malloc(cap) : NULL;
     const size_t n = out ? vframe_build_reply(nv12, info.width, info.height, info.keyframe, info.seq, info.at_ms,
@@ -1262,7 +1284,19 @@ static void handle(int c, int local)
     } else if (get && strcmp(path, "/api/voice") == 0) {
         reply_json(c, voice_json());
     } else if (get && strcmp(path, "/api/video_frame") == 0) {
+        vau_video_focus_beat(1); // a frame asked for is a frame on screen (video_policy.h vfocus)
         api_video_frame(c, query);
+    } else if (post && strcmp(path, "/api/video_focus") == 0) {
+        // The app's heartbeat {"focused":bool}: not focused, or silent for 5 s, closes all video.
+        cJSON *json = cJSON_Parse(body ? body : "");
+        const cJSON *f = cJSON_GetObjectItem(json, "focused");
+        if (!cJSON_IsBool(f)) {
+            reply(c, "400 Bad Request", "text/plain", "focused", 7);
+        } else {
+            vau_video_focus_beat(cJSON_IsTrue(f));
+            reply_json(c, cJSON_PrintUnformatted(json)); // echo: the app logs what the core took
+        }
+        cJSON_Delete(json);
     } else if (post && strcmp(path, "/api/voice/relay_pick") == 0) { // before the /api/voice/ prefix
         cJSON *json = cJSON_Parse(body);
         const cJSON *dir = cJSON_GetObjectItemCaseSensitive(json, "dir");

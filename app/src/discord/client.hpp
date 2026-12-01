@@ -25,6 +25,7 @@
 #include "discord/call_clock.hpp"
 #include "discord/member_resolve.hpp"
 #include "discord/video_viewer.hpp"
+#include "../../../src/video_policy.h"
 
 namespace discord
 {
@@ -86,6 +87,11 @@ class Client
     // The viewer's state and whose; the newest frame when one arrived since the last call.
     VideoViewer::State video_state(std::string &user_id);
     bool take_video_frame(VideoFrame &out);
+    // Live tiles (src/video_policy.h vthumbs): the client's video thread starts them by itself
+    // from the call's cameras and video_mode, never on the UI thread; each frame comes back here
+    // as it arrives (repaint per tile). thumb_users: the tiles active now (drop the others).
+    std::vector<VideoFrame> take_thumb_frames();
+    std::vector<std::string> thumb_users();
     // The on-disk avatar cache (before start()): avatars and server icons fetched once are kept
     // there as PNGs named by user id + avatar hash, and the people last seen (id, name, avatar
     // URL) beside them, so a relaunch draws faces at once instead of blank placeholders.
@@ -134,6 +140,16 @@ class Client
     VideoViewer viewer_;       // guarded by video_mutex_
     VideoFrame video_frame_;   // guarded by video_mutex_
     bool video_fresh_ = false; // video_frame_ not taken yet
+    vthumbs thumbs_{};                                // guarded by video_mutex_
+    std::map<std::string, VideoFrame> thumb_frames_;  // guarded by video_mutex_: arrived, not taken
+    // Per user: frames the UI took, and frames replaced before it took them (stale), reported
+    // to the core with each request so its quality ladder sees what the app really showed.
+    struct Shown
+    {
+        unsigned consumed = 0, stale = 0;
+    };
+    std::map<std::string, Shown> shown_; // guarded by video_mutex_
+    vfocus_app focus_app_{};             // guarded by video_mutex_: the core's focus heartbeat, the viewer to restore
     bool started_ = false;
     int images_started_ = 0;
     std::atomic<bool> stop_{false};
