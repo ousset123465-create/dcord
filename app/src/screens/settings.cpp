@@ -124,6 +124,9 @@ constexpr const char *kCorners[] = {"Top left", "Top right", "Bottom left", "Bot
 constexpr const char *kHold[] = {"0.3 s", "0.4 s", "0.5 s", "0.6 s", "0.7 s", "0.8 s", "0.9 s",
                                  "1.0 s", "1.1 s", "1.2 s", "1.3 s", "1.4 s", "1.5 s"};
 constexpr const char *kQuiet[] = {"Off", "22:00 – 07:00", "23:00 – 08:00", "00:00 – 08:00", "21:00 – 06:00"};
+// Prefs::video_decode (experimental): the core H.264-decodes received cameras and streams for the
+// call view's Watch stream; 0 off, n: n decode threads (src/prefs.c, src/video_decode.h).
+constexpr const char *kVideoDecode[] = {"Off", "1 thread", "2 threads", "3 threads", "4 threads"};
 
 template <int N>
 Row choice_row(const char *title, const char *desc, const char *key, const char *const (&options)[N], int level)
@@ -218,7 +221,11 @@ std::vector<Row> build_rows(int section, const discord::Snapshot &s, const hui::
                 choice_row("Game sound during calls", "", "call_game_audio", kCallGameAudio, s.prefs.call_game_audio),
                 choice_row("Discord audio", "Controller plays the call on its speaker or headphone jack; the game stays on the TV.",
                            "discord_audio_target", kAudioTarget, s.prefs.discord_audio_target),
-                toggle_row("Mute TV when using a headset", "", "mute_tv", s.prefs.mute_tv)};
+                toggle_row("Mute TV when using a headset", "", "mute_tv", s.prefs.mute_tv),
+                choice_row("Watch video (experimental)",
+                           "Experimental. Decodes cameras and streams in calls so Watch stream can show them. "
+                           "From the next call you join; more threads use more CPU.",
+                           "video_decode", kVideoDecode, s.prefs.video_decode)};
     }
     case 3: {
         std::vector<Row> rows = {
@@ -416,7 +423,8 @@ std::vector<Row> rows_for(int section, const discord::Snapshot &s, const hui::Se
         row.help_id = row_help_id(row);
         const bool live = row.act == Act::bt_power || row.act == Act::bt_devices || row.act == Act::usb_devices ||
                           row.act == Act::update || row.act == Act::restore || row.act == Act::overlay_reload ||
-                          (row.key && (!std::strcmp(row.key, "overlay") || !std::strcmp(row.key, "golive_bitrate"))) ||
+                          (row.key && (!std::strcmp(row.key, "overlay") || !std::strcmp(row.key, "golive_bitrate") ||
+                                       !std::strcmp(row.key, "video_decode"))) || // experimental: says so on the row
                           (row.title == "Bluetooth") || row.title == "Overlay";
         if (!live) row.desc.clear();
         if (row.act == Act::sign_out) row.desc = s.sign_out_error;
@@ -982,6 +990,14 @@ bool SettingsScreen::handle_input(const discord::Snapshot &s, const hui::InputFr
         }
         discord::Request r;
         r.kind = discord::Request::Kind::set_pref;
+        // Decoding needs the video itself: turning it on also asks the core to receive video
+        // (video_receive, read at the next voice connection). Off leaves receiving as it is.
+        if (std::string(key) == "video_decode" && value > 0 && !s.prefs.video_receive)
+        {
+            r.content = "video_receive";
+            r.value = 1;
+            requests.push_back(r);
+        }
         r.content = key;
         r.value = value;
         requests.push_back(r);

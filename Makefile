@@ -9,7 +9,8 @@
 #   make test                     host self-checks
 #   make test HOST_SAN=1          ASan/UBSan/LSan (HOST_SAN=thread for TSan)
 #   make dave                     build libdave (DAVE E2EE) into .deps/dave with tools/dave/build.sh (run on arlp-pc)
-#   make ffmpeg                   build FFmpeg's AAC decoder (AirPods mic) into .deps/ffmpeg with tools/ffmpeg/build.sh
+#   make ffmpeg                   build FFmpeg (AAC for the AirPods mic, H.264 for received video) into .deps/ffmpeg
+#                                 with tools/ffmpeg/build.sh, for the PS5 and the host (video-decode-test)
 
 PS5_HOST ?=
 ELFLDR_PORT ?= 9021
@@ -35,7 +36,7 @@ OPUS_INCLUDES := -I$(OPUS)/include -I$(OPUS)/celt -I$(OPUS)/silk -I$(OPUS)/silk/
 
 DS5 := tools/ds5-usb-bridge
 APP_SRC := src/main.c src/data_paths.c src/log.c src/status.c src/web.c src/chat.c src/gateway.c src/remote_auth.c src/browser_auth.c src/browser_storage.c src/http.c src/props.c src/ws.c src/tls.c src/zstream.c src/ratelimit.c \
-	src/core_key.c src/voice.c src/voice_proto.c src/voice_audio.c src/controller_voice.c src/broadcast.c src/bc_diag.c src/capture_bc.c src/golive_opus.c src/rp_pair.c src/prefs.c src/notify.c src/stream.c src/playing.c src/update.c src/update_verify.c src/resample.c src/overlay.c src/overlay_lists.c src/png_circle.c src/user_audio.c src/guild_folders.c $(DS5)/pcm_stream.c
+	src/core_key.c src/voice.c src/voice_proto.c src/voice_audio.c src/controller_voice.c src/broadcast.c src/bc_diag.c src/capture_bc.c src/golive_opus.c src/rp_pair.c src/prefs.c src/notify.c src/stream.c src/playing.c src/update.c src/update_verify.c src/resample.c src/overlay.c src/overlay_lists.c src/png_circle.c src/user_audio.c src/guild_folders.c src/video_decode.c src/voice_note.c $(DS5)/pcm_stream.c
 # Go Live (console only): a loopback Remote Play session (vendored chiaki-ng,
 # third_party/README.md) and the DualSense USB runtime from tools/ds5-usb-bridge.
 CHIAKI := third_party/chiaki-ng
@@ -87,14 +88,23 @@ HOST_DAVE_LINK :=
 HOST_DAVE_SRC := src/dave_stub.c
 HOST_DAVE_TEST :=
 endif
-# FFmpeg's AAC decoder (the AirPods mic) from `make ffmpeg`; without it the AirPods play but
-# their mic does not decode.
+# FFmpeg's AAC decoder (the AirPods mic) and H.264 decoder (received video, src/video_decode.c,
+# prefs video_decode) from `make ffmpeg`; without it the AirPods play but their mic does not
+# decode, and video_decode finds no decoder.
 FFMPEG_PS5 := .deps/ffmpeg/install/ps5
 ifneq ($(wildcard $(FFMPEG_PS5)/lib/libavcodec.a),)
 FFMPEG_FLAGS := -DHAVE_FFMPEG -I$(FFMPEG_PS5)/include
 FFMPEG_LINK := $(FFMPEG_PS5)/lib/libavcodec.a $(FFMPEG_PS5)/lib/libavutil.a
 else
 $(warning FFmpeg for the PS5 is missing in $(FFMPEG_PS5): the AirPods mic will not decode (run `make ffmpeg`))
+endif
+# The host FFmpeg (`make ffmpeg`) is for tests/video_decode.c only: the host core keeps the
+# decoder stub (video_decode.c without HAVE_FFMPEG), so no other host target links FFmpeg.
+FFMPEG_HOST := .deps/ffmpeg/install/host
+ifneq ($(wildcard $(FFMPEG_HOST)/lib/libavcodec.a),)
+HOST_VDEC_TEST := $(HOST_BUILD)/video-decode-test
+else
+HOST_VDEC_TEST :=
 endif
 PS5_CXXFLAGS := -std=c++20 -O2 -Wall -Wextra -fno-exceptions -fno-rtti -fno-strict-aliasing $(HARDEN) $(HEADSET_INC) $(INCLUDES) \
 	$(PS5_DAVE_INC) $(FFMPEG_FLAGS)
@@ -166,7 +176,7 @@ deps:
 
 # FFmpeg's AAC decoder for the PS5 (once per machine).
 ffmpeg:
-	@bash tools/ffmpeg/build.sh $(abspath $(SDK)) $(abspath .deps/ffmpeg)
+	@bash tools/ffmpeg/build.sh $(abspath $(SDK)) $(abspath .deps/ffmpeg) all
 
 # Builds OpenSSL, mlspp and libdave for both targets (slow; once per machine).
 dave:
@@ -192,6 +202,9 @@ build/ps5/%.o: %.cpp
 	@mkdir -p $(@D)
 	@PS5_PAYLOAD_SDK=$(abspath $(SDK)) $(PS5_CXX) $(if $(filter third_party/%,$<),-w) $(PS5_CXXFLAGS) -MMD -MP -c $< -o $@
 
+# The decoder wrapper alone sees FFmpeg's headers (and -Werror: a new file).
+build/ps5/src/video_decode.o: PS5_CFLAGS += $(FFMPEG_FLAGS) -Werror
+
 # libsbc is built unmodified with BlueV's settings (SIMD paths, no run-time CPU probe).
 $(patsubst %.c,build/ps5/%.o,$(SBC_SRC)): PS5_CFLAGS += -include $(BLUEV)/src/compat/config.h
 
@@ -204,11 +217,11 @@ $(HOST_BUILD)/%.o: %.c
 	@mkdir -p $(@D)
 	@$(HOST_CC) $(if $(filter .deps/%,$<),-w) $(HOST_CFLAGS) $(if $(filter src/% tests/%,$<),-Werror) -MMD -MP -c $< -o $@
 
-test: $(HOST_BUILD)/png-decode-test $(HOST_BUILD)/sdp-server-test $(HOST_BUILD)/data-logs-test $(HOST_BUILD)/aacp-control-test $(HOST_BUILD)/selftest $(HOST_BUILD)/browser-storage-test $(HOST_BUILD)/client-read-state-test $(HOST_BUILD)/client-core-connection-test $(HOST_BUILD)/client-num-test $(HOST_BUILD)/hub-model-test $(HOST_BUILD)/hub-nav-test $(HOST_BUILD)/gif-frames-test $(HOST_BUILD)/audio-settings-test $(HOST_BUILD)/call-audio-test $(HOST_BUILD)/call-people-test \
+test: $(HOST_BUILD)/png-decode-test $(HOST_BUILD)/sdp-server-test $(HOST_BUILD)/data-logs-test $(HOST_BUILD)/aacp-control-test $(HOST_BUILD)/selftest $(HOST_BUILD)/browser-storage-test $(HOST_BUILD)/client-read-state-test $(HOST_BUILD)/client-core-connection-test $(HOST_BUILD)/client-num-test $(HOST_BUILD)/hub-model-test $(HOST_BUILD)/hub-nav-test $(HOST_BUILD)/gif-frames-test $(HOST_BUILD)/audio-settings-test $(HOST_BUILD)/call-audio-test $(HOST_BUILD)/call-people-test $(HOST_BUILD)/video-frame-test $(HOST_BUILD)/video-viewer-test \
 		$(HOST_BUILD)/pcm-clients-test $(HOST_BUILD)/pcm-engine-test $(HOST_BUILD)/controller-prefs-test \
 		$(HOST_BUILD)/usb-owner-test $(HOST_BUILD)/headset-volume-test $(HOST_BUILD)/overlay-lists-test $(HOST_BUILD)/mic-agc-test $(HOST_BUILD)/bt-profile-test $(HOST_BUILD)/resample-test $(HOST_BUILD)/usb-headset-test $(HOST_BUILD)/call-mix-test $(HOST_BUILD)/uac-desc-test \
-		$(HOST_BUILD)/ds5-usb-test $(HOST_BUILD)/web-test $(HOST_BUILD)/gateway-test $(HOST_BUILD)/core-data-test $(HOST_BUILD)/update-test $(HOST_DAVE_TEST) \
-		$(HOST_BUILD)/golive-opus-test $(HOST_BUILD)/game-audio-test $(HOST_BUILD)/game-audio-tsan-test $(HOST_BUILD)/capture-test $(HOST_BUILD)/capture-io-test capture-test controller-audio-test
+		$(HOST_BUILD)/ds5-usb-test $(HOST_BUILD)/web-test $(HOST_BUILD)/gateway-test $(HOST_BUILD)/core-data-test $(HOST_BUILD)/update-test $(HOST_DAVE_TEST) $(HOST_VDEC_TEST) \
+		$(HOST_BUILD)/golive-opus-test $(HOST_BUILD)/voice-note-test $(HOST_BUILD)/game-audio-test $(HOST_BUILD)/game-audio-tsan-test $(HOST_BUILD)/capture-test $(HOST_BUILD)/capture-io-test capture-test controller-audio-test
 	./$(HOST_BUILD)/png-decode-test
 	./$(HOST_BUILD)/sdp-server-test
 	./$(HOST_BUILD)/data-logs-test
@@ -227,6 +240,7 @@ test: $(HOST_BUILD)/png-decode-test $(HOST_BUILD)/sdp-server-test $(HOST_BUILD)/
 	./$(HOST_BUILD)/usb-owner-test
 	./$(HOST_BUILD)/controller-prefs-test
 	./$(HOST_BUILD)/golive-opus-test
+	./$(HOST_BUILD)/voice-note-test
 	./$(HOST_BUILD)/game-audio-test
 	./$(HOST_BUILD)/game-audio-tsan-test
 	./$(HOST_BUILD)/capture-test
@@ -246,8 +260,11 @@ test: $(HOST_BUILD)/png-decode-test $(HOST_BUILD)/sdp-server-test $(HOST_BUILD)/
 	./$(HOST_BUILD)/audio-settings-test
 	./$(HOST_BUILD)/call-audio-test
 	./$(HOST_BUILD)/call-people-test
+	./$(HOST_BUILD)/video-frame-test
+	./$(HOST_BUILD)/video-viewer-test
 	$(if $(HOST_DAVE_TEST),./$(HOST_BUILD)/dave-test)
 	$(if $(HOST_DAVE_TEST),./$(HOST_BUILD)/dave-video-test $(DAVE_VIDEO_VECTORS))
+	$(if $(HOST_VDEC_TEST),./$(HOST_BUILD)/video-decode-test $(DAVE_VIDEO_VECTORS))
 
 # Controller audio: ownership, preference persistence, and physical-input forwarding.
 controller-audio-test:
@@ -321,6 +338,10 @@ $(HOST_BUILD)/controller-prefs-test: tests/controller_prefs.c src/controller_voi
 $(HOST_BUILD)/golive-opus-test: tests/golive_opus.c src/golive_opus.c src/golive_opus.h $(patsubst %.c,$(HOST_BUILD)/%.o,$(OPUS_SRC))
 	@mkdir -p $(@D)
 	$(HOST_CC) $(HOST_CFLAGS) -Werror -o $@ tests/golive_opus.c src/golive_opus.c $(patsubst %.c,$(HOST_BUILD)/%.o,$(OPUS_SRC)) -lm $(HOST_LDFLAGS)
+# Voice messages: PCM <-> Ogg Opus, duration and waveform (src/voice_note.c).
+$(HOST_BUILD)/voice-note-test: tests/voice_note.c src/voice_note.c src/voice_note.h $(patsubst %.c,$(HOST_BUILD)/%.o,$(OPUS_SRC))
+	@mkdir -p $(@D)
+	$(HOST_CC) $(HOST_CFLAGS) -Werror -o $@ tests/voice_note.c src/voice_note.c $(patsubst %.c,$(HOST_BUILD)/%.o,$(OPUS_SRC)) -lm $(HOST_LDFLAGS)
 GA_TEST_SRC := tests/game_audio.cpp third_party/bluev/src/core/audio/avcap_capture.cpp
 GA_TEST_FLAGS := -std=c++20 -g -O1 -Wall -Wextra -Werror -pthread -DGA_TEST -Ithird_party/bluev/src -Isrc
 $(HOST_BUILD)/game-audio-test: $(GA_TEST_SRC) src/bt/game_audio.cpp src/game_audio.h
@@ -347,7 +368,7 @@ $(HOST_BUILD)/capture-io-test: tests/capture_io.c src/capture_io.h
 
 # The external sender is libdave's test helper (C++, tests/dave): it signs the group's proposals.
 # The media leg links the engine's packet code, Opus and mbedTLS (GCM) as objects.
-DAVE_TEST_LIB = $(HOST_BUILD)/src/voice_audio.o $(HOST_BUILD)/src/user_audio.o $(HOST_BUILD)/src/core_key.o $(HOST_BUILD)/src/prefs.o $(HOST_BUILD)/$(DS5)/pcm_stream.o $(HOST_BUILD)/src/voice_proto.o $(HOST_BUILD)/$(CJSON)/cJSON.o \
+DAVE_TEST_LIB = $(HOST_BUILD)/src/voice_audio.o $(HOST_BUILD)/src/video_decode.o $(HOST_BUILD)/src/user_audio.o $(HOST_BUILD)/src/core_key.o $(HOST_BUILD)/src/prefs.o $(HOST_BUILD)/$(DS5)/pcm_stream.o $(HOST_BUILD)/src/voice_proto.o $(HOST_BUILD)/$(CJSON)/cJSON.o \
 	$(patsubst %.c,$(HOST_BUILD)/%.o,$(OPUS_SRC) $(wildcard $(MBED)/library/*.c))
 $(HOST_BUILD)/dave-test: tests/dave_session.c tests/dave/external_sender.cpp tests/dave/external_sender_wrapper.cpp \
 		$(DAVE_TEST_LIB)
@@ -360,6 +381,16 @@ $(HOST_BUILD)/dave-test: tests/dave_session.c tests/dave/external_sender.cpp tes
 # decrypt step and dump against real libdave; host only. Its own copies of the external
 # sender objects, so a parallel make never writes the dave-test ones twice.
 DAVE_VIDEO_VECTORS := tests/data/video-320x180-high.h264 tests/data/video-320x180-cbp.h264
+# H.264 decode (docs/INAPP-VIDEO-PLAYER-DESIGN.md Phase 2a): src/video_decode.c built here with
+# the host FFmpeg (its own object; the core's host object is the stub), run on the real-encoder
+# vectors (and a console dump named by DCORD_VIDEO_REAL_H264). Built only when the host FFmpeg
+# exists (make ffmpeg).
+$(HOST_BUILD)/video-decode-test: tests/video_decode.c src/video_decode.c src/video_decode.h src/video_dump.c src/video_dump.h
+	@mkdir -p $(@D)
+	$(HOST_CC) $(HOST_SAN_FLAGS) -std=gnu11 -O2 -g -Wall -Wextra -Werror -Isrc -I$(FFMPEG_HOST)/include -DHAVE_FFMPEG \
+		-o $@ tests/video_decode.c src/video_decode.c src/video_dump.c $(FFMPEG_HOST)/lib/libavcodec.a $(FFMPEG_HOST)/lib/libavutil.a \
+		-lpthread -lm $(HOST_LDFLAGS)
+
 $(HOST_BUILD)/dave-video-test: tests/dave_video.c tests/dave/external_sender.cpp tests/dave/external_sender_wrapper.cpp \
 		src/video_dump.h src/voice_video.h $(DAVE_TEST_LIB)
 	@mkdir -p $(@D)
@@ -414,6 +445,17 @@ $(HOST_BUILD)/call-people-test: tests/call_people.cpp app/src/screens/voice.cpp 
 	$(CXX) $(HOST_LDFLAGS) $(HOST_CXXFLAGS) -std=c++20 -Wall -Wextra -Werror -g $(HOST_LEGACY_ASAN) -ffunction-sections -fdata-sections \
 		-Iapp/src -Wl,--gc-sections -o $@ $<
 
+# Phase 2b: decoded video to the app (src/video_frame.h: the reply format, the downscale, the
+# conversion, end to end) and the call view's viewer (discord/video_viewer.hpp, Watch stream).
+$(HOST_BUILD)/video-frame-test: tests/video_frame.c src/video_frame.h
+	@mkdir -p $(@D)
+	$(HOST_CC) $(HOST_SAN_FLAGS) -std=gnu11 -O1 -g -Wall -Wextra -Werror $(HOST_LEGACY_ASAN) -Isrc -o $@ tests/video_frame.c $(HOST_LDFLAGS)
+
+$(HOST_BUILD)/video-viewer-test: tests/video_viewer.cpp app/src/discord/video_viewer.hpp app/src/screens/voice.cpp app/src/screens/voice.hpp app/src/discord/model.hpp
+	@mkdir -p $(@D)
+	$(CXX) $(HOST_LDFLAGS) $(HOST_CXXFLAGS) -std=c++20 -Wall -Wextra -Werror -g $(HOST_LEGACY_ASAN) -ffunction-sections -fdata-sections \
+		-Iapp/src -Wl,--gc-sections -o $@ $<
+
 $(HOST_BUILD)/browser-storage-test: tests/browser_storage.c src/browser_storage.c \
 		$(patsubst %.c,$(HOST_BUILD)/%.o,$(CJSON)/cJSON.c $(SQLITE)/sqlite3.c $(wildcard $(MBED)/library/*.c))
 	@mkdir -p $(@D)
@@ -452,7 +494,7 @@ $(HOST_BUILD)/ds5-usb-test: $(DS5)/test_usb.c $(DS5)/pcm_stream.c $(wildcard $(D
 	$(HOST_CC) $(HOST_SAN_FLAGS) -std=c11 -Wall -Wextra -Werror -g -o $@ $(DS5)/test_usb.c $(DS5)/pcm_stream.c $(HOST_LDFLAGS)
 # From the same objects as the host build: our sources with -Werror, the libraries quiet.
 SELFTEST_SRC := tests/selftest.c src/resample.c src/overlay.c src/overlay_lists.c src/png_circle.c src/ws.c src/tls.c src/zstream.c src/log.c src/status.c src/chat.c src/ratelimit.c src/http.c src/props.c \
-	src/core_key.c src/voice.c src/voice_proto.c src/voice_audio.c src/user_audio.c src/guild_folders.c src/bc_diag.c src/usb_headset_stub.c src/prefs.c src/notify.c $(DS5)/pcm_stream.c $(OPUS_SRC) \
+	src/core_key.c src/voice.c src/voice_proto.c src/voice_audio.c src/video_decode.c src/user_audio.c src/guild_folders.c src/bc_diag.c src/usb_headset_stub.c src/prefs.c src/notify.c $(DS5)/pcm_stream.c $(OPUS_SRC) \
 	$(HOST_DAVE_SRC) $(CJSON)/cJSON.c $(QRGEN)/qrcodegen.c $(ZLIB_SRC) $(ZLIB)/deflate.c $(ZLIB)/trees.c \
 	$(wildcard $(MBED)/library/*.c) build/ca_bundle.c
 $(HOST_BUILD)/selftest: $(patsubst %.c,$(HOST_BUILD)/%.o,$(SELFTEST_SRC)) | build/build_config.h

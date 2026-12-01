@@ -271,8 +271,15 @@ int main()
     auto voice_rows = screens::rows_for(1, s, app, "test");
     const char *voice[] = {"Microphone volume", "Microphone sensitivity", "Call volume", "Headset volume",
                           "Game sound during calls", "Discord audio", "Mute TV when using a headset"};
-    assert(voice_rows.size()==7);
-    for (unsigned i=0;i<voice_rows.size();++i) {
+    assert(voice_rows.size()==8);
+    // The experimental video decode switch closes the Voice section and keeps its description.
+    assert(voice_rows[7].title=="Watch video (experimental)" && !std::strcmp(voice_rows[7].key,"video_decode"));
+    assert(voice_rows[7].kind==screens::Kind::choice && voice_rows[7].count==5 && voice_rows[7].value=="Off");
+    assert(voice_rows[7].desc.rfind("Experimental.",0)==0 && voice_rows[7].help_id==voice_rows[7].key);
+    s.prefs.video_decode=2;
+    assert(screens::rows_for(1,s,app,"test")[7].value=="2 threads");
+    s.prefs.video_decode=0;
+    for (unsigned i=0;i<7;++i) {
         assert(voice_rows[i].title==voice[i] && voice_rows[i].desc.empty());
         assert(voice_rows[i].help_id==voice_rows[i].key);
     }
