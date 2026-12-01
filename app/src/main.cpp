@@ -351,6 +351,23 @@ int main()
         }
     };
 
+    // The watched camera (Client::watch_video): two textures of the frame's size, the newest
+    // frame uploaded into the one not drawn last (so an upload never rewrites a texture a frame
+    // in flight may still read), both freed when nobody is watched.
+    struct VideoTextures
+    {
+        std::uint32_t tex[2] = {0, 0};
+        int front = 0, w = 0, h = 0;
+        std::uint64_t seq = 0;
+        unsigned src_w = 0, src_h = 0;
+    } video_tex;
+    discord::Client::VideoFrame video_frame;
+    const auto drop_video = [&] {
+        for (std::uint32_t &t : video_tex.tex)
+            if (t)
+                renderer.batch().destroy_texture(t), t = 0;
+        video_tex = VideoTextures{};
+    };
     startup.mark("client-setup", sys::monotonic_us());
     ps5::Pad pad;
     pad.open();
@@ -555,6 +572,44 @@ int main()
             const bool hearing = !snapshot.voice.deafened;
             voice_audio.set_wanted(linked, linked && hearing && !snapshot.voice.muted && !snapshot.voice.system_mute, linked && hearing);
             snapshot.voice.mic_level = voice_audio.mic_level();
+        }
+        {
+            std::string watched;
+            const discord::VideoViewer::State vs = client.video_state(watched);
+            if (vs == discord::VideoViewer::State::idle)
+            {
+                if (video_tex.tex[0])
+                    drop_video();
+            }
+            else if (client.take_video_frame(video_frame) && video_frame.width > 0 &&
+                     video_frame.rgba.size() >= static_cast<std::size_t>(video_frame.width) * video_frame.height * 4)
+            {
+                if (video_frame.width != video_tex.w || video_frame.height != video_tex.h || !video_tex.tex[0])
+                {
+                    drop_video();
+                    for (std::uint32_t &t : video_tex.tex)
+                        t = renderer.batch().create_texture(video_frame.width, video_frame.height, video_frame.rgba.data());
+                    video_tex.w = video_frame.width;
+                    video_tex.h = video_frame.height;
+                }
+                else
+                {
+                    video_tex.front ^= 1;
+                    renderer.batch().update_texture(video_tex.tex[video_tex.front], video_frame.width, video_frame.height,
+                                                    video_frame.rgba.data());
+                }
+                video_tex.seq = video_frame.seq;
+                video_tex.src_w = video_frame.src_width;
+                video_tex.src_h = video_frame.src_height;
+            }
+            snapshot.video.user_id = watched;
+            snapshot.video.state = static_cast<int>(vs);
+            snapshot.video.texture = video_tex.tex[video_tex.front];
+            snapshot.video.width = video_tex.w;
+            snapshot.video.height = video_tex.h;
+            snapshot.video.seq = video_tex.seq;
+            snapshot.video.src_width = video_tex.src_w;
+            snapshot.video.src_height = video_tex.src_h;
         }
         snapshot.utc_offset_minutes = utc_offset;
         for (const discord::Image &image : client.take_images())

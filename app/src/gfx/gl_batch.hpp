@@ -41,6 +41,9 @@ class GlBatch
                              const std::uint8_t *r8);
     // Uploads RGBA8 pixels as a single-level texture; returns its name.
     std::uint32_t create_texture(int width, int height, const std::uint8_t *rgba);
+    // Replaces every pixel of a texture made by create_texture with the same size (a video
+    // frame each time one arrives; no reallocation).
+    void update_texture(std::uint32_t texture, int width, int height, const std::uint8_t *rgba);
     void destroy_texture(std::uint32_t texture);
 
     // Draws into the currently bound framebuffer of the given size.

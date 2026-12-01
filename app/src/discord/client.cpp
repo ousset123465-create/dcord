@@ -7,6 +7,7 @@
 #include "discord/stickers.hpp"
 #include "discord/order.hpp"
 #include "third_party/stb/stb_image.h"
+#include "../../../src/video_frame.h"
 
 #include <arpa/inet.h>
 #include <csignal>
@@ -1073,6 +1074,12 @@ void apply_tree(Snapshot &s, const json &t)
 Client::~Client()
 {
     stop_ = true;
+    {
+        std::lock_guard<std::mutex> lock(video_mutex_);
+        video_cv_.notify_all();
+    }
+    if (video_started_)
+        pthread_join(video_thread_, nullptr);
     if (started_)
         pthread_join(thread_, nullptr);
     for (int i = 0; i < images_started_; ++i)
@@ -1111,13 +1118,25 @@ void Client::start()
                                    return nullptr;
                                },
                                this) == 0;
+    video_started_ = pthread_create(
+                         &video_thread_, &attr,
+                         [](void *self) -> void * {
+                             static_cast<Client *>(self)->run_video();
+                             return nullptr;
+                         },
+                         this) == 0;
     pthread_attr_destroy(&attr);
-    if (!started_ || !images_started_ || !events_started_)
+    if (!started_ || !images_started_ || !events_started_ || !video_started_)
         hui::sys::log("[CLIENT] could not start its threads");
 }
 
 void Client::submit(const Request &incoming)
 {
+    if (incoming.kind == Request::Kind::video_watch) // every frame while watched: no queue
+    {
+        watch_video(incoming.user_id);
+        return;
+    }
     std::lock_guard<std::mutex> lock(mutex_);
     Request request = incoming;
     // Show a sent message at once; the gateway's echo (same nonce) replaces it.
@@ -1388,6 +1407,114 @@ void Client::fetch_images()
                           log_url.c_str());
         std::lock_guard<std::mutex> lock(mutex_);
         images_.push_back(std::move(image));
+    }
+}
+
+// ---- the watched camera (video_viewer.hpp, src/video_frame.h) ----
+
+void Client::watch_video(const std::string &user_id)
+{
+    std::lock_guard<std::mutex> lock(video_mutex_);
+    const VideoViewer::State before = viewer_.state();
+    const std::string was = viewer_.user();
+    viewer_.watch(user_id, steady_ms());
+    if (viewer_.state() == VideoViewer::State::idle || viewer_.user() != was)
+        video_fresh_ = false, video_frame_ = VideoFrame{}; // another stream: the old frame goes
+    if (before != viewer_.state() || was != viewer_.user())
+        video_cv_.notify_all();
+}
+
+VideoViewer::State Client::video_state(std::string &user_id)
+{
+    std::lock_guard<std::mutex> lock(video_mutex_);
+    user_id = viewer_.user();
+    return viewer_.state();
+}
+
+bool Client::take_video_frame(VideoFrame &out)
+{
+    std::lock_guard<std::mutex> lock(video_mutex_);
+    if (!video_fresh_)
+        return false;
+    std::swap(out, video_frame_); // out's old buffer comes back for the next frame
+    video_fresh_ = false;
+    return true;
+}
+
+// Idle: asleep on the condition (no request at all). Watching: one GET at a time, paced by the
+// viewer; the body is checked (vframe_header_decode) and converted to RGBA here, off the UI
+// thread. A late answer for another watch, or an older seq, is dropped by the viewer.
+void Client::run_video()
+{
+    std::vector<std::uint8_t> rgba;
+    while (!stop_)
+    {
+        VideoViewer::Ticket ticket;
+        std::string user;
+        {
+            std::unique_lock<std::mutex> lock(video_mutex_);
+            if (stop_) // checked under the lock the destructor notifies under: no lost wake-up
+                break;
+            const std::int64_t now = steady_ms();
+            viewer_.tick(now);
+            if (viewer_.state() == VideoViewer::State::idle)
+            {
+                video_cv_.wait(lock); // watch_video or the destructor wakes it
+                continue;
+            }
+            if (!viewer_.due(now))
+            {
+                const std::int64_t wait = std::clamp<std::int64_t>(viewer_.next_at() - now, 1, 100);
+                video_cv_.wait_for(lock, std::chrono::milliseconds(wait));
+                continue;
+            }
+            ticket = viewer_.begin(now);
+            user = viewer_.user();
+        }
+        const Reply reply =
+            http(port_, "GET",
+                 "/api/video_frame?user=" + user + "&after=" + std::to_string(ticket.after) + "&max_w=" +
+                     std::to_string(VFRAME_SEND_MAX_W) + "&max_h=" + std::to_string(VFRAME_SEND_MAX_H),
+                 {}, VFRAME_HEADER + VFRAME_MAX_PAYLOAD + 4096, 2000);
+        VideoViewer::Result result = VideoViewer::Result::failed;
+        vframe_header h{};
+        if (reply.status == 200)
+        {
+            const auto *body = reinterpret_cast<const std::uint8_t *>(reply.body.data());
+            const int rc = vframe_header_decode(body, reply.body.size(), VFRAME_MAX_PAYLOAD, &h);
+            if (rc == VFRAME_OK)
+            {
+                rgba.resize(static_cast<std::size_t>(h.width) * h.height * 4);
+                const std::uint8_t *y = body + VFRAME_HEADER;
+                vframe_nv12_to_rgba(y, h.y_stride, y + static_cast<std::size_t>(h.y_stride) * h.height, h.uv_stride,
+                                    h.width, h.height, rgba.data());
+                result = VideoViewer::Result::frame;
+            }
+            else
+            {
+                static int logged = 0;
+                if (logged++ < 5)
+                    hui::sys::log("[CLIENT] video frame refused rc=%d (%zu bytes)", rc, reply.body.size());
+            }
+        }
+        else if (reply.status == 204)
+            result = VideoViewer::Result::none;
+        else if (reply.status == 404)
+            result = VideoViewer::Result::gone;
+        else if (reply.status == 409)
+            result = VideoViewer::Result::disabled;
+        std::lock_guard<std::mutex> lock(video_mutex_);
+        if (viewer_.finish(ticket, result, h.seq, steady_ms()))
+        {
+            video_frame_.user_id = user;
+            video_frame_.width = static_cast<int>(h.width);
+            video_frame_.height = static_cast<int>(h.height);
+            video_frame_.src_width = h.src_width;
+            video_frame_.src_height = h.src_height;
+            video_frame_.seq = h.seq;
+            std::swap(video_frame_.rgba, rgba);
+            video_fresh_ = true;
+        }
     }
 }
 
@@ -1840,6 +1967,8 @@ void Client::poll_voice()
             prefs.bt_handsfree = num(p, "bt_handsfree", 0.0) != 0.0;
             prefs.overlay = num(p, "overlay", 1.0) != 0.0;
             prefs.overlay_autoload = num(p, "overlay_autoload", 0.0) != 0.0;
+            prefs.video_receive = clamp_num(num(p, "video_receive", 0.0), 0, 0, 1);
+            prefs.video_decode = clamp_num(num(p, "video_decode", 0.0), 0, 0, 4);
             prefs.overlay_glance = clamp_num(num(p, "overlay_glance", 1.0), 1, 0, 2);
             prefs.overlay_pill_corner = clamp_num(num(p, "overlay_pill_corner", 1.0), 1, 0, 3);
             prefs.overlay_card_corner = clamp_num(num(p, "overlay_card_corner", 1.0), 1, 0, 3);
@@ -1893,7 +2022,22 @@ void Client::poll_voice()
             for (const json &id : v["speaking"])
                 if (id.is_string())
                     voice.speaking.insert(id.get<std::string>());
+        // Video (src/voice.c voice_state_json "video"): cameras on, and who is being decoded.
+        if (v.contains("video") && v["video"].is_array())
+            for (const json &p : v["video"])
+                if (p.is_object() && !text(p, "user_id").empty())
+                {
+                    if (flag(p, "camera", false))
+                        voice.cameras.insert(text(p, "user_id"));
+                    if (flag(p, "decoding", false))
+                        voice.decoding.insert(text(p, "user_id"));
+                }
     }
+    // The call timer: from when this app first saw the connection up (not the core's clock).
+    // A failed poll is no news: the clock keeps what it had.
+    if (reply.status == 200)
+        voice_since_ = call_clock_.observe(voice, steady_ms());
+    voice.connected_steady_ms = voice.state == VoiceState::connected ? voice_since_ : 0;
     resolve_voice(snapshot_);
     publish();
 }

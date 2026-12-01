@@ -38,6 +38,8 @@
 #include "rp_pair.h"
 #include "stream.h"
 #include "browser_auth.h"
+#include "voice_video.h"
+#include "video_frame.h"
 
 #ifdef __PROSPERO__
 #include <ps5/kernel.h>
@@ -233,6 +235,108 @@ static void api_image(int c, const char *query)
     else
         reply(c, "200 OK", "application/octet-stream", res.body, res.body_len);
     free(res.body);
+}
+
+// ---- GET /api/video_frame (src/video_frame.h: the format, the sizes, the codes) ------------
+// The newest decoded picture of one user, downscaled for the app's viewer. The app asks only
+// for the user it shows, one request at a time; the pace table is the core's backstop of the
+// 15 fps cap (a second request within VFRAME_MIN_INTERVAL_MS gets 204).
+#define VFRAME_PACE_USERS 4
+static struct {
+    char user[24];
+    int64_t last_ms;
+} vframe_pace[VFRAME_PACE_USERS];
+static pthread_mutex_t vframe_pace_mu = PTHREAD_MUTEX_INITIALIZER;
+
+static int64_t web_mono_ms(void)
+{
+    struct timespec ts;
+    clock_gettime(CLOCK_MONOTONIC, &ts);
+    return (int64_t)ts.tv_sec * 1000 + ts.tv_nsec / 1000000;
+}
+
+// 1 when user may have a frame now (and records it as sent: the caller sends one), 0 paced.
+static int vframe_pace_take(const char *user, int64_t now)
+{
+    pthread_mutex_lock(&vframe_pace_mu);
+    int slot = -1, oldest = 0;
+    for (int i = 0; i < VFRAME_PACE_USERS; i++) {
+        if (strcmp(vframe_pace[i].user, user) == 0)
+            slot = i;
+        if (vframe_pace[i].last_ms < vframe_pace[oldest].last_ms)
+            oldest = i;
+    }
+    if (slot < 0) { // a new user takes the least recent entry
+        slot = oldest;
+        snprintf(vframe_pace[slot].user, sizeof vframe_pace[slot].user, "%s", user);
+        vframe_pace[slot].last_ms = -1;
+    }
+    const int ok = vframe_pace_ok(vframe_pace[slot].last_ms, now, VFRAME_MIN_INTERVAL_MS);
+    if (ok)
+        vframe_pace[slot].last_ms = now;
+    pthread_mutex_unlock(&vframe_pace_mu);
+    return ok;
+}
+
+static void api_video_frame(int c, const char *query)
+{
+    char user[24], after[24] = "0", mw[8] = "0", mh[8] = "0";
+    if (query_get(query, "user", user, sizeof user) != 0 || !is_id(user)) {
+        reply(c, "400 Bad Request", "text/plain", "user", 4);
+        return;
+    }
+    query_get(query, "after", after, sizeof after);
+    query_get(query, "max_w", mw, sizeof mw);
+    query_get(query, "max_h", mh, sizeof mh);
+    if (prefs_get("video_decode") <= 0) {
+        reply(c, "409 Conflict", "text/plain", "decode off", 10);
+        return;
+    }
+    const uint64_t after_seq = strtoull(after, NULL, 10);
+    vau_video_frame_info info;
+    memset(&info, 0, sizeof info);
+    // The size first (NULL: -1 with info filled), then the copy; a resize in between asks again.
+    int got = vau_video_latest_frame(user, after_seq, NULL, 0, &info);
+    if (got == 0) {
+        vau_video_counters k;
+        const int decoding = vau_video_user_counters(user, &k) && k.decoding;
+        if (decoding)
+            reply(c, "204 No Content", "application/octet-stream", "", 0);
+        else
+            reply(c, "404 Not Found", "text/plain", "no stream", 9);
+        return;
+    }
+    if (!vframe_pace_take(user, web_mono_ms())) {
+        reply(c, "204 No Content", "application/octet-stream", "", 0);
+        return;
+    }
+    uint8_t *nv12 = NULL;
+    for (int tries = 0; tries < 2 && got == -1; tries++) {
+        if (!info.size || info.size > vdec_nv12_size(VFRAME_MAX_W, VFRAME_MAX_H))
+            break;
+        uint8_t *grown = realloc(nv12, info.size);
+        if (!grown)
+            break;
+        nv12 = grown;
+        got = vau_video_latest_frame(user, after_seq, nv12, info.size, &info);
+    }
+    if (got != 1) {
+        free(nv12);
+        reply(c, "204 No Content", "application/octet-stream", "", 0);
+        return;
+    }
+    const unsigned max_w = (unsigned)strtoul(mw, NULL, 10), max_h = (unsigned)strtoul(mh, NULL, 10);
+    const size_t cap = vframe_reply_bound(info.width, info.height, max_w, max_h);
+    uint8_t *out = cap ? malloc(cap) : NULL;
+    const size_t n = out ? vframe_build_reply(nv12, info.width, info.height, info.keyframe, info.seq, info.at_ms,
+                                              max_w, max_h, out, cap)
+                         : 0;
+    free(nv12);
+    if (n)
+        reply(c, "200 OK", "application/octet-stream", out, n);
+    else
+        reply(c, "500 Internal Server Error", "text/plain", "frame", 5);
+    free(out);
 }
 
 // Marks a channel read up to a message.
@@ -981,6 +1085,8 @@ static void handle(int c, int local)
             api_friend(c, body);
     } else if (get && strcmp(path, "/api/voice") == 0) {
         reply_json(c, voice_json());
+    } else if (get && strcmp(path, "/api/video_frame") == 0) {
+        api_video_frame(c, query);
     } else if (post && strcmp(path, "/api/voice/relay_pick") == 0) { // before the /api/voice/ prefix
         cJSON *json = cJSON_Parse(body);
         const cJSON *dir = cJSON_GetObjectItemCaseSensitive(json, "dir");

@@ -349,6 +349,10 @@ struct Voice
     std::vector<RemotePlayUser> rp_users;
     std::string rp_use; // the user Go Live runs as, "" when nobody is paired
     std::map<std::string, UserAudio> user_audio; // by user id; absent = 100 %, not muted
+    // Video (/api/voice "video"): who has a camera (or Go Live video) on, and whose the core is
+    // decoding now (prefs video_decode). The call view offers Watch stream for cameras.
+    std::set<std::string> cameras;
+    std::set<std::string> decoding;
 
     UserAudio audio_of(const std::string &user_id) const
     {
@@ -464,6 +468,8 @@ struct Prefs
     int overlay_combo = 0;     // ShellUI GamePadButtons mask
     int overlay_hold = 3;      // opening gesture: 0.3 s + this many tenths
     bool overlay_autoload = false; // not loaded when Discord starts: reload the home screen by itself
+    int video_receive = 0; // the core asks Discord for participants' video (src/prefs.c)
+    int video_decode = 0;  // the core decodes it (0 off, 1..4 threads): the call view's Watch stream needs it
 
     void set(const std::string &key, int value) // a set_pref request, applied here
     {
@@ -539,6 +545,10 @@ struct Prefs
             overlay_hold = value;
         else if (key == "overlay_autoload")
             overlay_autoload = value != 0;
+        else if (key == "video_receive")
+            video_receive = value;
+        else if (key == "video_decode")
+            video_decode = value;
     }
 };
 
@@ -608,6 +618,19 @@ struct Snapshot
     std::map<std::string, std::vector<VoiceSeat>> seats; // by channel id: rooms and DM calls
     std::vector<Call> calls;
     int friends_online = 0;
+    // The camera being watched in the call view (discord/video_viewer.hpp), set by the app each
+    // frame from the client's video thread: whose, the viewer's state, and the newest frame as a
+    // texture (0 none yet).
+    struct VideoView
+    {
+        std::string user_id;     // "" nobody watched
+        int state = 0;           // VideoViewer::State as int (0 idle)
+        std::uint32_t texture = 0;
+        int width = 0, height = 0;
+        std::uint64_t seq = 0;
+        unsigned src_width = 0, src_height = 0;
+    };
+    VideoView video;
     int unread_total = 0;
     int mention_count = 0; // unread mentions
 };

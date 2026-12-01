@@ -10,6 +10,7 @@
 #pragma once
 
 #include <atomic>
+#include <condition_variable>
 #include <cstdint>
 #include <deque>
 #include <map>
@@ -21,6 +22,7 @@
 #include "discord/model.hpp"
 #include "discord/request.hpp"
 #include "discord/core_connection.hpp"
+#include "discord/video_viewer.hpp"
 
 namespace discord
 {
@@ -85,6 +87,7 @@ class Client
     void fetch_images();
     void run_images();
     void run_events();
+    void run_video();
     void publish(); // marks the snapshot changed (lock held by caller)
     // Fills names and avatars the tree lacks (people in voice the core has no user object for
     // yet) from the people cache, and records what it has. Client thread.
@@ -97,6 +100,14 @@ class Client
     pthread_t image_threads_[4]{};
     pthread_t events_thread_{}; // holds a long poll open: messages arrive as they are sent
     bool events_started_ = false;
+    // The watched camera: one thread, one request in flight (VideoViewer), asleep while idle.
+    pthread_t video_thread_{};
+    bool video_started_ = false;
+    std::mutex video_mutex_;
+    std::condition_variable video_cv_;
+    VideoViewer viewer_;       // guarded by video_mutex_
+    VideoFrame video_frame_;   // guarded by video_mutex_
+    bool video_fresh_ = false; // video_frame_ not taken yet
     bool started_ = false;
     int images_started_ = 0;
     std::atomic<bool> stop_{false};

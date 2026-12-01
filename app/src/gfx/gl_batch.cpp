@@ -384,6 +384,15 @@ std::uint32_t GlBatch::create_texture(int width, int height, const std::uint8_t 
     return texture;
 }
 
+void GlBatch::update_texture(std::uint32_t texture, int width, int height, const std::uint8_t *rgba)
+{
+    if (!texture || width <= 0 || height <= 0 || !rgba)
+        return;
+    glBindTexture(GL_TEXTURE_2D, texture);
+    glPixelStorei(GL_UNPACK_ALIGNMENT, 4);
+    glTexSubImage2D(GL_TEXTURE_2D, 0, 0, 0, width, height, GL_RGBA, GL_UNSIGNED_BYTE, rgba);
+}
+
 void GlBatch::destroy_texture(std::uint32_t texture)
 {
     const GLuint t = texture;

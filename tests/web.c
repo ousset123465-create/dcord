@@ -134,6 +134,52 @@ static void relay_api(const char *key)
     assert(unlink(path) == 0 && rmdir(directory) == 0);
 }
 
+// GET /api/video_frame through handle(): the key is needed, a bad user is refused, decoding off
+// is 409, and with decoding on but no decoder for the user (no camera; the host core has no
+// FFmpeg) it is 404. The 200 body itself is checked in tests/video_frame.c (vframe_build_reply).
+static void video_frame_api(const char *key)
+{
+    char directory[] = "/tmp/web-video-prefs-XXXXXX";
+    assert(mkdtemp(directory));
+    prefs_load(directory, 1);
+    struct { const char *query; int keyed, decode; const char *want; } cases[] = {
+        {"user=42&after=0", 0, 1, "403 Forbidden"},
+        {"user=4x2&after=0", 1, 1, "400 Bad Request"},
+        {"after=0", 1, 1, "400 Bad Request"},
+        {"user=42&after=0", 1, 0, "409 Conflict"},
+        {"user=42&after=0&max_w=640&max_h=360", 1, 1, "404 Not Found"},
+    };
+    for (size_t i = 0; i < sizeof cases / sizeof *cases; i++) {
+        assert(prefs_set("video_decode", cases[i].decode) == 0);
+        int sv[2];
+        assert(socketpair(AF_UNIX, SOCK_STREAM, 0, sv) == 0);
+        char request[512];
+        int length = snprintf(request, sizeof request,
+                              "GET /api/video_frame?%s HTTP/1.0\r\nHost: localhost\r\nX-Discord-Native: 1\r\n"
+                              "X-Core-Key: %s\r\nContent-Length: 0\r\n\r\n",
+                              cases[i].query, cases[i].keyed ? key : "wrong");
+        assert(write(sv[1], request, (size_t)length) == length);
+        handle(sv[0], 1);
+        close(sv[0]);
+        char response[1024];
+        ssize_t n = read(sv[1], response, sizeof response - 1);
+        close(sv[1]);
+        assert(n > 0);
+        response[n] = 0;
+        if (!strstr(response, cases[i].want))
+            printf("video_frame case %zu: %s\n", i, response);
+        assert(strstr(response, cases[i].want));
+    }
+    // The pace table: a user's second frame within the interval waits; another user does not.
+    assert(vframe_pace_take("7", 1000) && !vframe_pace_take("7", 1000 + VFRAME_MIN_INTERVAL_MS - 1));
+    assert(vframe_pace_take("8", 1001) && vframe_pace_take("7", 1000 + VFRAME_MIN_INTERVAL_MS));
+    assert(prefs_set("video_decode", 0) == 0);
+    char path[256];
+    snprintf(path, sizeof path, "%s/prefs-00000001", directory);
+    assert(unlink(path) == 0 && rmdir(directory) == 0);
+    puts("web: /api/video_frame key, user check, 409 decode off, 404 no stream, per-user pace passed");
+}
+
 static void effective_owner_json(void)
 {
     static const char *const owners[] = {"app", "bluetooth", "usb_headset"};
@@ -402,6 +448,7 @@ int main(void)
     assert(core_key_ok(disk, CORE_KEY_LEN) && !core_key_ok(disk, CORE_KEY_LEN - 1));
 
     relay_api(disk);
+    video_frame_api(disk);
 
     // /api/state is open: the login QR only goes to the key holder.
     status_state("login");
