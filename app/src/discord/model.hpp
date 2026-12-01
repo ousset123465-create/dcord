@@ -375,6 +375,8 @@ struct Voice
     // decoding now (prefs video_decode). The call view offers Watch stream for cameras.
     std::set<std::string> cameras;
     std::set<std::string> decoding;
+    std::set<std::string> screens;           // video[].screen: a screen share over the voice connection
+    std::map<std::string, int> quality_tier; // video[].quality_tier (src/video_policy.h) while decoded
 
     UserAudio audio_of(const std::string &user_id) const
     {
@@ -666,6 +668,14 @@ struct Snapshot
         unsigned src_width = 0, src_height = 0;
     };
     VideoView video;
+    // Live camera tiles (src/video_policy.h vthumbs), by user; set by the app each frame.
+    struct VideoThumb
+    {
+        std::uint32_t texture = 0;
+        int width = 0, height = 0;
+        std::uint64_t seq = 0;
+    };
+    std::map<std::string, VideoThumb> thumbs;
     int unread_total = 0;
     int mention_count = 0; // unread mentions
 };

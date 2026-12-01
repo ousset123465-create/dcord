@@ -250,7 +250,10 @@ PersonActions person_actions(const discord::Snapshot &s, const std::string &user
 
 int sheet_rows(const discord::Snapshot &s, const std::string &user_id)
 {
-    return s.voice.cameras.count(user_id) ? kSheetRows + 1 : kSheetRows;
+    // Watch stream for a camera, a screen share, or Go Live (the LIVE / SCREEN badge).
+    const discord::User *u = discord::find_user(s, user_id);
+    const bool video = s.voice.cameras.count(user_id) || s.voice.screens.count(user_id) || (u && u->streaming);
+    return video ? kSheetRows + 1 : kSheetRows;
 }
 
 Rect viewer_band()
@@ -334,6 +337,16 @@ bool VoiceRoom::update(const discord::Snapshot &s, const hui::InputFrame &input,
     const bool live = v.active();
     relay_notice_ = std::max(0.0f, relay_notice_ - dt);
     watch_notice_ = std::max(0.0f, watch_notice_ - dt);
+    // The video badges: every face of the shown room, from cameras, screens and Go Live.
+    badge_clock_ms_ += static_cast<std::int64_t>(dt * 1000.0f);
+    for (const Face &f : faces_in(s, v.active() ? v.channel_id : channel_))
+    {
+        discord::VideoBadges::In in;
+        in.camera = v.cameras.count(f.user.id) != 0;
+        in.screen = v.screens.count(f.user.id) != 0;
+        in.live = f.user.streaming;
+        badges_.update(f.user.id, in, badge_clock_ms_);
+    }
     // The viewer: asked for every frame while it is up (the client stops fetching by itself when
     // these stop coming, whichever way the screen was left); Close or leaving says so at once.
     auto watch = [&](const std::string &user) {
@@ -568,7 +581,7 @@ bool VoiceRoom::update(const discord::Snapshot &s, const hui::InputFrame &input,
                     sheet_ = false;
                     feedback.play(hui::audio::Cue::modal_close);
                 }
-                else if (s.prefs.video_decode <= 0) // the core does not decode: say why, nothing asked
+                else if (s.prefs.video_decode <= 0 || s.prefs.video_mode <= 0) // video off: say why, nothing asked
                 {
                     watch_notice_ = 4.0f;
                     feedback.play(hui::audio::Cue::error, 1.0f, 0.0f, 0.5f);
@@ -878,6 +891,24 @@ void VoiceRoom::draw(const discord::Snapshot &s, DrawList &list) const
         const float cx = kMargin + kFaceR + static_cast<float>(i % kCols) * kCellW;
         const float cy = kRowY + static_cast<float>(i / kCols) * kRowGap;
         draw_face(list, ink_, people[i], cx, cy);
+        // A live tile over the avatar (src/video_policy.h thumbnails), then the CAM/LIVE/SCREEN badge.
+        const auto thumb = s.thumbs.find(people[i].user.id);
+        if (thumb != s.thumbs.end() && thumb->second.texture)
+        {
+            const Rect tile{cx - kFaceR * 1.25f, cy - kFaceR * 0.70f, kFaceR * 2.5f, kFaceR * 1.40f};
+            list.rounded_rect({tile.x - 4.0f, tile.y - 4.0f, tile.w + 8.0f, tile.h + 8.0f}, 16.0f,
+                              people[i].user.speaking ? kCoral : kGround);
+            list.image(thumb->second.texture, tile, gfx::kFullUv, Color::rgb(0xffffff, 1.0f), 12.0f);
+        }
+        const discord::VideoBadge badge = badges_.shown(people[i].user.id);
+        if (badge != discord::VideoBadge::none)
+        {
+            const char *word = discord::video_badge_text(badge);
+            const float bw = badge == discord::VideoBadge::screen ? 104.0f : 70.0f;
+            const Rect pill{cx - bw * 0.5f, cy - kFaceR - 22.0f, bw, 32.0f};
+            list.rounded_rect(pill, 8.0f, badge == discord::VideoBadge::cam ? kRaisedHigh : kCoral);
+            ui::text(list, ink_.fonts.semibold, word, pill.cx(), pill.cy() + 7.0f, 19.0f, kText, gfx::Align::center);
+        }
         // This console's own playback of them: muted for me, or their volume when not 100 %.
         const discord::UserAudio audio = v.audio_of(people[i].user.id);
         if (audio.muted)
@@ -1073,7 +1104,7 @@ void VoiceRoom::draw(const discord::Snapshot &s, DrawList &list) const
             const bool focused = sheet_row_ == i;
             list.rounded_rect(r, 16.0f, focused ? kRaisedHigh : Color::rgb(0x1d2026));
             const bool dim = (i == 2 && !actions.can_add_friend) || (i == 3 && !actions.can_message) ||
-                             (i == kWatchRow && s.prefs.video_decode <= 0);
+                             (i == kWatchRow && (s.prefs.video_decode <= 0 || s.prefs.video_mode <= 0));
             if (i == kWatchRow) // a camera mark at the row's end
             {
                 list.rounded_rect({r.x + r.w - 92.0f, r.cy() - 13.0f, 40.0f, 26.0f}, 6.0f, dim ? kFaint : kCoral);
@@ -1102,7 +1133,7 @@ void VoiceRoom::draw(const discord::Snapshot &s, DrawList &list) const
         }
         if (watch_notice_ > 0.0f)
             ui::text(list, ink_.fonts.regular,
-                     "Video decoding is off on this console: turn on video_decode to watch streams.",
+                     "Video feeds are Off: Settings > Voice > Video feeds to watch streams.",
                      card.x + 32.0f, card.y + card.h - 26.0f, 20.0f, kDnd);
         else if (!s.friend_error.empty())
             ui::text(list, ink_.fonts.regular, fit(ink_.fonts.regular, s.friend_error, 20.0f, card.w - 64.0f),

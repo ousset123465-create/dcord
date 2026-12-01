@@ -369,6 +369,9 @@ int main()
                 renderer.batch().destroy_texture(t), t = 0;
         video_tex = VideoTextures{};
     };
+    // Live camera tiles (src/video_policy.h): two textures per tile like the viewer (an upload
+    // never rewrites the one a frame in flight may read), freed when the tile goes.
+    std::map<std::string, VideoTextures> thumb_tex;
     startup.mark("client-setup", sys::monotonic_us());
     ps5::Pad pad;
     pad.open();
@@ -645,6 +648,48 @@ int main()
             snapshot.video.seq = video_tex.seq;
             snapshot.video.src_width = video_tex.src_w;
             snapshot.video.src_height = video_tex.src_h;
+        }
+        {
+            for (discord::Client::VideoFrame &f : client.take_thumb_frames())
+            {
+                if (f.width <= 0 || f.rgba.size() < static_cast<std::size_t>(f.width) * f.height * 4)
+                    continue;
+                VideoTextures &t = thumb_tex[f.user_id];
+                if (f.width != t.w || f.height != t.h || !t.tex[0])
+                {
+                    for (std::uint32_t &x : t.tex)
+                    {
+                        if (x)
+                            renderer.batch().destroy_texture(x);
+                        x = renderer.batch().create_texture(f.width, f.height, f.rgba.data());
+                    }
+                    t.w = f.width;
+                    t.h = f.height;
+                }
+                else
+                {
+                    t.front ^= 1;
+                    renderer.batch().update_texture(t.tex[t.front], f.width, f.height, f.rgba.data());
+                }
+                t.seq = f.seq;
+            }
+            const std::vector<std::string> active = client.thumb_users();
+            for (auto it = thumb_tex.begin(); it != thumb_tex.end();)
+            {
+                if (std::find(active.begin(), active.end(), it->first) != active.end())
+                {
+                    ++it;
+                    continue;
+                }
+                for (std::uint32_t x : it->second.tex)
+                    if (x)
+                        renderer.batch().destroy_texture(x);
+                it = thumb_tex.erase(it);
+            }
+            snapshot.thumbs.clear();
+            for (const auto &kv : thumb_tex)
+                if (kv.second.tex[0])
+                    snapshot.thumbs[kv.first] = {kv.second.tex[kv.second.front], kv.second.w, kv.second.h, kv.second.seq};
         }
         snapshot.utc_offset_minutes = utc_offset;
         for (const discord::Image &image : client.take_images())

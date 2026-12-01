@@ -7,6 +7,7 @@
 #include <vector>
 
 #include "discord/request.hpp"
+#include "discord/video_badge.hpp"
 #include "screens/draw.hpp"
 
 namespace screens
@@ -71,6 +72,9 @@ class VoiceRoom
     std::string message_user_; // see take_message
     std::string watching_;     // see watching()
     float watch_notice_ = 0.0f; // seconds left of "Video decoding is off" on the sheet
+    // CAM / LIVE / SCREEN on each face (discord/video_badge.hpp), updated in update(), drawn in draw().
+    discord::VideoBadges badges_;
+    std::int64_t badge_clock_ms_ = 0; // update()'s own clock (dt summed)
 };
 
 // A participant's profile card, as the call view shows it (exposed for the host test): who they

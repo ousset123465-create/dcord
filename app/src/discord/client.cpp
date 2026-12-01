@@ -2242,6 +2242,10 @@ void Client::poll_voice()
                         voice.cameras.insert(text(p, "user_id"));
                     if (flag(p, "decoding", false))
                         voice.decoding.insert(text(p, "user_id"));
+                    if (flag(p, "screen", false))
+                        voice.screens.insert(text(p, "user_id"));
+                    if (p.contains("quality_tier") && p["quality_tier"].is_number())
+                        voice.quality_tier[text(p, "user_id")] = clamp_num(num(p, "quality_tier", 0.0), 0, 0, 3);
                 }
     }
     // The call timer: from when this app first saw the connection up (not the core's clock).
