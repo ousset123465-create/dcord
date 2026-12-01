@@ -550,6 +550,27 @@ class DiscordApp final : public app::Concept
             }
             else if (voice_.take_settings()) // Remote Play needs pairing first
                 open_settings(feedback);
+            else if (const std::string who = voice_.take_message(); !who.empty())
+            {
+                // Send message on a participant's profile: their DM, or ask for one and open it
+                // from Home when it arrives (waiting_dm_), the call going on meanwhile.
+                if (const auto dm = context_.snapshot.dm_by_user.find(who); dm != context_.snapshot.dm_by_user.end())
+                {
+                    chat_.open(context_.snapshot, "", dm->second, requests);
+                    route_ = Route::chat;
+                    from_server_ = false;
+                }
+                else
+                {
+                    discord::Request r;
+                    r.kind = discord::Request::Kind::open_dm;
+                    r.user_id = who;
+                    requests.push_back(r);
+                    waiting_dm_ = who;
+                    route_ = Route::home;
+                }
+                fade_.snap(0.0f);
+            }
         }
         else
         {
@@ -627,6 +648,19 @@ class DiscordApp final : public app::Concept
         {
             overlay_prompt_ = overlay_asked_ = true;
             feedback.play(hui::audio::Cue::modal_open);
+        }
+        // The server on screen (the Hub's selection, or the server page): the core resolves the
+        // people in its voice channels first, while the user is looking at them.
+        const std::string shown = route_ == Route::server ? server_.guild()
+                                  : route_ == Route::home ? hub_.selected()
+                                                          : focused_guild_;
+        if (shown != focused_guild_ && context_.snapshot.connection == discord::Connection::ready)
+        {
+            focused_guild_ = shown;
+            discord::Request r;
+            r.kind = discord::Request::Kind::focus_guild;
+            r.guild_id = shown;
+            requests.push_back(r);
         }
         for (const discord::Request &request : requests)
             context_.submit(request);
@@ -715,6 +749,7 @@ class DiscordApp final : public app::Concept
     std::string dismissed_ring_;     // a ring answered or declined: hidden until it ends
     std::string cued_ring_;          // the ring whose chime has played
     bool from_server_ = false; // the open chat came from a server's page
+    std::string focused_guild_; // the server last sent as focus_guild ("" Home)
     bool quitting_ = false;    // the Quit question is up (Circle on Home)
     bool reinstall_quitting_ = false;
     bool overlay_prompt_ = false; // "Load the in-game overlay?" is up

@@ -19,6 +19,9 @@
 
 #include "screens/style.hpp"
 #include "discord/audio_devices.hpp"
+#include "discord/call_clock.hpp"
+#include "discord/video_viewer.hpp"
+#include "screens/hub_model.hpp"
 #include "ui/glyphs.hpp"
 
 namespace screens
@@ -42,6 +45,16 @@ constexpr std::size_t kMaxCells = 12; // up to 11 faces, then a "+N" chip
 constexpr float kCtrlY = 860.0f;
 constexpr float kCtrlR = 62.0f;
 constexpr float kCtrlX[] = {480.0f, 720.0f, 960.0f, 1200.0f, 1440.0f};
+// While a camera is watched: the viewer's band over where the faces were, and the faces in one
+// compact strip under it (every face in a single row, so the grid's navigation is one row too).
+constexpr float kBandY = 214.0f, kBandH = 450.0f;
+constexpr float kStripY = 726.0f, kStripR = 40.0f, kStripGap = 124.0f;
+
+// Columns of the faces' grid: one row while the viewer is up.
+int face_cols(bool watching)
+{
+    return watching ? static_cast<int>(kMaxCells) : kCols;
+}
 
 enum Control : int
 {
@@ -61,15 +74,12 @@ struct Face
     bool deaf = false;
 };
 
-// A person in the room; a stranger shows as "Someone" until their name is known.
+// A person in the room; someone not known yet shows as loading until the core has their name.
 discord::User person_for(const discord::Snapshot &s, const std::string &id)
 {
     if (const discord::User *u = discord::find_user(s, id))
         return *u;
-    discord::User u;
-    u.id = id;
-    u.name = "Someone";
-    return u;
+    return discord::loading_user(id);
 }
 
 const discord::Call *call_in(const discord::Snapshot &s, const std::string &channel)
@@ -110,18 +120,6 @@ std::string calling_who(const discord::Snapshot &s, const std::string &channel)
     return {};
 }
 
-// 42:10, or 1:02:03 past an hour.
-std::string elapsed_text(std::int64_t ms)
-{
-    const long total = static_cast<long>(std::max<std::int64_t>(0, ms) / 1000);
-    char out[32]; // GCC's format-truncation check needs room for any long; hours are capped too
-    if (total >= 3600)
-        std::snprintf(out, sizeof out, "%ld:%02ld:%02ld", std::min(total / 3600, 99999L), (total % 3600) / 60,
-                      total % 60);
-    else
-        std::snprintf(out, sizeof out, "%ld:%02ld", total / 60, total % 60);
-    return out;
-}
 
 // The connection pill's words.
 std::string connection_text(const discord::Voice &v)
@@ -193,13 +191,36 @@ void draw_face(DrawList &list, const Ink &ink, const Face &f, float cx, float cy
         badge(list, cx - kFaceR * 0.72f, cy + kFaceR * 0.72f, 22.0f,
               [](DrawList &l, float x, float y, float s) { headphones(l, x, y, s, kDim, true); });
     ui::text(list, ink.fonts.semibold, fit(ink.fonts.semibold, f.user.name, 28.0f, kCellW - 30.0f), cx,
-             cy + kFaceR + 46.0f, 28.0f, kText, gfx::Align::center);
+             cy + kFaceR + 46.0f, 28.0f, f.user.loading ? kFaint : kText, gfx::Align::center);
     const char *status = f.ringing ? "Ringing…"
                          : speaking ? "Speaking"
                          : f.deaf   ? "Deafened"
                          : f.muted  ? "Muted"
                                     : "In voice";
     ui::text(list, ink.fonts.regular, status, cx, cy + kFaceR + 78.0f, 23.0f, kDim, gfx::Align::center);
+    if (f.ringing)
+        list.pop_opacity();
+}
+
+// A face in the compact strip under the viewer: the picture, the speaking ring, the mute badge
+// and the name; this console's own mute shows as a coral dot.
+void draw_strip_face(DrawList &list, const Ink &ink, const Face &f, bool muted_for_me, float cx, float cy)
+{
+    if (f.ringing)
+        list.push_opacity(0.5f);
+    const bool speaking = f.user.speaking && !f.ringing;
+    if (speaking)
+        list.ring(cx, cy, kStripR + 5.0f, 4.0f, kCoral);
+    discord::User face = f.user;
+    face.voice_room.clear();
+    avatar(list, ink, face, cx, cy, kStripR, false);
+    if (f.muted)
+        badge(list, cx + kStripR * 0.72f, cy + kStripR * 0.72f, 13.0f,
+              [](DrawList &l, float x, float y, float s) { mic_off(l, x, y, s, kDim); });
+    if (muted_for_me)
+        list.circle(cx - kStripR * 0.72f, cy - kStripR * 0.72f, 9.0f, kCoral);
+    ui::text(list, ink.fonts.semibold, fit(ink.fonts.semibold, f.user.name, 20.0f, kStripGap - 14.0f), cx,
+             cy + kStripR + 26.0f, 20.0f, f.user.loading ? kFaint : kText, gfx::Align::center);
     if (f.ringing)
         list.pop_opacity();
 }
@@ -223,7 +244,59 @@ PersonActions person_actions(const discord::Snapshot &s, const std::string &user
         a.friend_label = "Add friend";
         a.can_add_friend = true;
     }
+    a.can_message = user_id != s.me.id && !user_id.empty();
     return a;
+}
+
+int sheet_rows(const discord::Snapshot &s, const std::string &user_id)
+{
+    return s.voice.cameras.count(user_id) ? kSheetRows + 1 : kSheetRows;
+}
+
+Rect viewer_band()
+{
+    return {kMargin, kBandY, 1920.0f - 2.0f * kMargin, kBandH};
+}
+
+Rect viewer_picture(const Rect &band, int width, int height)
+{
+    const Rect area = band.inset(16.0f);
+    const float aspect = width > 0 && height > 0 ? static_cast<float>(width) / static_cast<float>(height) : 16.0f / 9.0f;
+    float w = area.w, h = area.w / aspect;
+    if (h > area.h)
+        h = area.h, w = area.h * aspect;
+    return {area.cx() - w * 0.5f, area.cy() - h * 0.5f, w, h};
+}
+
+Profile profile_of(const discord::Snapshot &s, const std::string &user_id, const std::string &channel)
+{
+    Profile p;
+    const discord::User u = person_for(s, user_id);
+    p.loading = u.loading;
+    p.name = u.name;
+    if (!u.username.empty() && u.username != u.name)
+        p.username = "@" + u.username;
+    else if (!u.username.empty())
+        p.username = "@" + u.username;
+    // Presence is known for friends (and us); for others Discord sends none to this client.
+    if (u.is_friend || user_id == s.me.id)
+        switch (u.presence)
+        {
+        case discord::Presence::online: p.status = "Online"; break;
+        case discord::Presence::idle: p.status = "Idle"; break;
+        case discord::Presence::dnd: p.status = "Do Not Disturb"; break;
+        case discord::Presence::offline: p.status = "Offline"; break;
+        }
+    p.custom_status = u.custom_status;
+    if (u.presence != discord::Presence::offline)
+        p.activity = hub::activity_words(u);
+    for (const discord::Guild &g : s.guilds)
+        for (const discord::Room &r : g.rooms)
+            if (r.id == channel)
+                p.place = "In " + r.name + " · " + g.name;
+    if (p.place.empty())
+        p.place = "In this call";
+    return p;
 }
 
 std::string room_title(const discord::Snapshot &s, const std::string &channel)
@@ -247,6 +320,8 @@ void VoiceRoom::open(const std::string &channel_id)
 {
     channel_ = channel_id;
     focus_ = kMute;
+    watching_.clear(); // a fresh visit starts without the viewer (the client stops on its own)
+    watch_notice_ = 0.0f;
     audio_open_ = audio_list_ = relay_prompt_ = false;
     person_ = -1;
     sheet_ = false;
@@ -258,6 +333,18 @@ bool VoiceRoom::update(const discord::Snapshot &s, const hui::InputFrame &input,
     const discord::Voice &v = s.voice;
     const bool live = v.active();
     relay_notice_ = std::max(0.0f, relay_notice_ - dt);
+    watch_notice_ = std::max(0.0f, watch_notice_ - dt);
+    // The viewer: asked for every frame while it is up (the client stops fetching by itself when
+    // these stop coming, whichever way the screen was left); Close or leaving says so at once.
+    auto watch = [&](const std::string &user) {
+        watching_ = user;
+        discord::Request r;
+        r.kind = discord::Request::Kind::video_watch;
+        r.user_id = user;
+        requests.push_back(r);
+    };
+    if (!watching_.empty())
+        watch(watching_);
     if (s.overlay_pick.seq != relay_seen_)
     {
         relay_seen_ = s.overlay_pick.seq;
@@ -408,6 +495,8 @@ bool VoiceRoom::update(const discord::Snapshot &s, const hui::InputFrame &input,
     {
         const discord::UserAudio audio = v.audio_of(sheet_user_);
         const PersonActions actions = person_actions(s, sheet_user_);
+        const int rows = sheet_rows(s, sheet_user_);
+        sheet_row_ = std::min(sheet_row_, rows - 1); // their camera went off under the cursor
         auto send = [&](int volume, bool muted) {
             discord::Request r;
             r.kind = discord::Request::Kind::voice_user;
@@ -425,7 +514,7 @@ bool VoiceRoom::update(const discord::Snapshot &s, const hui::InputFrame &input,
         else if (input.nav == Direction::up || input.nav == Direction::down)
         {
             const int next = sheet_row_ + (input.nav == Direction::down ? 1 : -1);
-            if (next >= 0 && next < 3)
+            if (next >= 0 && next < rows)
             {
                 sheet_row_ = next;
                 feedback.play(hui::audio::Cue::focus);
@@ -465,16 +554,43 @@ bool VoiceRoom::update(const discord::Snapshot &s, const hui::InputFrame &input,
                 requests.push_back(r);
                 feedback.play(hui::audio::Cue::select);
             }
+            else if (sheet_row_ == 3 && actions.can_message) // the app opens their DM (take_message)
+            {
+                message_user_ = sheet_user_;
+                sheet_ = false;
+                feedback.play(hui::audio::Cue::open);
+            }
+            else if (sheet_row_ == kWatchRow && rows > kWatchRow)
+            {
+                if (watching_ == sheet_user_) // Stop watching
+                {
+                    watch({});
+                    sheet_ = false;
+                    feedback.play(hui::audio::Cue::modal_close);
+                }
+                else if (s.prefs.video_decode <= 0) // the core does not decode: say why, nothing asked
+                {
+                    watch_notice_ = 4.0f;
+                    feedback.play(hui::audio::Cue::error, 1.0f, 0.0f, 0.5f);
+                }
+                else
+                {
+                    watch(sheet_user_);
+                    sheet_ = false;
+                    feedback.play(hui::audio::Cue::open);
+                }
+            }
             else
                 feedback.play(hui::audio::Cue::error, 1.0f, 0.0f, 0.5f);
         }
         return true;
     }
+    const int cols = face_cols(!watching_.empty());
     if (person_ >= 0)
     {
         person_ = std::min(person_, reachable - 1);
         if (person_ < 0 || input.is_pressed(Action::back) ||
-            (input.nav == Direction::down && person_ + kCols >= reachable))
+            (input.nav == Direction::down && person_ + cols >= reachable))
         {
             person_ = -1; // back to the controls
             feedback.play(hui::audio::Cue::focus, 0.96f);
@@ -486,15 +602,15 @@ bool VoiceRoom::update(const discord::Snapshot &s, const hui::InputFrame &input,
         else if (input.nav == Direction::right)
             next = person_ + 1;
         else if (input.nav == Direction::up)
-            next = person_ - kCols;
+            next = person_ - cols;
         else if (input.nav == Direction::down)
-            next = std::min(person_ + kCols, reachable - 1);
+            next = std::min(person_ + cols, reachable - 1);
         if (next != person_)
         {
             if (next >= 0 && next < reachable)
             {
                 person_ = next;
-                feedback.play(hui::audio::Cue::focus, 1.0f + 0.02f * static_cast<float>(next % kCols));
+                feedback.play(hui::audio::Cue::focus, 1.0f + 0.02f * static_cast<float>(next % cols));
             }
             else
                 feedback.play(hui::audio::Cue::error, 1.0f, 0.0f, 0.5f);
@@ -521,8 +637,14 @@ bool VoiceRoom::update(const discord::Snapshot &s, const hui::InputFrame &input,
     if (input.nav == Direction::up && reachable > 0)
     {
         // Into the faces: the last row, nearest the controls.
-        person_ = (reachable - 1) / kCols * kCols;
+        person_ = (reachable - 1) / cols * cols;
         feedback.play(hui::audio::Cue::focus, 1.04f);
+        return true;
+    }
+    if (input.is_pressed(Action::back) && !watching_.empty()) // Circle closes the viewer first
+    {
+        watch({});
+        feedback.play(hui::audio::Cue::modal_close);
         return true;
     }
     if (input.is_pressed(Action::back))
@@ -586,6 +708,8 @@ bool VoiceRoom::update(const discord::Snapshot &s, const hui::InputFrame &input,
         }
         else if (focus_ == kLeave)
         {
+            if (!watching_.empty())
+                watch({});
             discord::Request r;
             r.kind = discord::Request::Kind::voice_leave;
             requests.push_back(r);
@@ -614,9 +738,10 @@ void VoiceRoom::draw(const discord::Snapshot &s, DrawList &list) const
     else if (here)
     {
         list.circle(kMargin + 9.0f, 140.0f, 9.0f, kCoral);
+        // The call timer from this app's own clock (call_clock.hpp): ticks every second by itself.
+        const std::string timer = discord::call_timer(v, discord::steady_now_ms());
         const std::string line = std::to_string(v.member_count) + (dm ? " in call" : " in voice") +
-                                 (v.state == discord::VoiceState::connected ? " · " + elapsed_text(s.now_ms - v.since_ms)
-                                                                              : std::string());
+                                 (timer.empty() ? std::string() : " · " + timer);
         ui::text(list, ink_.fonts.regular, line, kMargin + 28.0f, 150.0f, 28.0f, kDim);
         if (v.state == discord::VoiceState::connected)
         {
@@ -666,11 +791,89 @@ void VoiceRoom::draw(const discord::Snapshot &s, DrawList &list) const
     list.circle(pill.x + 36.0f, pill.cy(), 9.0f, here ? connection_dot(v) : kFaint);
     ui::text(list, ink_.fonts.regular, link, pill.x + 60.0f, pill.cy() + 9.0f, 24.0f, kText);
 
+    // The viewer: the watched camera over the faces (discord/video_viewer.hpp for the states).
+    const bool watching = !watching_.empty();
+    if (watching)
+    {
+        using VState = discord::VideoViewer::State;
+        const discord::Snapshot::VideoView &vv = s.video;
+        const bool ours = vv.user_id == watching_;
+        // Until the client has taken the watch (a frame or two), it is waiting.
+        const VState state = ours ? static_cast<VState>(vv.state) : VState::waiting;
+        const Rect band = viewer_band();
+        list.rounded_rect(band, 24.0f, kRaised);
+        const Rect pic = viewer_picture(band, ours ? vv.width : 0, ours ? vv.height : 0);
+        list.rounded_rect(pic, 14.0f, Color::rgb(0x000000));
+        const bool picture = ours && vv.texture && (state == VState::playing || state == VState::ended);
+        if (picture)
+            list.image(vv.texture, pic, gfx::kFullUv, Color::rgb(0xffffff, state == VState::ended ? 0.35f : 1.0f), 14.0f);
+        const char *words = discord::video_state_text(state);
+        if (*words)
+        {
+            ui::text(list, ink_.fonts.semibold, words, pic.cx(), pic.cy() + 4.0f, 34.0f,
+                     state == VState::ended ? kText : kDim, gfx::Align::center);
+            if (state == VState::disabled)
+                ui::text(list, ink_.fonts.regular, "Turn on video decoding (video_decode) to watch", pic.cx(),
+                         pic.cy() + 48.0f, 23.0f, kFaint, gfx::Align::center);
+        }
+        // Whose, and what: CAM always, LIVE while frames arrive.
+        const discord::User who = person_for(s, watching_);
+        const std::string name = fit(ink_.fonts.semibold, who.name, 28.0f, 420.0f);
+        const float nw = ink_.fonts.semibold.measure(name, 28.0f);
+        const Rect tag{band.x + 30.0f, band.y + 28.0f, nw + 40.0f, 48.0f};
+        list.rounded_rect(tag, 24.0f, Color::rgb(0x0d0e12, 0.72f));
+        ui::text(list, ink_.fonts.semibold, name, tag.x + 20.0f, tag.cy() + 10.0f, 28.0f, kText);
+        float tx = tag.x + tag.w + 10.0f;
+        if (state == VState::playing)
+        {
+            const Rect live{tx, tag.y + 8.0f, 74.0f, 32.0f};
+            list.rounded_rect(live, 8.0f, kDnd);
+            ui::text(list, ink_.fonts.semibold, "LIVE", live.cx(), live.cy() + 7.0f, 19.0f, kText, gfx::Align::center);
+            tx += live.w + 8.0f;
+        }
+        const Rect cam{tx, tag.y + 8.0f, 66.0f, 32.0f};
+        list.rounded_rect(cam, 8.0f, kRaisedHigh);
+        ui::text(list, ink_.fonts.semibold, "CAM", cam.cx(), cam.cy() + 7.0f, 19.0f, kText, gfx::Align::center);
+        // The close action, top right of the band: Circle.
+        const ui::Hint close_hint[] = {{ui::Button::circle, "Close video"}};
+        ui::HintLayout cl;
+        cl.size = 30.0f;
+        cl.text_size = 21.0f;
+        cl.cy = band.y + 52.0f;
+        cl.item_gap = 30.0f;
+        ui::draw_hints(list, ink_.fonts, hint_glyphs(), close_hint, 1, band.x + band.w - 30.0f, true, cl);
+        if (picture && vv.src_width && vv.src_width != static_cast<unsigned>(vv.width))
+            ui::text(list, ink_.fonts.regular,
+                     std::to_string(vv.width) + "×" + std::to_string(vv.height) + " from " +
+                         std::to_string(vv.src_width) + "×" + std::to_string(vv.src_height),
+                     band.x + band.w - 30.0f, band.y + band.h - 24.0f, 19.0f, kFaint, gfx::Align::right);
+    }
+
     // Faces.
     const std::vector<Face> people = faces_in(s, channel);
     const bool chip = people.size() > kMaxCells;
     const std::size_t shown = chip ? kMaxCells - 1 : people.size();
-    for (std::size_t i = 0; i < shown; ++i)
+    // In the strip: centred, one row (face_cols), as the navigation has it.
+    const std::size_t strip_n = chip ? kMaxCells : people.size();
+    const float strip_x0 = 960.0f - (static_cast<float>(strip_n) - 1.0f) * kStripGap * 0.5f;
+    for (std::size_t i = 0; watching && i < shown; ++i)
+    {
+        const float cx = strip_x0 + static_cast<float>(i) * kStripGap;
+        draw_strip_face(list, ink_, people[i], v.audio_of(people[i].user.id).muted, cx, kStripY);
+        if (people[i].user.id == watching_) // whose stream is up
+            list.ring(cx, kStripY, kStripR + 11.0f, 2.0f, kDnd);
+        if (person_ == static_cast<int>(i))
+            focus_outline(list, {cx - kStripR - 8.0f, kStripY - kStripR - 8.0f, 2 * kStripR + 16.0f, 2 * kStripR + 16.0f},
+                          kStripR + 8.0f, 1.0f);
+    }
+    if (watching && chip)
+    {
+        const float cx = strip_x0 + static_cast<float>(shown) * kStripGap;
+        list.circle(cx, kStripY, kStripR, kRaised);
+        ui::text(list, ink_.fonts.semibold, "+" + std::to_string(people.size() - shown), cx, kStripY + 9.0f, 26.0f,
+                 kText, gfx::Align::center);
+    }
+    for (std::size_t i = 0; !watching && i < shown; ++i)
     {
         const float cx = kMargin + kFaceR + static_cast<float>(i % kCols) * kCellW;
         const float cy = kRowY + static_cast<float>(i / kCols) * kRowGap;
@@ -697,7 +900,7 @@ void VoiceRoom::draw(const discord::Snapshot &s, DrawList &list) const
             focus_outline(list, {cx - kFaceR - 10.0f, cy - kFaceR - 10.0f, 2 * kFaceR + 20.0f, 2 * kFaceR + 20.0f},
                           kFaceR + 10.0f, 1.0f);
     }
-    if (chip)
+    if (chip && !watching)
     {
         const std::size_t i = shown;
         const float cx = kMargin + kFaceR + static_cast<float>(i % kCols) * kCellW;
@@ -762,7 +965,7 @@ void VoiceRoom::draw(const discord::Snapshot &s, DrawList &list) const
     }
 
     const ui::Hint hints[] = {{ui::Button::cross, person_ >= 0 ? "Person" : "Select"},
-                              {ui::Button::circle, "Back"},
+                              {ui::Button::circle, watching && person_ < 0 ? "Close video" : "Back"},
                               {ui::Button::square, "Mute"},
                               {ui::Button::triangle, "Deafen"},
                               {ui::Button::dpad, person_ >= 0 ? "People" : "Up: people"}};
@@ -817,29 +1020,65 @@ void VoiceRoom::draw(const discord::Snapshot &s, DrawList &list) const
         }
     }
 
-    // A participant's sheet: this console's own playback of them, and Add friend.
+    // A participant's profile card: who they are and what they are doing (as Discord's profile
+    // popout shows it, basics only), then this console's own playback of them, the friend
+    // action and Send message.
     if (sheet_)
     {
         const discord::User who = person_for(s, sheet_user_);
+        const Profile profile = profile_of(s, sheet_user_, channel);
         const discord::UserAudio audio = v.audio_of(sheet_user_);
         const PersonActions actions = person_actions(s, sheet_user_);
         list.rounded_rect({0, 0, 1920, 1080}, 0.0f, Color::rgb(0x0d0e12, 0.6f));
-        const Rect card{560.0f, 250.0f, 800.0f, 560.0f};
+        const Rect card{460.0f, 60.0f, 1000.0f, 900.0f};
         list.shadow(card, 26.0f, 50.0f, Color::rgb(0, 0.5f));
         list.rounded_rect(card, 26.0f, kRaised);
+        list.rounded_rect({card.x, card.y, card.w, 120.0f}, 26.0f, kRaisedHigh); // the banner band
+        list.rounded_rect({card.x, card.y + 94.0f, card.w, 26.0f}, 0.0f, kRaisedHigh);
         discord::User face = who;
         face.voice_room.clear();
-        avatar(list, ink_, face, card.x + 90.0f, card.y + 92.0f, 52.0f);
-        ui::text(list, ink_.fonts.display, fit(ink_.fonts.display, who.name, 44.0f, card.w - 200.0f), card.x + 168.0f,
-                 card.y + 96.0f, 44.0f, kText);
-        ui::text(list, ink_.fonts.regular, "Only you hear these changes", card.x + 168.0f, card.y + 134.0f, 21.0f, kDim);
-        const char *labels[] = {"Mute for me", "Volume", actions.friend_label};
-        for (int i = 0; i < 3; ++i)
+        list.circle(card.x + 110.0f, card.y + 124.0f, 72.0f, kRaised);
+        avatar(list, ink_, face, card.x + 110.0f, card.y + 124.0f, 64.0f, profile.status.size() > 0);
+        float ty = card.y + 248.0f;
+        ui::text(list, ink_.fonts.display, fit(ink_.fonts.display, profile.name, 44.0f, card.w - 96.0f), card.x + 48.0f,
+                 ty, 44.0f, profile.loading ? kFaint : kText);
+        ty += 38.0f;
+        if (!profile.username.empty())
         {
-            const Rect r{card.x + 32.0f, card.y + 176.0f + static_cast<float>(i) * 104.0f, card.w - 64.0f, 88.0f};
+            ui::text(list, ink_.fonts.regular, fit(ink_.fonts.regular, profile.username, 24.0f, card.w - 96.0f),
+                     card.x + 48.0f, ty, 24.0f, kDim);
+            ty += 36.0f;
+        }
+        // Status, then the custom status, the activity and where they are.
+        std::string status = profile.status;
+        if (!profile.custom_status.empty())
+            status += (status.empty() ? "" : " · ") + profile.custom_status;
+        const std::string lines[] = {status, profile.activity, profile.place};
+        for (const std::string &line : lines)
+            if (!line.empty())
+            {
+                ui::text(list, ink_.fonts.regular, fit(ink_.fonts.regular, line, 23.0f, card.w - 96.0f), card.x + 48.0f,
+                         ty, 23.0f, &line == &lines[2] ? kFaint : kText);
+                ty += 34.0f;
+            }
+        ui::text(list, ink_.fonts.regular, "Mute and volume: only you hear these changes", card.x + 48.0f,
+                 card.y + 470.0f, 20.0f, kFaint);
+        const int rows = sheet_rows(s, sheet_user_);
+        const char *labels[] = {"Mute for me", "Volume", actions.friend_label, "Send message",
+                                watching_ == sheet_user_ ? "Stop watching" : "Watch stream"};
+        const float pitch = rows > kSheetRows ? 80.0f : 94.0f; // five rows still fit the card
+        for (int i = 0; i < rows; ++i)
+        {
+            const Rect r{card.x + 32.0f, card.y + 490.0f + static_cast<float>(i) * pitch, card.w - 64.0f, pitch - 12.0f};
             const bool focused = sheet_row_ == i;
             list.rounded_rect(r, 16.0f, focused ? kRaisedHigh : Color::rgb(0x1d2026));
-            const bool dim = i == 2 && !actions.can_add_friend;
+            const bool dim = (i == 2 && !actions.can_add_friend) || (i == 3 && !actions.can_message) ||
+                             (i == kWatchRow && s.prefs.video_decode <= 0);
+            if (i == kWatchRow) // a camera mark at the row's end
+            {
+                list.rounded_rect({r.x + r.w - 92.0f, r.cy() - 13.0f, 40.0f, 26.0f}, 6.0f, dim ? kFaint : kCoral);
+                list.triangle({r.x + r.w - 54.0f, r.cy() - 10.0f, 20.0f, 20.0f}, dim ? kFaint : kCoral, 0.0f, -1.5708f);
+            }
             ui::text(list, ink_.fonts.semibold, labels[i], r.x + 28.0f, r.cy() + 9.0f, 27.0f, dim ? kFaint : kText);
             if (i == 0) // a switch
             {
@@ -861,7 +1100,11 @@ void VoiceRoom::draw(const discord::Snapshot &s, DrawList &list) const
             if (focused)
                 focus_outline(list, r, 16.0f, 1.0f);
         }
-        if (!s.friend_error.empty())
+        if (watch_notice_ > 0.0f)
+            ui::text(list, ink_.fonts.regular,
+                     "Video decoding is off on this console: turn on video_decode to watch streams.",
+                     card.x + 32.0f, card.y + card.h - 26.0f, 20.0f, kDnd);
+        else if (!s.friend_error.empty())
             ui::text(list, ink_.fonts.regular, fit(ink_.fonts.regular, s.friend_error, 20.0f, card.w - 64.0f),
                      card.x + 32.0f, card.y + card.h - 26.0f, 20.0f, kDnd);
         const ui::Hint sheet_hints[] = {{ui::Button::cross, sheet_row_ == 1 ? "100%" : "Select"},

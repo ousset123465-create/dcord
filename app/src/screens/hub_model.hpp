@@ -126,6 +126,62 @@ inline int folder_unread(const discord::Snapshot &s, const discord::GuildFolder 
     return n;
 }
 
+// ---- voice activity on the rail ----
+// People in a server's voice channels, for the badge on its icon; mine: we are in one of them.
+struct GuildVoice
+{
+    int people = 0;
+    bool mine = false;
+    std::string channel_id; // where we are, when mine
+    bool active() const
+    {
+        return people > 0;
+    }
+};
+
+inline GuildVoice guild_voice(const discord::Snapshot &s, const discord::Guild &g)
+{
+    GuildVoice out;
+    for (const discord::Room &r : g.rooms)
+    {
+        if (const auto seats = s.seats.find(r.id); seats != s.seats.end())
+            out.people += static_cast<int>(seats->second.size());
+        if (s.voice.active() && s.voice.channel_id == r.id)
+        {
+            out.mine = true;
+            out.channel_id = r.id;
+        }
+    }
+    return out;
+}
+
+// A closed folder: everyone in voice across its servers.
+inline GuildVoice folder_voice(const discord::Snapshot &s, const discord::GuildFolder &f)
+{
+    GuildVoice out;
+    for (const std::string &id : f.guild_ids)
+        if (const discord::Guild *g = discord::find_guild(s, id))
+        {
+            const GuildVoice v = guild_voice(s, *g);
+            out.people += v.people;
+            if (v.mine)
+            {
+                out.mine = true;
+                out.channel_id = v.channel_id;
+            }
+        }
+    return out;
+}
+
+// The rail's tooltip for a server with people in voice: "3 in voice", "In call · 4 in voice".
+inline std::string voice_tooltip(const GuildVoice &v)
+{
+    if (!v.active())
+        return {};
+    const std::string people = std::to_string(v.people) + " in voice";
+    return v.mine ? "In call · " + people : people;
+}
+
 // ---- the channel column of a server ----
 struct ChannelRow
 {
@@ -147,6 +203,7 @@ struct ChannelRow
     bool unread = false, mention = false;
     int mentions = 0;
     bool connected = false; // voice: the call we are in; member: that person is us
+    bool loading = false;   // member: not known yet (the core is asking): "Loading…", not a name
     bool focusable() const
     {
         return kind != Kind::member;
@@ -236,7 +293,8 @@ inline std::vector<ChannelRow> channel_rows(const discord::Snapshot &s, const di
                 m.id = seat.user_id;
                 m.channel_id = r.id;
                 const discord::User *u = discord::find_user(s, seat.user_id);
-                m.name = u ? u->name : seat.user_id == s.me.id ? s.me.name : std::string("Someone");
+                m.loading = seat.user_id != s.me.id && (!u || u->loading || u->name.empty());
+                m.name = m.loading ? discord::loading_user(seat.user_id).name : u ? u->name : s.me.name;
                 m.connected = seat.user_id == s.me.id;
                 out.push_back(m);
             }

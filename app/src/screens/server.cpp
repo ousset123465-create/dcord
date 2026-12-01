@@ -14,6 +14,7 @@
 #include <string>
 #include <vector>
 
+#include "discord/call_clock.hpp"
 #include "screens/style.hpp"
 #include "ui/glyphs.hpp"
 
@@ -220,7 +221,10 @@ void Server::draw(const discord::Snapshot &s, DrawList &list) const
         ui::text(list, ink_.fonts.semibold, fit(ink_.fonts.semibold, room.name, 32.0f, r.w - 130.0f), r.x + 106.0f,
                  r.y + 56.0f, 32.0f, kText);
         // Who is in it; who is talking needs the voice connection itself.
-        const std::string in = empty ? std::string("Empty") : std::to_string(room.member_count) + " in room";
+        const bool in_call = s.voice.active() && s.voice.channel_id == room.id;
+        const std::string timer = in_call ? discord::call_timer(s.voice, discord::steady_now_ms()) : std::string();
+        const std::string in = (empty ? std::string("Empty") : std::to_string(room.member_count) + " in room") +
+                               (timer.empty() ? std::string() : " · " + timer);
         ui::text(list, ink_.fonts.regular, in, r.x + 106.0f, r.y + 90.0f, 24.0f, Color::rgb(0xd8dbe2));
         const float ay = r.y + r.h - 50.0f;
         float ax = r.x + 52.0f;
@@ -229,10 +233,11 @@ void Server::draw(const discord::Snapshot &s, DrawList &list) const
         {
             if (drawn == 4)
                 break;
-            if (const discord::User *u = discord::find_user(s, id))
             {
+                // Someone not known yet shows as loading, in their place, not skipped.
+                const discord::User *u = discord::find_user(s, id);
                 list.circle(ax, ay, 30.0f, kGround);
-                discord::User face = *u;
+                discord::User face = u ? *u : discord::loading_user(id);
                 face.voice_room.clear();
                 avatar(list, ink_, face, ax, ay, 26.0f, false);
                 ax += 52.0f;

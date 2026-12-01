@@ -22,6 +22,8 @@
 #include "discord/model.hpp"
 #include "discord/request.hpp"
 #include "discord/core_connection.hpp"
+#include "discord/call_clock.hpp"
+#include "discord/member_resolve.hpp"
 #include "discord/video_viewer.hpp"
 
 namespace discord
@@ -151,6 +153,11 @@ class Client
         std::string name, avatar_url;
     };
     std::map<std::string, Person> people_; // the people cache by user id (client thread)
+    CallClock call_clock_;          // the call timer's start (client thread, poll_voice)
+    MemberTracker members_;         // the focused server's "Loading…" faces, for the log (client thread)
+    std::string focus_guild_;       // the server on screen, sent once with the next /api/chat
+    bool focus_pending_ = false;
+    std::int64_t voice_since_ = 0;  // call_clock_'s last answer
     bool people_loaded_ = false, people_dirty_ = false;
     std::int64_t people_saved_ms_ = 0;
 };

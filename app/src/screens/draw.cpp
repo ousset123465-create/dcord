@@ -14,6 +14,7 @@
 #include <cstdio>
 
 #include "discord/emoji.hpp"
+#include "discord/call_clock.hpp"
 #include "screens/style.hpp"
 
 namespace screens
@@ -98,6 +99,15 @@ void avatar(DrawList &list, const Ink &ink, const discord::User &user, float cx,
     const bool in_voice = !user.voice_room.empty();
     if (in_voice)
         list.ring(cx, cy, radius + 5.0f, 4.0f, kOnline);
+    if (user.loading && user.avatar_url.empty())
+    {
+        // Not known yet: a plain disc with three dots, never another person's art or letter.
+        list.circle(cx, cy, radius, kRaisedHigh);
+        const float d = std::max(2.0f, radius * 0.11f);
+        for (int i = -1; i <= 1; ++i)
+            list.circle(cx + static_cast<float>(i) * d * 3.0f, cy, d, kFaint);
+        return;
+    }
     art_circle(list, ink, user.art, initial(user.name), cx, cy, radius, user.avatar_url);
     if (!show_status)
         return;
@@ -305,9 +315,14 @@ std::string voice_status(const discord::Voice &voice)
     case discord::VoiceState::securing:
         return "Securing…";
     case discord::VoiceState::connected:
+    {
+        // The call timer (call_clock.hpp), as Discord shows it under the room's name.
+        const std::string timer = discord::call_timer(voice, discord::steady_now_ms());
+        const std::string tail = timer.empty() ? std::string() : " · " + timer;
         if (voice.guild_id.empty()) // a DM call
-            return "Call with " + room;
-        return "In " + room + " · " + std::to_string(voice.member_count);
+            return "Call with " + room + tail;
+        return "In " + room + " · " + std::to_string(voice.member_count) + tail;
+    }
     case discord::VoiceState::error:
         return "Voice lost";
     case discord::VoiceState::idle:

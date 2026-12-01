@@ -409,9 +409,10 @@ User user_from(const json &u)
 {
     User user;
     user.id = text(u, "id");
+    user.username = text(u, "username");
     user.name = text(u, "global_name");
     if (user.name.empty())
-        user.name = text(u, "username");
+        user.name = user.username;
     const std::string avatar = text(u, "avatar");
     if (!avatar.empty())
         user.avatar_url = "https://cdn.discordapp.com/avatars/" + user.id + "/" + avatar + ".png?size=128";
@@ -1797,8 +1798,14 @@ void Client::poll_chat()
 {
     chat_dirty_ = false; // before asking: an event during the request asks again
     const long long held = chat_version_;
-    const Reply reply = http(port_, "GET", held >= 0 ? "/api/chat?v=" + std::to_string(held) : "/api/chat", {},
-                             kChatMax);
+    // The server on screen rides along once: the core asks for its unknown voice members first.
+    std::string focus;
+    if (focus_pending_ && !focus_guild_.empty())
+        focus = "focus=" + focus_guild_;
+    focus_pending_ = false;
+    const std::string query = held >= 0 ? "?v=" + std::to_string(held) + (focus.empty() ? "" : "&" + focus)
+                                        : (focus.empty() ? std::string() : "?" + focus);
+    const Reply reply = http(port_, "GET", "/api/chat" + query, {}, kChatMax);
     last_chat_ms_ = now_ms();
     if (reply.status != 200) // 304: what the snapshot holds is current
         return;
@@ -1832,6 +1839,8 @@ void Client::poll_chat()
     apply_tree(next, tree);
     remember_people(next);
     refresh_mentions(next);
+    if (const std::string line = members_.update(next, steady_ms()); !line.empty())
+        hui::sys::log("[CLIENT] %s", line.c_str());
     std::lock_guard<std::mutex> lock(mutex_);
     // What the events thread changed meanwhile is newer than the copy: carry it over.
     next.messages = std::move(snapshot_.messages);
@@ -2106,6 +2115,12 @@ bool Client::poll_events()
         if (type == "CALL") // a DM call changed: its calls come with the tree
         {
             chat_dirty_ = true;
+            continue;
+        }
+        if (type == "MEMBERS") // names and faces for people in voice: refresh the tree now
+        {
+            chat_dirty_ = true;
+            last_chat_ms_ = 0;
             continue;
         }
         if (type == "MESSAGE_CREATE")

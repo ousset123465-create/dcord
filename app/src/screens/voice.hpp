@@ -29,6 +29,19 @@ class VoiceRoom
     bool update(const discord::Snapshot &snapshot, const hui::InputFrame &input, float dt,
                 hui::ui::Feedback &feedback, std::vector<discord::Request> &requests);
     void draw(const discord::Snapshot &snapshot, DrawList &list) const;
+    // Send message on a participant's profile: their user id, once ("" when not asked).
+    std::string take_message()
+    {
+        std::string out;
+        out.swap(message_user_);
+        return out;
+    }
+    // Whose camera the viewer shows ("" none). While set, update() asks the client for it every
+    // frame (Request::video_watch); leaving the screen or Close stops it.
+    const std::string &watching() const
+    {
+        return watching_;
+    }
     // The user asked to open Settings (to pair Go Live); reading clears it.
     bool take_settings()
     {
@@ -53,15 +66,41 @@ class VoiceRoom
     // for this console only (mute for me, volume 0-200 %) plus Add friend.
     int person_ = -1;        // focused face; -1: the controls have the focus
     bool sheet_ = false;     // the person's sheet is open
-    int sheet_row_ = 0;      // 0 mute for me, 1 volume, 2 add friend
+    int sheet_row_ = 0;      // 0 mute for me, 1 volume, 2 friend, 3 send message
     std::string sheet_user_; // whose sheet (a face may move as people come and go)
+    std::string message_user_; // see take_message
+    std::string watching_;     // see watching()
+    float watch_notice_ = 0.0f; // seconds left of "Video decoding is off" on the sheet
 };
+
+// A participant's profile card, as the call view shows it (exposed for the host test): who they
+// are and what they are doing, from what the snapshot knows. Basics only: no roles.
+struct Profile
+{
+    std::string name;     // display name, "Loading…" while unknown
+    std::string username; // "@handle", "" when not known
+    std::string status;   // "Online", "Idle", "Do Not Disturb", "Offline"; "" when not known (not a friend)
+    std::string custom_status;
+    std::string activity; // "Playing Chess", "Listening to Spotify · Song"
+    std::string place;    // "In Lounge · Alpha", "In this call"
+    bool loading = false;
+};
+Profile profile_of(const discord::Snapshot &snapshot, const std::string &user_id, const std::string &channel_id);
+// The sheet's rows, top to bottom; a fifth, Watch stream, when the person has a camera on.
+inline constexpr int kSheetRows = 4;
+inline constexpr int kWatchRow = 4;
+int sheet_rows(const discord::Snapshot &snapshot, const std::string &user_id);
+// The viewer's band over the faces while a camera is watched, and the picture's place in it
+// (letterboxed to the frame's aspect; 16:9 before the first frame). Exposed for the host test.
+Rect viewer_band();
+Rect viewer_picture(const Rect &band, int width, int height);
 
 // One participant's friend action, as the sheet offers it (exposed for the host test).
 struct PersonActions
 {
     bool can_add_friend = false;   // not us, not a friend, no request either way
     const char *friend_label = ""; // "Add friend", "Friends", "Request sent", "Wants to be friends", "You"
+    bool can_message = false;      // not us: Send message opens (or creates) the DM
 };
 PersonActions person_actions(const discord::Snapshot &snapshot, const std::string &user_id);
 

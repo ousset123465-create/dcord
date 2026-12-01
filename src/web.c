@@ -1055,7 +1055,10 @@ static void handle(int c, int local)
         reply(c, "200 OK", "application/json", "{\"ok\":true}", 11);
     } else if (get && strcmp(path, "/api/chat") == 0) {
         // ?v=: the version the app holds; unchanged, nothing is sent.
-        char v[24] = "";
+        char v[24] = "", focus[32];
+        // ?focus=: the server the app now shows; its unknown voice members are asked for first.
+        if (query_get(query, "focus", focus, sizeof focus) == 0 && is_id(focus))
+            chat_focus_guild(focus);
         if (query_get(query, "v", v, sizeof v) == 0 && v[0] && strtol(v, NULL, 10) == chat_tree_version())
             reply(c, "304 Not Modified", "application/json", "", 0);
         else

@@ -13,6 +13,7 @@
 #include <string>
 #include <vector>
 
+#include "discord/call_clock.hpp"
 #include "screens/style.hpp"
 #include "ui/glyphs.hpp"
 
@@ -186,10 +187,54 @@ discord::User face_of(const discord::Snapshot &s, const std::string &id, const s
 {
     if (const discord::User *u = discord::find_user(s, id))
         return *u;
+    if (fallback_name.empty() || fallback_name == discord::loading_user(id).name)
+        return discord::loading_user(id); // asked for (op 8): "Loading…", not a made-up name
     discord::User u;
     u.id = id;
-    u.name = fallback_name.empty() ? std::string("Someone") : fallback_name;
+    u.name = fallback_name;
     return u;
+}
+
+// The rail's voice badge: a small speaker on a disc in the icon's lower left corner, green
+// when we are in a call there. Drawn over the icon; the rail's layout does not move.
+void voice_badge(DrawList &list, float cx, float cy, bool mine)
+{
+    const float bx = cx - kRailR * 0.74f, by = cy + kRailR * 0.74f, r = 13.0f;
+    list.circle(bx, by, r + 4.0f, kRailGround);
+    list.circle(bx, by, r, mine ? kOnline : kRaisedHigh);
+    speaker(list, bx, by, 16.0f, mine ? kGround : kOnline);
+}
+
+// Pictures wanted soon (faces in the selected server's voice channels, DMs, friends): asked for
+// before they scroll into view, so they are there when the user gets to them. Disk-cached ones
+// load at once; the rest download. Capped, so a huge friends list does not crowd the GPU.
+void prefetch_faces(const Ink &ink, const discord::Snapshot &s, const std::string &guild_id)
+{
+    if (!ink.art.remote)
+        return;
+    int budget = 160;
+    auto want = [&](const std::string &user_id) {
+        if (budget <= 0)
+            return;
+        if (const discord::User *u = discord::find_user(s, user_id); u && !u->avatar_url.empty())
+        {
+            ink.art.remote(u->avatar_url);
+            --budget;
+        }
+    };
+    if (const discord::Guild *g = guild_id.empty() ? nullptr : discord::find_guild(s, guild_id))
+        for (const discord::Room &r : g->rooms)
+            if (const auto seats = s.seats.find(r.id); seats != s.seats.end())
+                for (const discord::VoiceSeat &seat : seats->second)
+                    want(seat.user_id);
+    int dms = 0;
+    for (const discord::Conversation &c : s.dms)
+        if (!c.user_id.empty() && dms++ < 40)
+            want(c.user_id);
+    int friends = 0;
+    for (const discord::User &u : s.friends)
+        if (u.is_friend && friends++ < 60)
+            want(u.id);
 }
 
 void draw_hints(DrawList &list, const Ink &ink, const ui::Hint *hints, int count)
@@ -466,6 +511,7 @@ void Hub::update(const discord::Snapshot &s, const hui::InputFrame &input, float
 
 void Hub::draw(const discord::Snapshot &s, DrawList &list) const
 {
+    prefetch_faces(ink_, s, selected_); // first: what is on screen asks after, and is fetched first
     list.rounded_rect({0, 0, 1920, 1080}, 0.0f, kGround);
     draw_content(s, list);
     draw_column(s, list);
@@ -501,6 +547,7 @@ void Hub::draw_rail(const discord::Snapshot &s, DrawList &list) const
                               (it.kind == RailItem::Kind::guild && it.id == selected_);
         int unread = 0;
         bool dot = false;
+        hub::GuildVoice in_voice;
         switch (it.kind)
         {
         case RailItem::Kind::home:
@@ -515,6 +562,7 @@ void Hub::draw_rail(const discord::Snapshot &s, DrawList &list) const
             unread = g.unread;
             for (const discord::Channel &c : g.channels)
                 dot |= c.has_unread;
+            in_voice = hub::guild_voice(s, g);
             break;
         }
         case RailItem::Kind::folder: {
@@ -537,6 +585,7 @@ void Hub::draw_rail(const discord::Snapshot &s, DrawList &list) const
                         ++n;
                     }
                 unread = hub::folder_unread(s, f);
+                in_voice = hub::folder_voice(s, f);
             }
             break;
         }
@@ -548,6 +597,8 @@ void Hub::draw_rail(const discord::Snapshot &s, DrawList &list) const
             list.rounded_rect({0.0f, cy - 6.0f, 5.0f, 12.0f}, 2.5f, kText);
         if (unread > 0)
             count_badge(list, ink_, unread, cx + kRailR + 6.0f, cy + kRailR - 8.0f, 30.0f);
+        if (in_voice.active())
+            voice_badge(list, cx, cy, in_voice.mine);
         if (zone_ == Zone::rail && static_cast<int>(i) == rail_at_)
             focus_outline(list, {cx - kRailR - 6.0f, cy - kRailR - 6.0f, 2 * kRailR + 12.0f, 2 * kRailR + 12.0f},
                           it.kind == RailItem::Kind::folder ? 26.0f : kRailR + 6.0f, 1.0f);
@@ -555,6 +606,39 @@ void Hub::draw_rail(const discord::Snapshot &s, DrawList &list) const
             list.rounded_rect({cx - 24.0f, cy + kRailR + 10.0f, 48.0f, 3.0f}, 1.5f, kLine);
     }
     list.pop_clip();
+    // The focused server's voice tooltip, beside the rail: who is in voice, and our call's timer.
+    if (zone_ == Zone::rail && rail_at_ >= 0 && rail_at_ < static_cast<int>(rail.size()))
+    {
+        const std::string tip = rail_tooltip(s, discord::steady_now_ms());
+        if (!tip.empty())
+        {
+            const float cy = kRailTop + static_cast<float>(rail_at_) * kRailStep - rail_scroll_.value;
+            const float w = ink_.fonts.semibold.measure(tip, 21.0f) + 64.0f;
+            const Rect r{kRailW + 6.0f, cy - 22.0f, w, 44.0f};
+            list.shadow(r, 22.0f, 18.0f, Color::rgb(0, 0.45f));
+            list.rounded_rect(r, 22.0f, Color::rgb(0x0d0e12));
+            speaker(list, r.x + 24.0f, r.cy(), 20.0f, kOnline);
+            ui::text(list, ink_.fonts.semibold, tip, r.x + 44.0f, r.cy() + 7.0f, 21.0f, kText);
+        }
+    }
+}
+
+std::string Hub::rail_tooltip(const discord::Snapshot &s, std::int64_t now_ms) const
+{
+    const std::vector<RailItem> rail = hub::rail_items(s, open_folders_);
+    if (zone_ != Zone::rail || rail_at_ < 0 || rail_at_ >= static_cast<int>(rail.size()))
+        return {};
+    const RailItem &it = rail[static_cast<std::size_t>(rail_at_)];
+    hub::GuildVoice v;
+    if (it.kind == RailItem::Kind::guild)
+        v = hub::guild_voice(s, s.guilds[static_cast<std::size_t>(it.guild)]);
+    else if (it.kind == RailItem::Kind::folder && !it.open)
+        v = hub::folder_voice(s, s.folders[static_cast<std::size_t>(it.folder)]);
+    std::string tip = hub::voice_tooltip(v);
+    if (v.mine)
+        if (const std::string timer = discord::call_timer(s.voice, now_ms); !timer.empty())
+            tip += " · " + timer;
+    return tip;
 }
 
 void Hub::draw_column(const discord::Snapshot &s, DrawList &list) const
@@ -699,12 +783,22 @@ void Hub::draw_guild_column(const discord::Snapshot &s, const discord::Guild &g,
                                                   : std::to_string(r.count);
             const float cw = ink_.fonts.semibold.measure(count, 19.0f) + 22.0f;
             const Rect pill{x + w - cw, rect.cy() - 15.0f, cw, 30.0f};
+            // The channel we are in: the call timer before the count, ticking from the local clock.
+            float timer_w = 0.0f;
+            if (r.connected)
+                if (const std::string timer = discord::call_timer(s.voice, discord::steady_now_ms(), r.id);
+                    !timer.empty())
+                {
+                    timer_w = ink_.fonts.semibold.measure(timer, 19.0f) + 14.0f;
+                    ui::text(list, ink_.fonts.semibold, timer, pill.x - 10.0f, rect.cy() + 7.0f, 19.0f, kOnline,
+                             gfx::Align::right);
+                }
             list.rounded_rect(pill, 15.0f, r.count > 0 ? Color::rgb(0x2e3a33) : kRaised);
             ui::text(list, ink_.fonts.semibold, count, pill.cx(), pill.cy() + 7.0f, 19.0f, r.count > 0 ? kOnline : kFaint,
                      gfx::Align::center);
             ui::text(list, focused ? ink_.fonts.semibold : ink_.fonts.regular,
-                     fit(ink_.fonts.regular, r.name, 24.0f, w - cw - 60.0f), x + 42.0f, rect.cy() + 8.0f, 24.0f,
-                     focused || r.connected ? kText : kDim);
+                     fit(ink_.fonts.regular, r.name, 24.0f, w - cw - timer_w - 60.0f), x + 42.0f, rect.cy() + 8.0f,
+                     24.0f, focused || r.connected ? kText : kDim);
             break;
         }
         case ChannelRow::Kind::member: {
@@ -721,8 +815,9 @@ void Hub::draw_guild_column(const discord::Snapshot &s, const discord::Guild &g,
             if (speaking)
                 list.ring(x + 58.0f, rect.cy(), 17.0f, 3.0f, kOnline);
             avatar(list, ink_, face, x + 58.0f, rect.cy(), 14.0f, false);
+            // Not known yet: "Loading…" in the faint ink, repainted with the name when it lands.
             ui::text(list, ink_.fonts.regular, fit(ink_.fonts.regular, face.name, 21.0f, w - 130.0f), x + 84.0f,
-                     rect.cy() + 7.0f, 21.0f, r.connected ? kText : kDim);
+                     rect.cy() + 7.0f, 21.0f, r.loading ? kFaint : r.connected ? kText : kDim);
             if (muted)
                 mic_off(list, x + w - 14.0f, rect.cy(), 20.0f, kFaint);
             break;

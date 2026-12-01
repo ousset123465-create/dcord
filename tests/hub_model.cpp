@@ -282,5 +282,117 @@ int main()
     assert(!dms[1].group && dms[1].user_id == "5" && dms[1].in_call);
     assert(!dms[2].in_call);
     puts("hub DMs: latest activity first, group DMs, calls marked passed");
+
+    // ---- 1. people in voice not known yet: "Loading…", then their name; the app's counters ----
+    {
+        json t = tree();
+        t["voice"]["32"] = json::array({{{"user_id", "3"}}, {{"user_id", "900"}}, {{"user_id", "901"}}});
+        discord::Snapshot v;
+        discord::apply_tree(v, t);
+        discord::MemberTracker tracker;
+        tracker.focus("100", 1000);
+        assert(tracker.update(v, 1100).empty()); // two waiting: nothing to log yet
+        assert(tracker.requested() == 2 && tracker.waiting() == 2);
+        std::vector<ChannelRow> rows = screens::hub::channel_rows(v, v.guilds[2], {});
+        int loading = 0;
+        for (const ChannelRow &r : rows)
+            if (r.kind == ChannelRow::Kind::member && (r.id == "900" || r.id == "901"))
+            {
+                assert(r.loading && r.name == "Loading…"); // not "Someone", not another person's name
+                ++loading;
+            }
+            else if (r.kind == ChannelRow::Kind::member)
+                assert(!r.loading && r.name == "amy");
+        assert(loading == 2);
+        assert(discord::unknown_voice_members(v, "100").size() == 2);
+        // One arrives (the core's GUILD_MEMBERS_CHUNK filled users): its row repaints with the name.
+        t["users"]["900"] = {{"id", "900"}, {"username", "nina"}, {"global_name", "Nina"}, {"avatar", "abc"}};
+        discord::apply_tree(v, t);
+        assert(tracker.update(v, 1300).empty() && tracker.resolved() == 1 && tracker.waiting() == 1);
+        rows = screens::hub::channel_rows(v, v.guilds[2], {});
+        for (const ChannelRow &r : rows)
+            if (r.id == "900")
+                assert(!r.loading && r.name == "Nina");
+        const discord::User *nina = discord::find_user(v, "900");
+        assert(nina && nina->username == "nina" && nina->avatar_url.find("/avatars/900/abc.png") != std::string::npos);
+        // The last one: logged with members_requested / members_resolved / resolve_ms.
+        t["users"]["901"] = {{"id", "901"}, {"username", "omar"}};
+        discord::apply_tree(v, t);
+        const std::string line = tracker.update(v, 1750);
+        assert(line == "members guild=100 members_requested=2 members_resolved=2 resolve_ms=750");
+        assert(tracker.update(v, 1800).empty()); // once
+        // A server whose people are all known (the people cache, or the tree): logged at once.
+        discord::MemberTracker known;
+        known.focus("100", 0);
+        assert(known.update(v, 5) ==
+               "members guild=100 members_requested=0 members_resolved=0 resolve_ms=0 (all known)");
+        puts("hub members: unknown voice members as Loading… (not Someone), repaint with name and avatar as each "
+             "arrives, members_requested/members_resolved/resolve_ms logged once passed");
+    }
+
+    // ---- 2. the rail's voice badge: people in a server's voice channels, live ----
+    {
+        json t = tree();
+        discord::Snapshot v;
+        discord::apply_tree(v, t);
+        const discord::Guild &alpha = v.guilds[2]; // amy in Lounge
+        assert(alpha.id == "100" && screens::hub::guild_voice(v, alpha).people == 1);
+        assert(screens::hub::guild_voice(v, alpha).active() && !screens::hub::guild_voice(v, alpha).mine);
+        assert(!screens::hub::guild_voice(v, v.guilds[0]).active()); // Delta: nobody, no badge
+        assert(screens::hub::folder_voice(v, v.folders[1]).people == 1); // the closed Games folder shows it
+        assert(screens::hub::voice_tooltip(screens::hub::guild_voice(v, alpha)) == "1 in voice");
+        // We join Lounge: green ("mine"), the tooltip says so.
+        t["voice"]["32"].push_back({{"user_id", "1"}});
+        discord::apply_tree(v, t);
+        v.voice.state = discord::VoiceState::connected;
+        v.voice.channel_id = "32";
+        v.voice.guild_id = "100";
+        const screens::hub::GuildVoice mine = screens::hub::guild_voice(v, v.guilds[2]);
+        assert(mine.people == 2 && mine.mine && mine.channel_id == "32");
+        assert(screens::hub::voice_tooltip(mine) == "In call · 2 in voice");
+        // Everyone leaves: no badge.
+        t["voice"] = json::object();
+        discord::apply_tree(v, t);
+        v.voice = discord::Voice{};
+        assert(!screens::hub::guild_voice(v, v.guilds[2]).active() && !screens::hub::folder_voice(v, v.folders[1]).active());
+        assert(screens::hub::voice_tooltip(screens::hub::guild_voice(v, v.guilds[2])).empty());
+        puts("hub rail voice badge: counts per server and closed folder, mine when we are in, gone when empty, "
+             "tooltip text passed");
+    }
+
+    // ---- 5. the call timer: local clock from the connection, reset on leave or move ----
+    {
+        discord::CallClock clock;
+        discord::Voice v;
+        v.channel_id = "32";
+        v.state = discord::VoiceState::joining;
+        assert(clock.observe(v, 1000) == 0); // not connected yet: no timer
+        v.state = discord::VoiceState::connected;
+        v.since_ms = 1; // a server/core time is ignored
+        assert(clock.observe(v, 5000) == 5000);
+        v.connected_steady_ms = 5000;
+        assert(discord::call_timer(v, 5000 + 7000) == "0:07");
+        assert(discord::call_timer(v, 5000 + 61000) == "1:01");
+        assert(discord::call_timer(v, 5000 + 3723000) == "1:02:03");
+        assert(discord::call_timer(v, 12000, "32") == "0:07" && discord::call_timer(v, 12000, "33").empty());
+        // A voice reconnect in the same channel keeps counting.
+        v.state = discord::VoiceState::connecting;
+        assert(clock.observe(v, 9000) == 0);
+        v.state = discord::VoiceState::connected;
+        assert(clock.observe(v, 9500) == 5000);
+        // Leave and rejoin: from zero again.
+        v.state = discord::VoiceState::idle;
+        assert(clock.observe(v, 20000) == 0);
+        v.state = discord::VoiceState::connected;
+        assert(clock.observe(v, 30000) == 30000);
+        // Moved to another channel: from zero.
+        v.channel_id = "31";
+        assert(clock.observe(v, 40000) == 40000);
+        v.connected_steady_ms = 0;
+        assert(discord::call_timer(v, 50000).empty()); // the client clears it when not connected
+        puts("call timer: local steady clock from connected, ignores server time, survives reconnect, resets on "
+             "leave/move, m:ss and h:mm:ss passed");
+    }
+
     return 0;
 }

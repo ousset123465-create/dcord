@@ -136,6 +136,54 @@ int main()
     assert(nav(hui::Direction::down)); // one row: Down goes back to the controls
     assert(press(hui::Action::confirm)); // Mute control
     assert(requests.size() == 1 && requests[0].kind == discord::Request::Kind::voice_set);
+    // The profile card: who they are and what they do, and Send message.
+    {
+        requests.clear();
+        discord::Snapshot p = s;
+        discord::User &a2 = p.friends[0];
+        a2.username = "amy_h";
+        a2.presence = discord::Presence::dnd;
+        a2.custom_status = "raiding";
+        a2.activity_type = 0;
+        a2.activity_name = "Chess";
+        discord::Guild g;
+        g.id = "100";
+        g.name = "Alpha";
+        discord::Room lounge;
+        lounge.id = "32";
+        lounge.name = "Lounge";
+        g.rooms = {lounge};
+        p.guilds = {g};
+        const screens::Profile pa = screens::profile_of(p, "3", "32");
+        assert(pa.name == "amy" && pa.username == "@amy_h" && pa.status == "Do Not Disturb" &&
+               pa.custom_status == "raiding" && pa.activity == "Playing Chess" && pa.place == "In Lounge · Alpha" &&
+               !pa.loading);
+        // A stranger nobody knows yet: loading, no status made up.
+        const screens::Profile ps = screens::profile_of(p, "9", "32");
+        assert(ps.loading && ps.name == "Loading…" && ps.status.empty() && ps.username.empty());
+        assert(screens::person_actions(p, "3").can_message && !screens::person_actions(p, "1").can_message);
+        // Send message: the fourth row; the app opens their DM (take_message), the sheet closes.
+        screens::VoiceRoom card(ink);
+        card.open("32");
+        hui::InputFrame in;
+        in.nav = hui::Direction::up;
+        card.update(p, in, 0.0f, feedback, requests);
+        in.nav = hui::Direction::right;
+        card.update(p, in, 0.0f, feedback, requests); // amy
+        hui::InputFrame cross;
+        cross.pressed = hui::action_bit(hui::Action::confirm);
+        card.update(p, cross, 0.0f, feedback, requests); // her card
+        in.nav = hui::Direction::down;
+        for (int i = 0; i < 5; ++i) // to the last row, and no further
+            card.update(p, in, 0.0f, feedback, requests);
+        assert(card.take_message().empty());
+        card.update(p, cross, 0.0f, feedback, requests);
+        assert(requests.empty() && card.take_message() == "3" && card.take_message().empty());
+        card.update(p, cross, 0.0f, feedback, requests); // the card is closed: Cross is the face again
+        assert(card.take_message().empty());
+        puts("Call people: profile card with display name, @username, status + custom status, activity, place; "
+             "stranger shows Loading…; Send message opens their DM once passed");
+    }
     puts("Call people: faces reachable from controls, own face inert, mute for me, volume 0-200 % in 10 % steps and "
          "reset, defaults dropped, add friend once / Friends / Request sent, sheet closes when they leave, mute/deafen "
          "shortcuts kept passed");

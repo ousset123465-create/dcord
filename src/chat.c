@@ -32,6 +32,28 @@ static time_t pruned; // when users was last cut down to the people still refere
 static char *events[EVENT_RING];
 static long next_event; // sequence number of the next event
 
+// Member resolution (chat_voice_member_requests), all under lock.
+#define CHAT_MEMBER_BATCH 100       // Discord's cap of user_ids per op 8
+#define CHAT_MEMBER_ROUND 8         // op 8 requests per round at most
+#define CHAT_MEMBER_PAUSE_MS 1500   // between rounds
+#define CHAT_MEMBER_ASKED_MAX 4096  // ids asked for this session
+#define CHAT_MEMBER_GUILDS 128      // servers with counters
+typedef struct {
+    char guild[24];
+    int requested, resolved, missing;
+    int64_t first_ms, last_ms; // monotonic: the first ask, the latest answer
+} member_stat;
+static char asked[CHAT_MEMBER_ASKED_MAX][24];
+static int n_asked;
+static member_stat member_stats[CHAT_MEMBER_GUILDS];
+static int n_member_stats;
+static char focus_guild[24]; // the server the app shows: its people are asked for first
+static int members_wanted;   // a round of op 8 is due
+static int64_t members_round_ms;
+static void asked_reset(void);
+static void want_members_if_unknown(cJSON *state);
+static void members_answered(cJSON *d);
+
 void chat_set_token(const char *t)
 {
     pthread_mutex_lock(&lock);
@@ -995,6 +1017,7 @@ void chat_dispatch(const char *type, cJSON *d)
     {
         cJSON_Delete(tree);
         tree = NULL;
+        asked_reset(); // a new session: nobody asked for yet
         load_ready(d);
         tree_version = (long)time(NULL) << 16;
     }
@@ -1002,20 +1025,35 @@ void chat_dispatch(const char *type, cJSON *d)
     {
         // Nothing to update before READY.
     }
-    else if (strcmp(type, "READY_SUPPLEMENTAL") == 0)
+    else if (strcmp(type, "READY_SUPPLEMENTAL") == 0) {
         load_supplemental(d);
+        members_wanted = 1; // voice states with ids only: a round of op 8
+    }
     else if (strcmp(type, "PRESENCE_UPDATE") == 0 && !cJSON_GetObjectItem(d, "guild_id"))
         set_presence(str(cJSON_GetObjectItem(d, "user"), "id"), str(d, "status"), cJSON_GetObjectItem(d, "activities"));
-    else if (strcmp(type, "VOICE_STATE_UPDATE") == 0)
+    else if (strcmp(type, "VOICE_STATE_UPDATE") == 0) {
         set_voice(d);
+        want_members_if_unknown(d); // a join without its member object
+    }
     else if (strcmp(type, "CALL_CREATE") == 0 || strcmp(type, "CALL_UPDATE") == 0)
         call_changed(d, 0);
     else if (strcmp(type, "CALL_DELETE") == 0)
         call_changed(d, 1);
-    else if (strcmp(type, "GUILD_CREATE") == 0 || strcmp(type, "GUILD_DELETE") == 0)
+    else if (strcmp(type, "GUILD_CREATE") == 0 || strcmp(type, "GUILD_DELETE") == 0) {
         guild_changed(d, type[6] == 'C');
+        members_wanted |= type[6] == 'C'; // its voice states may name people without a member
+    }
     else if (strcmp(type, "GUILD_MEMBERS_CHUNK") == 0) // the answer to chat_voice_member_requests
+    {
         remember_members(cJSON_GetObjectItem(d, "members"));
+        members_answered(d);
+        // The app refreshes the tree now, not at its next 3 s poll: names and faces land at once.
+        cJSON *e = cJSON_CreateObject();
+        cJSON_AddStringToObject(e, "t", "MEMBERS");
+        copy(e, d, "guild_id");
+        store_event(e);
+        cJSON_Delete(e);
+    }
     else if ((strcmp(type, "CHANNEL_CREATE") == 0 || strcmp(type, "CHANNEL_UPDATE") == 0) && guild_of(str(d, "guild_id")))
         put_channel(guild_of(str(d, "guild_id")), d);
     else if (strcmp(type, "CHANNEL_DELETE") == 0 && guild_of(str(d, "guild_id")))
@@ -1224,34 +1262,166 @@ static void prune_users(void)
     }
 }
 
+// ---- member resolution (op 8 Request Guild Members by user_ids) -------------------------------
+// Each id is asked for once a session (asked[]: reset at READY); requests are batches of up to
+// CHAT_MEMBER_BATCH ids of one server, the focused server's first, at most CHAT_MEMBER_ROUND per
+// round so a busy account stays far under the gateway's 120 sends a minute. Per server:
+// members_requested, members_resolved and resolve_ms (first ask to last answer), logged.
+static void asked_reset(void)
+{
+    n_asked = 0;
+    n_member_stats = 0;
+    members_wanted = 0;
+    members_round_ms = 0;
+}
+
+static int was_asked(const char *uid)
+{
+    for (int i = 0; i < n_asked; i++)
+        if (strcmp(asked[i], uid) == 0)
+            return 1;
+    return 0;
+}
+
+static member_stat *stat_of(const char *gid, int add)
+{
+    for (int i = 0; i < n_member_stats; i++)
+        if (strcmp(member_stats[i].guild, gid) == 0)
+            return &member_stats[i];
+    if (!add || n_member_stats >= CHAT_MEMBER_GUILDS)
+        return NULL;
+    member_stat *s = &member_stats[n_member_stats++];
+    memset(s, 0, sizeof *s);
+    snprintf(s->guild, sizeof s->guild, "%s", gid);
+    return s;
+}
+
+static int64_t mono_ms(void)
+{
+    struct timespec ts;
+    clock_gettime(CLOCK_MONOTONIC, &ts);
+    return (int64_t)ts.tv_sec * 1000 + ts.tv_nsec / 1000000;
+}
+
+// Lock held. Somebody in a server's voice channel has no user object: a round is due.
+static void want_members_if_unknown(cJSON *state)
+{
+    const char *uid = str(state, "user_id");
+    if (uid && str(state, "guild_id") && !cJSON_GetObjectItem(cJSON_GetObjectItem(tree, "users"), uid) &&
+        !was_asked(uid))
+        members_wanted = 1;
+}
+
+// Lock held. A GUILD_MEMBERS_CHUNK: count the asked ids it answers (found or not_found).
+static void members_answered(cJSON *d)
+{
+    member_stat *s = str(d, "guild_id") ? stat_of(str(d, "guild_id"), 0) : NULL;
+    if (!s)
+        return;
+    cJSON *m, *id;
+    cJSON_ArrayForEach(m, cJSON_GetObjectItem(d, "members"))
+    {
+        const char *uid = str(cJSON_GetObjectItem(m, "user"), "id");
+        if (uid && was_asked(uid))
+            s->resolved++;
+    }
+    cJSON_ArrayForEach(id, cJSON_GetObjectItem(d, "not_found"))
+        if (cJSON_IsString(id) && was_asked(id->valuestring))
+            s->missing++;
+    s->last_ms = mono_ms();
+    LOG("chat: members guild=%s requested=%d resolved=%d not_found=%d resolve_ms=%lld", s->guild, s->requested,
+        s->resolved, s->missing, (long long)(s->last_ms - s->first_ms));
+}
+
 cJSON *chat_voice_member_requests(void)
 {
     cJSON *out = cJSON_CreateArray(), *list, *st;
     pthread_mutex_lock(&lock);
     cJSON *users = cJSON_GetObjectItem(tree, "users"), *voice = cJSON_GetObjectItem(tree, "voice"); // NULL before READY
-    cJSON_ArrayForEach(list, voice)
-        cJSON_ArrayForEach(st, list)
-        {
-            const char *uid = str(st, "user_id"), *gid = str(st, "guild_id");
-            if (!uid || !gid || cJSON_GetObjectItem(users, uid))
-                continue; // known already, or a DM call (its people are DM recipients)
-            cJSON *req = NULL, *r;
-            cJSON_ArrayForEach(r, out)
-                if (strcmp(str(r, "guild_id"), gid) == 0)
-                    req = r;
-            if (!req) {
-                req = cJSON_CreateObject();
-                cJSON_AddStringToObject(req, "guild_id", gid);
-                cJSON_AddArrayToObject(req, "user_ids");
-                cJSON_AddFalseToObject(req, "presences");
-                cJSON_AddItemToArray(out, req);
-            }
-            cJSON *ids = cJSON_GetObjectItem(req, "user_ids");
-            if (cJSON_GetArraySize(ids) < 100 && !listed(ids, uid)) // Discord's cap per request
+    int left = 0;  // ids that did not fit this round
+    // Two passes: the focused server's people first, then everyone else's.
+    for (int pass = 0; pass < 2; pass++)
+        cJSON_ArrayForEach(list, voice)
+            cJSON_ArrayForEach(st, list)
+            {
+                const char *uid = str(st, "user_id"), *gid = str(st, "guild_id");
+                if (!uid || !gid || cJSON_GetObjectItem(users, uid) || was_asked(uid))
+                    continue; // known already, asked once this session, or a DM call (its people are DM recipients)
+                if ((pass == 0) != (focus_guild[0] && strcmp(gid, focus_guild) == 0))
+                    continue;
+                // The server's open request (not yet full), else a new one while the round has room.
+                cJSON *req = NULL, *r;
+                cJSON_ArrayForEach(r, out)
+                    if (strcmp(str(r, "guild_id"), gid) == 0 &&
+                        cJSON_GetArraySize(cJSON_GetObjectItem(r, "user_ids")) < CHAT_MEMBER_BATCH)
+                        req = r;
+                if (!req && cJSON_GetArraySize(out) >= CHAT_MEMBER_ROUND) {
+                    left++;
+                    continue;
+                }
+                if (!req) {
+                    req = cJSON_CreateObject();
+                    cJSON_AddStringToObject(req, "guild_id", gid);
+                    cJSON_AddArrayToObject(req, "user_ids");
+                    cJSON_AddFalseToObject(req, "presences");
+                    cJSON_AddItemToArray(out, req);
+                }
+                cJSON *ids = cJSON_GetObjectItem(req, "user_ids");
+                if (listed(ids, uid))
+                    continue;
+                if (n_asked >= CHAT_MEMBER_ASKED_MAX) {
+                    left++;
+                    continue;
+                }
                 cJSON_AddItemToArray(ids, cJSON_CreateString(uid));
-        }
+                snprintf(asked[n_asked++], sizeof asked[0], "%s", uid);
+                member_stat *s = stat_of(gid, 1);
+                if (s) {
+                    if (!s->requested)
+                        s->first_ms = mono_ms();
+                    s->requested++;
+                }
+            }
+    // More than a round's worth: the next round goes after a pause (chat_members_wanted).
+    members_wanted = left > 0 && n_asked < CHAT_MEMBER_ASKED_MAX;
+    members_round_ms = mono_ms();
     pthread_mutex_unlock(&lock);
     return out;
+}
+
+void chat_focus_guild(const char *guild_id)
+{
+    if (!guild_id)
+        return;
+    pthread_mutex_lock(&lock);
+    if (strcmp(focus_guild, guild_id) != 0) {
+        snprintf(focus_guild, sizeof focus_guild, "%s", guild_id);
+        members_wanted = 1; // its unknown voice members go first in the next round
+    }
+    pthread_mutex_unlock(&lock);
+}
+
+int chat_members_wanted(void)
+{
+    pthread_mutex_lock(&lock);
+    // A round at most every CHAT_MEMBER_PAUSE_MS: a flood of voice joins never floods op 8.
+    int due = tree && members_wanted && mono_ms() - members_round_ms >= CHAT_MEMBER_PAUSE_MS;
+    pthread_mutex_unlock(&lock);
+    return due;
+}
+
+int chat_member_counts(const char *guild_id, int *requested, int *resolved, long long *resolve_ms)
+{
+    pthread_mutex_lock(&lock);
+    member_stat *s = guild_id ? stat_of(guild_id, 0) : NULL;
+    if (requested)
+        *requested = s ? s->requested : 0;
+    if (resolved)
+        *resolved = s ? s->resolved : 0;
+    if (resolve_ms)
+        *resolve_ms = s && s->last_ms ? (long long)(s->last_ms - s->first_ms) : -1;
+    pthread_mutex_unlock(&lock);
+    return s != NULL;
 }
 
 long chat_tree_version(void)

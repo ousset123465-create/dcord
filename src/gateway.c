@@ -133,14 +133,15 @@ static void drop_session(gateway *g)
 static void request_voice_members(gateway *g)
 {
     cJSON *reqs = chat_voice_member_requests(), *r;
-    int n = 0;
+    int n = 0, sent = 0;
     while ((r = cJSON_DetachItemFromArray(reqs, 0))) {
         n += cJSON_GetArraySize(cJSON_GetObjectItem(r, "user_ids"));
+        sent++;
         send_json(g, op_msg(OP_REQUEST_GUILD_MEMBERS, r));
     }
     cJSON_Delete(reqs);
     if (n)
-        LOG("gateway: asked for %d voice members", n);
+        LOG("gateway: asked for %d voice members in %d requests", n, sent);
 }
 
 static void on_dispatch(gateway *g, const char *t, cJSON *d)
@@ -432,6 +433,8 @@ static int send_pending(gateway *g)
     while ((op = stream_take_gateway()))
         if (send_json(g, op) != 0) // Go Live ops 18, 22, 19
             return -1;
+    if (chat_members_wanted()) // unknown people in voice, or the app opened a server
+        request_voice_members(g);
     char guild[32];
     pthread_mutex_lock(&pending_lock);
     snprintf(guild, sizeof guild, "%s", pending_subscribe);

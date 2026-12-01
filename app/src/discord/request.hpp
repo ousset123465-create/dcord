@@ -41,6 +41,7 @@ struct Request
         voice_user,   // one participant, for this console only: user_id, value = volume 0..200, mute = muted for me
         video_watch,  // the call view shows user_id's camera (sent every frame while it does; "" stops)
         add_friend,   // send user_id a friend request
+        focus_guild,  // the server now on screen (guild_id, "" for Home): its voice members are resolved first
         set_pref,     // a console-side setting (Prefs): content = its key, value
         sign_out,     // end the session with Discord and forget it on the console
         quit,         // stop the core (no alerts or calls) and close the app

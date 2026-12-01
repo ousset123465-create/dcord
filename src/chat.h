@@ -16,10 +16,21 @@ void chat_reset(void);        // the account is gone (another console user's is 
 // (presence, voice states, read state, DMs) and feed the message event ring.
 void chat_dispatch(const char *type, cJSON *d);
 // Op 8 (Request Guild Members) bodies for people in a server voice channel whose user object
-// the tree lacks: [{"guild_id", "user_ids": [...], "presences": false}], one per server, at
-// most 100 ids each. Empty when everyone is known. The GUILD_MEMBERS_CHUNK answers fill users.
-// Caller frees.
+// the tree lacks: [{"guild_id", "user_ids": [...], "presences": false}], batches of up to 100
+// ids of one server (a server with more gets several), the focused server's first, at most 8
+// requests a round. An id is asked for once a session (READY starts over). Empty when nobody
+// new is unknown. The GUILD_MEMBERS_CHUNK answers fill users, count toward the server's
+// members_resolved (logged with members_requested and resolve_ms) and raise a "MEMBERS" event
+// so the app refreshes at once. Caller frees.
 cJSON *chat_voice_member_requests(void);
+// The app shows this server (selected on its rail): its unknown voice members go first.
+void chat_focus_guild(const char *guild_id);
+// 1 when a round of op 8 is due (new unknown voice members, a focus, more than one round's
+// worth), paced 1.5 s apart. The gateway thread asks between reads.
+int chat_members_wanted(void);
+// A server's counters: ids asked for, answered, and ms from the first ask to the latest answer
+// (-1 before one). Returns 0 when nothing was asked for it this session.
+int chat_member_counts(const char *guild_id, int *requested, int *resolved, long long *resolve_ms);
 
 // {"me", "guilds", "dms", "users", "friends", "presence", "voice", "reads", "calls", "my_voice"}; caller frees
 char *chat_tree_json(void); // with "version": chat_tree_version() when it was made

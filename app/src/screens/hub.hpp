@@ -54,6 +54,9 @@ class Hub
     }
     // Shows a server (or Home with "") with the focus on its channel list, e.g. coming back from a chat.
     void show(const std::string &guild_id);
+    // The voice tooltip beside the focused rail item ("3 in voice", "In call · 4 in voice · 1:05"),
+    // "" when the rail has no focus or nobody is in voice there. now_ms: the steady clock.
+    std::string rail_tooltip(const discord::Snapshot &snapshot, std::int64_t now_ms) const;
 
     enum class Zone
     {

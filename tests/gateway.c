@@ -108,7 +108,7 @@ int ws_open(ws_conn *ws, const char *url)
     return 0;
 }
 
-static int sent_self_mute;
+static int sent_self_mute, member_reqs, member_ids;
 
 int ws_send(ws_conn *ws, int opcode, const void *data, size_t len)
 {
@@ -122,6 +122,12 @@ int ws_send(ws_conn *ws, int opcode, const void *data, size_t len)
     snprintf(sent_session, sizeof sent_session, "%s", sid ? sid : "");
     if (sent_op == OP_VOICE_STATE)
         sent_self_mute = cJSON_IsTrue(cJSON_GetObjectItem(d, "self_mute"));
+    if (sent_op == OP_REQUEST_GUILD_MEMBERS) {
+        member_reqs++;
+        int n = cJSON_GetArraySize(cJSON_GetObjectItem(d, "user_ids"));
+        assert(n >= 1 && n <= 100); // Discord's cap per request
+        member_ids += n;
+    }
     cJSON *seq = cJSON_GetObjectItem(d, "seq");
     sent_seq = cJSON_IsNumber(seq) ? seq->valuedouble : -2;
     cJSON_Delete(m);
@@ -153,6 +159,113 @@ void ws_close(ws_conn *ws, uint16_t code)
     (void)code;
     free(ws->msg);
     ws->msg = NULL;
+}
+
+
+// Voice states for n people of guild gid (ids base..base+n-1) in channel cid, as READY_SUPPLEMENTAL has them.
+static void supplemental(const char *gid, const char *cid, int base, int n)
+{
+    cJSON *d = cJSON_CreateObject(), *gs = cJSON_AddArrayToObject(d, "guilds"), *g = cJSON_CreateObject();
+    cJSON_AddStringToObject(g, "id", gid);
+    cJSON *vs = cJSON_AddArrayToObject(g, "voice_states");
+    for (int i = 0; i < n; i++) {
+        char id[24];
+        snprintf(id, sizeof id, "%d", base + i);
+        cJSON *st = cJSON_CreateObject();
+        cJSON_AddStringToObject(st, "user_id", id);
+        cJSON_AddStringToObject(st, "channel_id", cid);
+        cJSON_AddItemToArray(vs, st);
+    }
+    cJSON_AddItemToArray(gs, g);
+    chat_dispatch("READY_SUPPLEMENTAL", d);
+    cJSON_Delete(d);
+}
+
+// Op 8 for people in voice: batches of at most 100 ids per server, the focused server first, a
+// capped round, never the same id twice in a session, counters per server from the chunks.
+static void member_requests(void)
+{
+    cJSON *ready = cJSON_Parse("{\"session_id\":\"s\",\"user\":{\"id\":\"1\",\"username\":\"me\"},"
+                               "\"guilds\":[{\"id\":\"900\",\"channels\":[{\"id\":\"901\",\"type\":2,\"name\":\"A\"}]},"
+                               "{\"id\":\"800\",\"channels\":[{\"id\":\"801\",\"type\":2,\"name\":\"B\"}]}],"
+                               "\"private_channels\":[],\"relationships\":[],\"users\":[]}");
+    chat_dispatch("READY", ready);
+    cJSON_Delete(ready);
+    supplemental("900", "901", 10000, 250); // 250 unknown in A
+    supplemental("800", "801", 20000, 3);   // 3 unknown in B, the server on screen
+    chat_focus_guild("800");
+    cJSON *reqs = chat_voice_member_requests();
+    // B's 3 first, then A's 250 as 100 + 100 + 50: four requests, every id once.
+    assert(cJSON_GetArraySize(reqs) == 4);
+    assert(strcmp(cJSON_GetStringValue(cJSON_GetObjectItem(cJSON_GetArrayItem(reqs, 0), "guild_id")), "800") == 0);
+    assert(cJSON_GetArraySize(cJSON_GetObjectItem(cJSON_GetArrayItem(reqs, 0), "user_ids")) == 3);
+    int total = 0;
+    for (int i = 1; i < 4; i++) {
+        cJSON *r = cJSON_GetArrayItem(reqs, i);
+        assert(strcmp(cJSON_GetStringValue(cJSON_GetObjectItem(r, "guild_id")), "900") == 0);
+        int n = cJSON_GetArraySize(cJSON_GetObjectItem(r, "user_ids"));
+        assert(n == (i < 3 ? 100 : 50));
+        total += n;
+    }
+    assert(total == 250);
+    cJSON_Delete(reqs);
+    // Asked once a session: a second round asks for nobody, and none is due.
+    reqs = chat_voice_member_requests();
+    assert(cJSON_GetArraySize(reqs) == 0);
+    cJSON_Delete(reqs);
+    assert(!chat_members_wanted());
+    int requested, resolved;
+    long long ms;
+    assert(chat_member_counts("900", &requested, &resolved, &ms) && requested == 250 && resolved == 0 && ms == -1);
+    // Discord answers 100 of A's (and one not found): counted, users filled.
+    cJSON *chunk = cJSON_CreateObject(), *members = cJSON_AddArrayToObject(chunk, "members");
+    cJSON_AddStringToObject(chunk, "guild_id", "900");
+    for (int i = 0; i < 100; i++) {
+        char id[24];
+        snprintf(id, sizeof id, "%d", 10000 + i);
+        cJSON *m = cJSON_CreateObject(), *u = cJSON_AddObjectToObject(m, "user");
+        cJSON_AddStringToObject(u, "id", id);
+        cJSON_AddStringToObject(u, "username", "someone");
+        cJSON_AddItemToArray(members, m);
+    }
+    cJSON *nf = cJSON_AddArrayToObject(chunk, "not_found");
+    cJSON_AddItemToArray(nf, cJSON_CreateString("10249"));
+    long before = chat_tree_version();
+    chat_dispatch("GUILD_MEMBERS_CHUNK", chunk);
+    cJSON_Delete(chunk);
+    assert(chat_tree_version() > before);
+    assert(chat_member_counts("900", &requested, &resolved, &ms) && requested == 250 && resolved == 100 && ms >= 0);
+    char *events = chat_events_json(0, 0);
+    assert(events && strstr(events, "\"t\":\"MEMBERS\"") && strstr(events, "\"guild_id\":\"900\""));
+    free(events);
+    // A newcomer without a member object: one more round, paced, asking only for them.
+    cJSON *join = cJSON_Parse("{\"user_id\":\"30000\",\"guild_id\":\"900\",\"channel_id\":\"901\"}");
+    chat_dispatch("VOICE_STATE_UPDATE", join);
+    cJSON_Delete(join);
+    assert(!chat_members_wanted()); // the last round was just now
+    member_reqs = member_ids = 0;
+    gateway g = {.token = "t", .seq = -1};
+    request_voice_members(&g); // the gateway's own round, through the socket
+    assert(member_reqs == 1 && member_ids == 1);
+    // 1200 more unknown people: rounds of 8 requests (800 ids), the rest in the next round.
+    supplemental("900", "901", 40000, 1200);
+    member_reqs = member_ids = 0;
+    request_voice_members(&g);
+    assert(member_reqs == 8 && member_ids == 800);
+    member_reqs = member_ids = 0;
+    request_voice_members(&g);
+    assert(member_reqs == 4 && member_ids == 400);
+    // A new session (READY) may ask again.
+    ready = cJSON_Parse("{\"session_id\":\"s2\",\"user\":{\"id\":\"1\"},\"guilds\":[{\"id\":\"800\",\"channels\":"
+                        "[{\"id\":\"801\",\"type\":2,\"name\":\"B\"}]}],\"private_channels\":[],\"relationships\":[]}");
+    chat_dispatch("READY", ready);
+    cJSON_Delete(ready);
+    supplemental("800", "801", 20000, 3);
+    reqs = chat_voice_member_requests();
+    assert(cJSON_GetArraySize(reqs) == 1);
+    cJSON_Delete(reqs);
+    puts("gateway: op 8 member batches <= 100 ids, focused server first, 8 a round, never asked twice a session, "
+         "chunk counters and MEMBERS event passed");
 }
 
 static int64_t elapsed_since(int64_t t)
@@ -205,6 +318,7 @@ int main(void)
     assert(heartbeats == 1 && elapsed_since(t) >= 1000 && elapsed_since(t) < 4000);
 
     title_names();
+    member_requests();
     char out[512];
     assert(playing_icon_url("{\"success\":true,\"metadata\":{\"icon\":\"https://cdn.example/x.png\"}}", out, sizeof out) == 0 &&
            strcmp(out, "https://cdn.example/x.png") == 0);

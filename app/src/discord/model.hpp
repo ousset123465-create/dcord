@@ -33,6 +33,7 @@ struct User
 {
     std::string id;
     std::string name; // display name
+    std::string username; // the account's handle ("abhi2nd"), "" when the core has not said
     std::string avatar_url; // empty: themed placeholder with the initial
     ArtIndex art = 0;
     Presence presence = Presence::offline;
@@ -53,7 +54,20 @@ struct User
     bool speaking = false;
     bool muted = false;
     bool is_friend = false; // on the friends list (others are kept so names and faces resolve)
+    // A stand-in while the core asks Discord who this is (op 8): drawn as "Loading…" and a blank
+    // face, never as someone else's name or a letter.
+    bool loading = false;
 };
+
+// Someone the snapshot has no user for yet: the loading stand-in (User::loading).
+inline User loading_user(const std::string &id)
+{
+    User u;
+    u.id = id;
+    u.name = "Loading…";
+    u.loading = true;
+    return u;
+}
 
 struct Room // a voice channel
 {
@@ -327,6 +341,9 @@ struct Voice
     int ping_ms = 0;           // voice gateway heartbeat, 0 when unknown
     bool secure = false;       // the DAVE session is up
     std::int64_t since_ms = 0; // when it became connected (epoch ms), 0 otherwise
+    // When this app saw the connection come up (its own steady clock, discord/call_clock.hpp);
+    // 0 while not connected. The call timer counts from it, not from any server time.
+    std::int64_t connected_steady_ms = 0;
     std::string error;         // a sentence, when state is error
     std::set<std::string> speaking; // user ids heard lately, us included while we send
     float mic_level = 0.0f;    // our own mic, 0..1 (the console's meter; host: sample)

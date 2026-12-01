@@ -198,5 +198,22 @@ int main()
     assert(hub.selected() == "100");
     puts("hub nav: rail selects on focus, folders open/close, column opens text, joins empty and occupied voice "
          "channels, skips occupants, collapses a category passed");
+
+    // The rail's voice tooltip: on the closed Games folder, the people in its servers' voice
+    // channels; in our call, the timer too; elsewhere on the rail or off it, nothing.
+    assert(hub.on_rail());
+    const std::string tip = hub.rail_tooltip(s, 0);
+    assert(tip.size() > 9 && tip.find(" in voice") != std::string::npos && tip.rfind("In call", 0) != 0);
+    s.voice.state = discord::VoiceState::connected;
+    s.voice.channel_id = "32";
+    s.voice.guild_id = "100";
+    s.voice.connected_steady_ms = 1000;
+    assert(hub.rail_tooltip(s, 1000 + 65000).rfind("In call · ", 0) == 0);
+    assert(hub.rail_tooltip(s, 1000 + 65000).find(" · 1:05") != std::string::npos);
+    nav(D::up); // Gamma: no voice there
+    assert(hub.rail_tooltip(s, 2000).empty());
+    nav(D::right); // off the rail
+    assert(hub.rail_tooltip(s, 2000).empty());
+    puts("hub nav: rail voice tooltip with people count and our call timer, none elsewhere passed");
     return 0;
 }
