@@ -8,6 +8,8 @@ compilation and installation. Personal paths were replaced by environment variab
 |---|---|
 | `build17.sh`, `stage17.sh` | ovl17 release build and staging: the ovl16 pair with the build id moved to `ovl17` (`GIT_COMMIT=<short HEAD>-ovl17`); same steps, guards and capture pin. ovl17 is the first build whose docs name the fork URL. |
 | `console/install17.py`, `console/readback17.py` | As the ovl16 pair; backup goes to `/data/PPSA99072.bak-pre-ovl17`. |
+| `build18.sh`, `stage18.sh` | ovl18: the ovl17 pair plus an `ffmpeg` step (FFmpeg 7.1.1 aac+h264+hevc for the PS5 core and the host `video-decode-test`, prefix-mapped), a link check that the core has FFmpeg and no undefined symbol, the core size against ovl17, the new core objects in the path check, and a `vdec` step (`video-decode-test` on the committed vectors). `GIT_COMMIT=<short HEAD>-ovl18`. |
+| `console/install18.py`, `console/readback18.py` | As the ovl17 pair; backup goes to `/data/PPSA99072.bak-pre-ovl18`. |
 | `build16.sh` | ovl16 release build: as `build15.sh`, plus a `capture` step that rebuilds `dcord-capture.elf` from source with the prefix map and fails unless it matches the path-free pin and holds no `/home/` string; `pathcheck` now fails on the capture helper too. `GIT_COMMIT=<short HEAD>-ovl16` comes from the caller; the `dave` step is optional (ovl15 libraries reused). |
 | `stage16.sh` | As `stage15.sh` for ovl16; also stages the loose `dcord-capture.elf`, checks the capture pin and `/home/` absence, and path-checks the helper like every other binary. |
 | `console/install16.py`, `console/readback16.py` | As the ovl15 pair; backup goes to `/data/PPSA99072.bak-pre-ovl16`; read-back also compares the installed capture helper with its pin. |
@@ -64,6 +66,8 @@ assert strings and debug info carry no build-machine path:
 - `overlay/Makefile`: `-ffile-prefix-map=$(abspath ..)=/build` in `FLAGS` and in the `pt.o`, `loader.o`,
   `blob.o` rules (overlay ELFs and the embedded worker; they carry DWARF).
 - `tools/vpad-probe/Makefile`: the same map in every PS5 compile (controller-audio.elf).
+- `tools/ffmpeg/build.sh`: `-ffile-prefix-map=<out>=/build/ffmpeg` and `<sdk>=/build/ps5-payload-sdk` through
+  `--extra-cflags` (libavcodec/libavutil for the core; `av_assert` names its header otherwise).
 - `app/tools/build.sh` (app sources, `app_crt`, `app_cpp_runtime`) and `app/tools/build-deps.sh` (HarfBuzz, libwebp).
 - `tools/dave/build.sh`: `-ffile-prefix-map=<out>=/build/dave` and `<sdk>=/build/ps5-payload-sdk` in
   `CMAKE_C_FLAGS`/`CMAKE_CXX_FLAGS` (libdave, mlspp) and OpenSSL's Configure. OpenSSL's built-in
