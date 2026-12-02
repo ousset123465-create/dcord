@@ -106,6 +106,9 @@ Profile profile_of(const discord::Snapshot &snapshot, const std::string &user_id
 inline constexpr int kSheetRows = 4;
 inline constexpr int kWatchRow = 4;
 int sheet_rows(const discord::Snapshot &snapshot, const std::string &user_id);
+// The participant grid's area: the whole width, from under the title to the controls (a line lower
+// while the Go Live or error line shows).
+discord::grid::Box grid_area(const discord::Snapshot &snapshot, const std::string &channel_id);
 // The viewer's band over the faces while a camera is watched, and the picture's place in it
 // (letterboxed to the frame's aspect; 16:9 before the first frame). Exposed for the host test.
 Rect viewer_band();

@@ -48,17 +48,17 @@ using hui::Direction;
 
 constexpr int kCols = 6;
 constexpr std::size_t kMaxCells = 12; // up to 11 faces, then a "+N" chip
-constexpr float kCtrlY = 860.0f;
-constexpr float kCtrlR = 62.0f;
+constexpr float kCtrlY = 900.0f;
+constexpr float kCtrlR = 50.0f;
 constexpr float kCtrlX[] = {480.0f, 720.0f, 960.0f, 1200.0f, 1440.0f};
 // While a camera is watched: the viewer's band over where the faces were, and the faces in one
 // compact strip under it (every face in a single row, so the grid's navigation is one row too).
-constexpr float kBandY = 214.0f, kBandH = 450.0f;
-constexpr float kStripY = 726.0f, kStripR = 40.0f, kStripGap = 124.0f;
+constexpr float kBandY = 214.0f, kBandH = 490.0f;
+constexpr float kStripY = 762.0f, kStripR = 40.0f, kStripGap = 124.0f;
 
-// The participant grid's area (discord/call_grid.hpp lays the tiles out in it): under the title
-// and Go Live lines, above the controls; every count fits it without scrolling.
-constexpr discord::grid::Box kGridArea{kMargin, 214.0f, 1920.0f - 2.0f * kMargin, 560.0f};
+// The participant grid (discord/call_grid.hpp lays the tiles out in it), see grid_area: wider than the
+// text margins, between the title's lines and the controls' focus outline.
+constexpr float kGridX = 40.0f, kGridTop = 172.0f, kGridTopLine = 214.0f, kGridBottom = 828.0f;
 constexpr float kTileRadius = 18.0f;
 
 // Columns of the faces' strip while the viewer is up (one row).
@@ -359,6 +359,15 @@ int sheet_rows(const discord::Snapshot &s, const std::string &user_id)
     return video ? kSheetRows + 1 : kSheetRows;
 }
 
+discord::grid::Box grid_area(const discord::Snapshot &s, const std::string &channel)
+{
+    const discord::Voice &v = s.voice;
+    const bool line = v.active() && v.channel_id == channel &&
+                      (v.state == discord::VoiceState::error || (!v.broadcast.empty() && v.broadcast != "off"));
+    const float top = line ? kGridTopLine : kGridTop;
+    return {kGridX, top, 1920.0f - 2.0f * kGridX, kGridBottom - top};
+}
+
 Rect viewer_band()
 {
     return {kMargin, kBandY, 1920.0f - 2.0f * kMargin, kBandH};
@@ -626,7 +635,7 @@ bool VoiceRoom::update(const discord::Snapshot &s, const hui::InputFrame &input,
     const std::string shown = v.active() ? v.channel_id : channel_;
     const std::vector<Face> people = faces_in(s, shown);
     const bool strip = !watching_.empty(); // the viewer is up: one row of faces under it
-    const discord::grid::Layout grid = discord::grid::layout(static_cast<int>(people.size()), kGridArea);
+    const discord::grid::Layout grid = discord::grid::layout(static_cast<int>(people.size()), grid_area(s, shown));
     const int reachable = strip ? static_cast<int>(people.size() > kMaxCells ? kMaxCells - 1 : people.size())
                                 : grid.shown; // the "+N" tile is not a person
     // The grid's video plan for the client (discord/call_grid.hpp plan): the drawn tiles with a
@@ -1047,10 +1056,10 @@ void VoiceRoom::draw(const discord::Snapshot &s, DrawList &list) const
         ui::text(list, ink_.fonts.semibold, "+" + std::to_string(people.size() - shown), cx, kStripY + 9.0f, 26.0f,
                  kText, gfx::Align::center);
     }
-    // The grid (discord/call_grid.hpp): a square tile per person, sized by how many are in the call.
+    // The grid (discord/call_grid.hpp): a tile per person over the whole area, sized by how many are in the call.
     if (!watching)
     {
-        const discord::grid::Layout grid = discord::grid::layout(static_cast<int>(people.size()), kGridArea);
+        const discord::grid::Layout grid = discord::grid::layout(static_cast<int>(people.size()), grid_area(s, channel));
         const std::vector<discord::grid::Tile> tiles = call_tiles(s, channel, badges_);
         for (int i = 0; i < grid.shown; ++i)
         {
@@ -1087,12 +1096,12 @@ void VoiceRoom::draw(const discord::Snapshot &s, DrawList &list) const
         {
         case kMute:
             if (muted)
-                mic_off(list, x, kCtrlY, 56.0f, kDnd);
+                mic_off(list, x, kCtrlY, 46.0f, kDnd);
             else
-                mic(list, x, kCtrlY, 56.0f, kOnline);
+                mic(list, x, kCtrlY, 46.0f, kOnline);
             break;
         case kDeafen:
-            headphones(list, x, kCtrlY, 56.0f, kText, v.deafened);
+            headphones(list, x, kCtrlY, 46.0f, kText, v.deafened);
             break;
         case kAudio:
             // Three mixer sliders: device and level choices, unlike Deafen's headphones.
@@ -1104,10 +1113,10 @@ void VoiceRoom::draw(const discord::Snapshot &s, DrawList &list) const
             }
             break;
         case kShare:
-            monitor(list, x, kCtrlY, 52.0f, kText);
+            monitor(list, x, kCtrlY, 44.0f, kText);
             break;
         case kLeave:
-            hang_up(list, x, kCtrlY, 52.0f, kText);
+            hang_up(list, x, kCtrlY, 44.0f, kText);
             break;
         }
         const char *label = c == kMute ? (muted ? "Unmute" : "Mute")
@@ -1115,7 +1124,7 @@ void VoiceRoom::draw(const discord::Snapshot &s, DrawList &list) const
                             : c == kAudio ? "Audio"
                             : c == kShare ? (v.broadcast == "live" || v.broadcast == "starting" ? "Stop live" : "Go Live")
                                           : "Leave";
-        ui::text(list, ink_.fonts.semibold, label, x, kCtrlY + kCtrlR + 50.0f, 26.0f, kText, gfx::Align::center);
+        ui::text(list, ink_.fonts.semibold, label, x, kCtrlY + kCtrlR + 38.0f, 24.0f, kText, gfx::Align::center);
         list.pop_opacity();
         if (focus_ == c)
             focus_outline(list, {x - kCtrlR - 6.0f, kCtrlY - kCtrlR - 6.0f, 2 * kCtrlR + 12.0f, 2 * kCtrlR + 12.0f},

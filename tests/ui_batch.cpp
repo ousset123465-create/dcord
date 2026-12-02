@@ -42,61 +42,12 @@ static int checks = 0;
 using namespace discord;
 namespace g = discord::grid;
 
-// The call view's grid area, as screens/voice.cpp kGridArea has it.
+// A wide grid area under a title, above the controls.
 static const g::Box kArea{72.0f, 214.0f, 1776.0f, 560.0f};
-
-static bool inside(const g::Box &c, const g::Box &a)
-{
-    return c.x >= a.x - 0.01f && c.y >= a.y - 0.01f && c.x + c.w <= a.x + a.w + 0.01f && c.y + c.h <= a.y + a.h + 0.01f;
-}
 
 static int grid_tests()
 {
-    // Columns per count, as desktop: 1 large, 2 side by side, 3-4 2x2, 5-9 3x3, 10+ 4x4 and up.
-    const int expect_cols[] = {1, 1, 2, 2, 2, 3, 3, 3, 3, 3, 4, 4, 4, 4, 4, 4, 4, 5};
-    for (int n = 0; n <= 17; ++n)
-        CHECK(g::columns_for(n) == expect_cols[n]);
-    std::printf("grid: n -> cols x rows, side (area 1776x560, gap 16)\n");
-    for (int n : {1, 2, 3, 4, 5, 9, 10, 16, 17, 25, 40})
-    {
-        const g::Layout l = g::layout(n, kArea);
-        std::printf("  n=%2d  %dx%d  side=%.1f  shown=%d overflow=%d\n", n, l.cols, l.rows, l.side, l.shown, l.overflow);
-        CHECK(static_cast<int>(l.cells.size()) == l.shown + (l.overflow ? 1 : 0));
-        CHECK(l.shown + l.overflow == n);
-        for (const g::Box &c : l.cells)
-        {
-            CHECK(inside(c, kArea)); // never scrolls: every cell inside the area
-            CHECK(std::fabs(c.w - c.h) < 0.01f); // squares
-        }
-        for (std::size_t i = 1; i < l.cells.size(); ++i) // no overlaps in reading order
-        {
-            const g::Box &a = l.cells[i - 1], &b = l.cells[i];
-            CHECK(b.x >= a.x + a.w - 0.01f || b.y >= a.y + a.h - 0.01f);
-        }
-    }
-    {
-        const g::Layout one = g::layout(1, kArea), two = g::layout(2, kArea);
-        CHECK(one.side == 560.0f && one.cells[0].cx() == kArea.cx()); // large, centred
-        CHECK(two.cols == 2 && two.rows == 1 && two.cells[0].y == two.cells[1].y); // side by side
-        const g::Layout three = g::layout(3, kArea);
-        CHECK(three.cols == 2 && three.rows == 2);
-        CHECK(std::fabs(three.cells[2].cx() - kArea.cx()) < 0.01f); // the short last row is centred
-        CHECK(g::layout(9, kArea).rows == 3 && g::layout(16, kArea).cols == 4);
-        // Side formula: min((W - (c-1)g)/c, (H - (r-1)g)/r).
-        CHECK(std::fabs(g::layout(4, kArea).side - (560.0f - 16.0f) / 2.0f) < 0.01f);
-        CHECK(std::fabs(g::layout(16, kArea).side - (560.0f - 48.0f) / 4.0f) < 0.01f);
-        // Too many to read at kMinSide: "+N" in the last cell, still no scroll.
-        const g::Layout many = g::layout(40, kArea);
-        CHECK(many.overflow > 0 && many.side >= g::kMinSide);
-        CHECK(g::layout(0, kArea).cells.empty());
-    }
-    // Navigation: reading order left/right, columns up/down, Down off the last row leaves (-1).
-    {
-        const g::Layout l = g::layout(5, kArea); // 3x2: 0 1 2 / 3 4
-        CHECK(g::move(l, 0, 1, 0) == 1 && g::move(l, 2, 1, 0) == 3 && g::move(l, 4, 1, 0) == 4);
-        CHECK(g::move(l, 1, 0, 1) == 4 && g::move(l, 2, 0, 1) == 4 && g::move(l, 4, 0, 1) == -1);
-        CHECK(g::move(l, 4, 0, -1) == 1 && g::move(l, 0, 0, -1) == 0);
-    }
+    // The layout itself (every count and area, gaps, full rows, navigation) is tests/call_layout.cpp.
     // Cover fill: a 16:9 frame in a square crops its sides; a portrait one crops top and bottom.
     {
         const g::Box uv = g::cover_uv(640, 360, 300, 300);
@@ -104,7 +55,7 @@ static int grid_tests()
         const g::Box tall = g::cover_uv(360, 640, 300, 300);
         CHECK(tall.w == 1.0f && std::fabs(tall.h - 0.5625f) < 0.001f);
     }
-    std::printf("ok grid: cols 1/2/2x2/3x3/4x4+, squares inside the area, centred last row, +N overflow, nav, cover uv\n");
+    std::printf("ok grid: cover uv\n");
     return 0;
 }
 

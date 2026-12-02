@@ -1,17 +1,20 @@
-// ps5-discord - The call view's participant grid, as Discord's desktop lays it out: every person
-// gets a square tile, the grid adapts to how many are in the call and always fits the area
-// without scrolling. Pure (no drawing, no I/O): screens/voice.cpp draws it and
-// tests/ui_batch.cpp checks the maths, the tile states and the video plan.
+// ps5-discord - The call view's participant grid, as Discord's desktop lays it out: the tiles fill
+// the whole area, adapt to how many are in the call and always fit without scrolling. Pure (no
+// drawing, no I/O): screens/voice.cpp draws it, tests/call_layout.cpp checks the layout and
+// tests/ui_batch.cpp the tile states and the video plan.
 // SPDX-License-Identifier: AGPL-3.0-or-later
 //
 // Layout (n participants, area W x H, gap g between tiles):
-//   cols(n) = 1 (n <= 1), 2 (n = 2), 2 (n = 3..4), 3 (n = 5..9), ceil(sqrt(n)) (n >= 10: 4x4, 5x5...)
-//   rows(n) = ceil(n / cols)
-//   side    = min((W - (cols - 1) g) / cols, (H - (rows - 1) g) / rows)       (square tiles)
-//   the grid block (cols * side + (cols - 1) g) x (rows * side + (rows - 1) g) is centred in the
-//   area; a last row with fewer tiles is centred on its own, as desktop does.
-//   When side would fall below kMinSide the grid keeps the largest count that still fits at
-//   kMinSide and its last tile becomes "+N" (the rest): never a scroll.
+//   for every row count r = 1..n: h(r) = (H - (r - 1) g) / r, the fullest row has k = ceil(n / r)
+//     tiles, its tiles are w(r) = (W - (k - 1) g) / k wide
+//   score(r) = min(w(r) * 9 / 16, h(r)): the height of the largest 16:9 picture in the smallest tile
+//   the r with the best score wins (the fewest rows on a tie)
+//   people are spread over the rows as evenly as possible, the fuller rows first; every row spans the
+//     whole width (a row one short has slightly wider tiles), so no row leaves a hole at its sides
+//   When the tiles' short side would fall below kMinSide the grid keeps the largest count that still
+//   fits and its last tile becomes "+N" (the rest): never a scroll.
+// A tile is not always 16:9: video_box is where its picture goes (cover-cropped, the box kept between
+// 1:1 and 2.2:1, so a lone very wide tile never cuts a face off).
 //
 // Video (who gets frames, GET /api/video_frame max_w/max_h):
 //   only tiles that are drawn and have a camera / screen on are candidates; at most kMaxFetch
@@ -46,41 +49,48 @@ inline constexpr float kGap = 16.0f;
 inline constexpr float kMinSide = 96.0f; // below this a face and name no longer read on a TV
 inline constexpr int kMaxFetch = 4;      // tiles fetching frames at once (VTHUMB_MAX)
 
-inline int columns_for(int n)
-{
-    if (n <= 1)
-        return 1;
-    if (n <= 4)
-        return 2; // 2 side by side, 3-4 as 2x2
-    if (n <= 9)
-        return 3;
-    return static_cast<int>(std::ceil(std::sqrt(static_cast<double>(n)))); // 10-16 4x4, 17-25 5x5
-}
-
-inline int rows_for(int n, int cols)
-{
-    return n <= 0 ? 0 : (n + cols - 1) / cols;
-}
-
-inline float side_for(int n, const Box &area, float gap = kGap)
-{
-    if (n <= 0)
-        return 0.0f;
-    const int cols = columns_for(n), rows = rows_for(n, cols);
-    const float by_w = (area.w - static_cast<float>(cols - 1) * gap) / static_cast<float>(cols);
-    const float by_h = (area.h - static_cast<float>(rows - 1) * gap) / static_cast<float>(rows);
-    return std::max(0.0f, std::min(by_w, by_h));
-}
-
 struct Layout
 {
     int count = 0;    // participants
     int shown = 0;    // tiles drawn for people (the "+N" tile not included)
     int overflow = 0; // people behind the "+N" tile (0: none)
-    int cols = 0, rows = 0;
-    float side = 0.0f;
+    int cols = 0, rows = 0; // cols: in the fullest row
+    float side = 0.0f;      // the smallest tile's short side
     std::vector<Box> cells; // shown cells, then the "+N" cell when overflow > 0
+    std::vector<int> first; // each row's first cell, then the cell count
+
+    int row_of(int i) const
+    {
+        int r = 0;
+        while (r + 1 < rows && i >= first[static_cast<std::size_t>(r) + 1])
+            ++r;
+        return r;
+    }
 };
+
+struct Shape
+{
+    int rows = 0, cols = 0;
+    float w = 0, h = 0; // the smallest tile
+    float side() const { return std::min(w, h); }
+    float score() const { return std::min(w * 9.0f / 16.0f, h); }
+};
+
+inline Shape shape_for(int n, const Box &area, float gap = kGap)
+{
+    Shape best;
+    for (int r = 1; r <= n; ++r)
+    {
+        Shape s;
+        s.rows = r;
+        s.cols = (n + r - 1) / r;
+        s.w = (area.w - static_cast<float>(s.cols - 1) * gap) / static_cast<float>(s.cols);
+        s.h = (area.h - static_cast<float>(r - 1) * gap) / static_cast<float>(r);
+        if (s.w > 0 && s.h > 0 && s.score() > best.score() + 0.01f)
+            best = s;
+    }
+    return best;
+}
 
 inline Layout layout(int n, const Box &area, float gap = kGap, float min_side = kMinSide)
 {
@@ -89,54 +99,68 @@ inline Layout layout(int n, const Box &area, float gap = kGap, float min_side = 
     if (out.count == 0)
         return out;
     int cells = out.count;
+    Shape s = shape_for(cells, area, gap);
     // Too many to read: the largest count that still fits at min_side, its last cell "+N".
-    while (cells > 1 && side_for(cells, area, gap) < min_side)
-        --cells;
-    if (cells < out.count)
+    while (cells > 1 && s.side() < min_side)
+        s = shape_for(--cells, area, gap);
+    if (s.rows == 0) // no room at all
+        return out;
+    out.shown = cells < out.count ? cells - 1 : cells;
+    out.overflow = out.count - out.shown;
+    out.rows = s.rows;
+    out.cols = s.cols;
+    out.side = s.side();
+    int at = 0;
+    for (int r = 0; r < s.rows; ++r)
     {
-        out.shown = std::max(0, cells - 1);
-        out.overflow = out.count - out.shown;
+        const int k = cells / s.rows + (r < cells % s.rows ? 1 : 0);
+        const float w = (area.w - static_cast<float>(k - 1) * gap) / static_cast<float>(k);
+        out.first.push_back(at);
+        for (int c = 0; c < k; ++c)
+            out.cells.push_back({area.x + static_cast<float>(c) * (w + gap), area.y + static_cast<float>(r) * (s.h + gap), w, s.h});
+        at += k;
     }
-    else
-        out.shown = out.count;
-    out.cols = columns_for(cells);
-    out.rows = rows_for(cells, out.cols);
-    out.side = side_for(cells, area, gap);
-    const float block_h = static_cast<float>(out.rows) * out.side + static_cast<float>(out.rows - 1) * gap;
-    const float y0 = area.y + (area.h - block_h) * 0.5f;
-    for (int i = 0; i < cells; ++i)
-    {
-        const int row = i / out.cols, col = i % out.cols;
-        const int in_row = std::min(out.cols, cells - row * out.cols); // a short last row is centred
-        const float row_w = static_cast<float>(in_row) * out.side + static_cast<float>(in_row - 1) * gap;
-        const float x0 = area.x + (area.w - row_w) * 0.5f;
-        out.cells.push_back({x0 + static_cast<float>(col) * (out.side + gap),
-                             y0 + static_cast<float>(row) * (out.side + gap), out.side, out.side});
-    }
+    out.first.push_back(at);
     return out;
 }
 
-// Controller navigation over the cells: reading order for Left/Right, a column for Up/Down.
-// Returns the next index, or -1 when the move leaves the grid (Down off the last row: the controls).
+// Controller navigation over the cells: reading order for Left/Right, the nearest tile of the next
+// row for Up/Down. Returns the next index, or -1 when the move leaves the grid (Down off the last
+// row: the controls).
 inline int move(const Layout &l, int at, int dx, int dy)
 {
     const int cells = static_cast<int>(l.cells.size());
     if (cells == 0)
         return -1;
+    if (at < 0 || at >= cells)
+        return at;
     if (dx != 0)
     {
         const int next = at + dx;
         return next >= 0 && next < cells ? next : at;
     }
-    if (dy < 0)
-        return at - l.cols >= 0 ? at - l.cols : at;
-    if (dy > 0)
-    {
-        if (at / l.cols >= l.rows - 1)
-            return -1;
-        return std::min(at + l.cols, cells - 1);
-    }
-    return at;
+    if (dy == 0)
+        return at;
+    const int row = l.row_of(at) + (dy > 0 ? 1 : -1);
+    if (row < 0)
+        return at;
+    if (row >= l.rows)
+        return -1;
+    const float cx = l.cells[static_cast<std::size_t>(at)].cx();
+    int best = l.first[static_cast<std::size_t>(row)];
+    for (int i = best; i < l.first[static_cast<std::size_t>(row) + 1]; ++i)
+        if (std::fabs(l.cells[static_cast<std::size_t>(i)].cx() - cx) + 0.01f <
+            std::fabs(l.cells[static_cast<std::size_t>(best)].cx() - cx))
+            best = i;
+    return best;
+}
+
+// Where a tile's camera picture goes: the whole tile, centred and narrowed only when the tile is so
+// wide (or so tall) that covering it would crop most of a 16:9 picture.
+inline Box video_box(const Box &c)
+{
+    const float w = std::min(c.w, c.h * 2.2f), h = std::min(c.h, w);
+    return {c.x + (c.w - w) * 0.5f, c.y + (c.h - h) * 0.5f, w, h};
 }
 
 // The texture rectangle (0..1, {x, y, w, h}) that fills dst with a src picture, cropped to cover it.
@@ -203,7 +227,7 @@ inline constexpr Tier kTiers[] = {{160, 90}, {320, 180}, {480, 270}, {640, 360}}
 inline constexpr int kTierCount = 4;
 inline constexpr unsigned long kPixelBudget = 2ul * 640ul * 360ul;
 
-// The smallest tier whose height covers a square tile of side px (cover fill), T3 at most.
+// The smallest tier whose height is at least side px, T3 at most.
 inline int tier_for_side(float side)
 {
     for (int t = 0; t < kTierCount; ++t)
@@ -241,7 +265,8 @@ inline std::vector<Want> plan(const Layout &l, const std::vector<Tile> &tiles, i
     {
         Want w;
         w.user_id = tiles[static_cast<std::size_t>(i)].user_id;
-        w.tier = tier_for_side(l.side);
+        const Box pic = video_box(l.cells[static_cast<std::size_t>(i)]);
+        w.tier = tier_for_side(std::max(pic.h, pic.w * 9.0f / 16.0f)); // a 16:9 source covering pic
         out.push_back(w);
     }
     auto pixels = [&] {
