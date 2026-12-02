@@ -218,7 +218,7 @@ $(HOST_BUILD)/%.o: %.c
 	@$(HOST_CC) $(if $(filter .deps/%,$<),-w) $(HOST_CFLAGS) $(if $(filter src/% tests/%,$<),-Werror) -MMD -MP -c $< -o $@
 
 test: $(HOST_BUILD)/png-decode-test $(HOST_BUILD)/sdp-server-test $(HOST_BUILD)/data-logs-test $(HOST_BUILD)/aacp-control-test $(HOST_BUILD)/selftest $(HOST_BUILD)/browser-storage-test $(HOST_BUILD)/client-read-state-test $(HOST_BUILD)/client-core-connection-test $(HOST_BUILD)/client-num-test $(HOST_BUILD)/hub-model-test $(HOST_BUILD)/hub-nav-test $(HOST_BUILD)/gif-frames-test $(HOST_BUILD)/audio-settings-test $(HOST_BUILD)/call-audio-test $(HOST_BUILD)/call-people-test $(HOST_BUILD)/video-frame-test $(HOST_BUILD)/video-viewer-test \
-		$(HOST_BUILD)/video-policy-test $(HOST_BUILD)/video-focus-test $(HOST_BUILD)/video-badge-test \
+		$(HOST_BUILD)/video-policy-test $(HOST_BUILD)/video-focus-test $(HOST_BUILD)/video-badge-test $(HOST_BUILD)/ui-batch-test \
 		$(HOST_BUILD)/pcm-clients-test $(HOST_BUILD)/pcm-engine-test $(HOST_BUILD)/controller-prefs-test $(HOST_BUILD)/audio-route-test \
 		$(HOST_BUILD)/usb-owner-test $(HOST_BUILD)/headset-volume-test $(HOST_BUILD)/overlay-lists-test $(HOST_BUILD)/mic-agc-test $(HOST_BUILD)/bt-profile-test $(HOST_BUILD)/resample-test $(HOST_BUILD)/usb-headset-test $(HOST_BUILD)/call-mix-test $(HOST_BUILD)/uac-desc-test \
 		$(HOST_BUILD)/ds5-usb-test $(HOST_BUILD)/web-test $(HOST_BUILD)/gateway-test $(HOST_BUILD)/core-data-test $(HOST_BUILD)/update-test $(HOST_DAVE_TEST) $(HOST_VDEC_TEST) \
@@ -267,6 +267,7 @@ test: $(HOST_BUILD)/png-decode-test $(HOST_BUILD)/sdp-server-test $(HOST_BUILD)/
 	./$(HOST_BUILD)/video-policy-test
 	./$(HOST_BUILD)/video-focus-test
 	./$(HOST_BUILD)/video-badge-test
+	./$(HOST_BUILD)/ui-batch-test
 	$(if $(HOST_DAVE_TEST),./$(HOST_BUILD)/dave-test)
 	$(if $(HOST_DAVE_TEST),./$(HOST_BUILD)/dave-video-test $(DAVE_VIDEO_VECTORS))
 	$(if $(HOST_DAVE_TEST),./$(HOST_BUILD)/dave-av-split-test > /dev/null)
@@ -488,6 +489,14 @@ $(HOST_BUILD)/video-focus-test: tests/video_focus.c src/video_policy.h
 	$(HOST_CC) $(HOST_SAN_FLAGS) -std=gnu11 -O1 -g -Wall -Wextra -Werror $(HOST_LEGACY_ASAN) -Isrc -o $@ tests/video_focus.c $(HOST_LDFLAGS)
 
 $(HOST_BUILD)/video-badge-test: tests/video_badge.cpp app/src/discord/video_badge.hpp
+	@mkdir -p $(@D)
+	$(CXX) $(HOST_LDFLAGS) $(HOST_CXXFLAGS) -std=c++20 -Wall -Wextra -Werror -g $(HOST_LEGACY_ASAN) -Iapp/src -o $@ $<
+
+# The UI batch's pure logic: call grid maths and video plan, occupant marks, inline images, friend
+# requests, moderator actions, profile settings, the Request bridge (tests/ui_batch.cpp).
+$(HOST_BUILD)/ui-batch-test: tests/ui_batch.cpp app/src/discord/call_grid.hpp app/src/discord/occupant_badges.hpp \
+		app/src/discord/inline_image.hpp app/src/discord/friend_requests.hpp app/src/discord/mod_actions.hpp \
+		app/src/discord/profile_settings.hpp app/src/discord/ui_actions.hpp app/src/discord/model.hpp
 	@mkdir -p $(@D)
 	$(CXX) $(HOST_LDFLAGS) $(HOST_CXXFLAGS) -std=c++20 -Wall -Wextra -Werror -g $(HOST_LEGACY_ASAN) -Iapp/src -o $@ $<
 
