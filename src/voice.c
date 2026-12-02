@@ -28,9 +28,13 @@
 // Voice gateway version 8: the recommended one (docs/voice-connections).
 #define VOICE_QUERY "/?v=8"
 #define JOIN_TIMEOUT_MS 20000
-#define MAX_RESUMES 5
-// The voice server could not be reached at all (no network, no DNS): not the server's fault,
-// so it does not count against MAX_RESUMES; the call waits up to UNREACHABLE_MS for it.
+#define SESSION_MS 15000    // from the websocket's open to a session description (or a resume) at most
+#define GATEWAY_WAIT_MS 5000 // after a close that may be a move: the gateway's word on it
+#define SERVER_WAIT_MS 20000 // a voice server that was taken away: the next one, or we ask again
+#define VOICE_MEDIA_DEAD -3 // the websocket works and the media does not (voice_health.h)
+// The voice server could not be reached at all (no network, no DNS). With our own gateway
+// connection gone too it is the network, and the call waits up to UNREACHABLE_MS for it;
+// otherwise the 90 s of voice_health.h count.
 #define VOICE_UNREACHABLE -4
 #define UNREACHABLE_MS (10 * 60 * 1000)
 #define MAX_USERS 99 // a voice channel's limit
@@ -59,6 +63,12 @@ typedef struct {
     size_t ext_sender_len;
     char users[MAX_USERS][IDS]; // who is in the call, for DAVE
     int readds;                 // op 31 re-add requests in a row
+    const char *fresh;          // a resume cannot help: identify again, and why
+    vh_watch watch;             // is media still arriving; started by attach_audio
+    vh_ladder ladder;           // the recovery under way (kept across its connections)
+    int64_t watch_at, health_at, up_at, rx_at, wants_tat;
+    int cameras;                // how many the last op 15 asked for
+    unsigned n_in, n_out, n_wants;
     int n_users;
     // Audio SSRCs named by op 5 / op 12. Discord sends them for the people already talking right
     // at the join, before op 4, and vau_attach starts a clean peer table: attach_audio gives them
@@ -93,6 +103,9 @@ static int ping_ms, secure;
 static char refused[160];
 static int64_t joined_ms, since_ms;
 static int op4_due;
+static int64_t gateway_at;     // voice_tick: the gateway thread is connected and running
+static int64_t server_gone_ms; // VOICE_SERVER_UPDATE without an endpoint: waiting for the next, 0 not
+static int64_t rejoined_ms;    // the last automatic rejoin after a close the gateway did not explain
 static char listed[32]; // the channel Discord last said we are in (our VOICE_STATE_UPDATE); "" none
 static voice_op4 op4;
 static vthread *cur; // the connection that may report; NULL when none
@@ -505,8 +518,11 @@ void voice_on_server(cJSON *d)
     if (!ep) { // the server is moving us: wait for the next update
         stop_locked();
         token[0] = endpoint[0] = 0;
+        server_gone_ms = mono_ms();
+        LOG("voice: the server is moving the call, waiting for the new one");
         set_state_locked(V_CONNECTING);
     } else {
+        server_gone_ms = 0;
         char bare[256];
         copy(bare, sizeof bare, strncmp(ep, "wss://", 6) == 0 ? ep + 6 : ep);
         if (!cur || strcmp(token, tok ? tok : "") != 0 || strcmp(endpoint, bare) != 0) { // a re-send changes nothing
@@ -540,10 +556,30 @@ static void join_timeout_locked(void)
     }
 }
 
+// Lock held: leave and join again through the gateway, which brings a new session and server.
+static void rejoin_locked(void)
+{
+    token[0] = endpoint[0] = 0;
+    server_gone_ms = 0;
+    op4 = (voice_op4){.mute = mute, .deaf = deaf, .leave_first = listed[0] != 0};
+    copy(op4.guild, sizeof op4.guild, want_guild);
+    copy(op4.channel, sizeof op4.channel, want_channel);
+    op4_due = 1;
+    joined_ms = mono_ms();
+    set_state_locked(V_JOINING);
+}
+
 void voice_tick(void)
 {
     pthread_mutex_lock(&lock);
+    gateway_at = mono_ms();
     join_timeout_locked();
+    if (server_gone_ms && (cur || state != V_CONNECTING || !want_channel[0]))
+        server_gone_ms = 0;
+    if (server_gone_ms && mono_ms() - server_gone_ms > SERVER_WAIT_MS) {
+        LOG("voice recovery: no new voice server in %d s, joining again", SERVER_WAIT_MS / 1000);
+        rejoin_locked();
+    }
     // A call that ended without our leave (Discord removed us, join timeout, error) still
     // gives the console its mic back.
     if (joined_since_leave && (state == V_IDLE || state == V_ERROR)) {
@@ -669,6 +705,7 @@ char *voice_state_json(void)
 
 static int send_json(vthread *t, char *s)
 {
+    t->n_out++;
     int r = s ? ws_send(&t->ws, WS_TEXT, s, strlen(s)) : -1;
     free(s);
     return r;
@@ -891,6 +928,10 @@ static int send_key_package(vthread *t);
 static void attach_audio(vthread *t)
 {
     t->healthy = 1;
+    t->up_at = t->health_at = mono_ms();
+    vh_start(&t->watch, t->up_at);
+    if (t->ladder.active)
+        LOG("voice recovery: connected again (attempt %d), op 12 and op 15 follow, waiting for media", t->ladder.attempt);
     pthread_mutex_lock(&lock);
     if (cur == t) {
         att_owner = t;
@@ -1043,12 +1084,13 @@ static void dave_commit_or_welcome(vthread *t, int op, const uint8_t *p, size_t 
         return;
     int64_t tid = p[0] << 8 | p[1];
     const char *ids[MAX_USERS + 1];
-    int failed;
+    int failed, ignored = 0;
     if (op == 29) {
         vau_lock();
         DAVECommitResultHandle r = daveSessionProcessCommit(t->dave, p + 2, n - 2);
         vau_unlock();
         failed = !r || daveCommitResultIsFailed(r);
+        ignored = !failed && daveCommitResultIsIgnored(r);
         if (r)
             daveCommitResultDestroy(r);
     } else {
@@ -1060,13 +1102,27 @@ static void dave_commit_or_welcome(vthread *t, int op, const uint8_t *p, size_t 
         if (r)
             daveWelcomeResultDestroy(r);
     }
-    LOG("voice: DAVE %s %s, transition %lld", op == 29 ? "commit" : "welcome", failed ? "failed" : "ok",
-        (long long)tid);
+    LOG("voice: DAVE %s %s, transition %lld", op == 29 ? "commit" : "welcome",
+        failed ? "failed" : ignored ? "ignored" : "ok", (long long)tid);
+    if (ignored) // the others' commit while we wait to be added again: not ours, and not a group of ours
+        return;
     if (failed) { // ask for a re-add, a few times: a roster we cannot match fails every time
-        if (++t->readds <= 3)
-            send_json(t, voice_json_transition(31, tid));
-        else
-            LOG("voice: DAVE keeps failing, no more re-adds (nothing is sent until a group forms)");
+        // The protocol (daveprotocol.com, "Recovery from Invalid Commit or Welcome"): op 31, then reset
+        // the local MLS state and send a new key package; Discord removes us from the group and adds
+        // us again with it. Up to ovl22 the last two were missing, so we never came back: everyone's
+        // audio and video stayed encrypted to a group we were not in, until leaving and joining.
+        const int n = t->readds + 1;
+        if (n > 3) {
+            t->fresh = "the DAVE group keeps refusing us";
+            return;
+        }
+        LOG("voice recovery: DAVE %s failed, asking to be added again (%d of 3) with a new key package",
+            op == 29 ? "commit" : "welcome", n);
+        send_json(t, voice_json_transition(31, tid));
+        dave_reset(t, t->dave_version);
+        t->readds = n; // dave_reset starts the count again for a new group; this is the same trouble
+        update_state(t);
+        send_key_package(t);
         return;
     }
     t->readds = 0;
@@ -1243,6 +1299,8 @@ static int video_wants_tick(vthread *t, int64_t now)
     const unsigned gen = vau_video_quality_gen();
     if (t->wants_sent && mode == t->wants_mode && gen == t->wants_gen)
         return 0;
+    if (!vh_wants_allowed(&t->wants_tat, now))
+        return 0; // the next tick tries again: never a storm of op 15
     enum { WANTS_MAX = 16 }; // video on; off names every layer of everyone
     uint32_t ssrcs[VWANTS_OFF_MAX];
     int quality[VWANTS_OFF_MAX], n = 0;
@@ -1294,6 +1352,10 @@ static int video_wants_tick(vthread *t, int64_t now)
         snprintf(line, sizeof line, "video wants: mode Off; %d video ssrc%s stopped, audio stays on", n, n == 1 ? "" : "s");
     }
     const int any = vwants_any();
+    t->cameras = 0;
+    for (int i = 0; i < n; i++)
+        t->cameras += quality[i] > 0;
+    t->n_wants++;
     LOG("%s; any %d", line, any);
     if (send_json(t, voice_json_sink_wants(any, ssrcs, quality, n)) != 0)
         return -1;
@@ -1303,8 +1365,85 @@ static int video_wants_tick(vthread *t, int64_t now)
     return 0;
 }
 
+// Once a second while the engine serves this connection: is media alive (voice_health.h)? Nonzero:
+// it is not, and an attempt at a new session is due. The websocket's own health is not enough: the
+// heartbeats can be answered for ever while nothing is heard.
+static int media_watch(vthread *t, int64_t now)
+{
+    if (now - t->watch_at < 1000)
+        return 0;
+    t->watch_at = now;
+    pthread_mutex_lock(&lock);
+    const int up = att_owner == t, off = deaf;
+    pthread_mutex_unlock(&lock);
+    if (!up)
+        return 0;
+    vh_counts c;
+    vau_media_counts(&c);
+    int others = 0;
+    for (int i = 0; i < t->n_users; i++)
+        others += strcmp(t->users[i], t->user_id) != 0;
+    if (now - t->health_at >= 30000) {
+        t->health_at = now;
+        LOG("voice health: up %lld s at %lld, others %d, cameras asked %d | ws in %u out %u (op 15 %u), last message "
+            "%lld ms ago, heartbeat %s | datagrams %u audio ok %u bad %u video %u rtcp %u | DAVE v%d %s",
+            (long long)(now - t->up_at) / 1000, (long long)wall_ms() / 1000, others, t->cameras, t->n_in, t->n_out,
+            t->n_wants, (long long)(now - t->rx_at), t->hb_acked ? "acked" : "waiting", c.datagrams, c.audio_ok,
+            c.audio_bad, c.video, c.rtcp, t->dave_version, t->dave_ready ? "ready" : "no group");
+    }
+    if (off) { // deafened: the engine reads nothing but the datagram count, so only the path can be judged
+        t->watch.ok_at = t->watch.media_at = t->watch.rtp_at = now;
+        t->watch.bad_base = c.audio_bad;
+    }
+    const char *why;
+    const int r = vh_check(&t->watch, &c, others, t->cameras, now, &why);
+    if (r == VH_PROBE)
+        vau_probe();
+    if (c.audio_ok && t->ladder.active) {
+        LOG("voice recovery: RECOVERED, audio is heard again %lld s after it began (attempt %d: %s)",
+            (long long)(now - t->ladder.since) / 1000, t->ladder.attempt, t->ladder.why);
+        vh_recovered(&t->ladder, now);
+    } else if (t->ladder.active && r == VH_OK && !t->ladder.gave_up && now - t->watch.start >= VH_SETTLED_MS) {
+        LOG("voice recovery: RECOVERED, the connection is healthy and nobody talks (attempt %d: %s)",
+            t->ladder.attempt, t->ladder.why);
+        vh_recovered(&t->ladder, now);
+    }
+    if (r != VH_DEAD || t->ladder.gave_up)
+        return 0;
+    copy(t->ladder.why, sizeof t->ladder.why, why);
+    if (t->ladder.active && now - t->ladder.since >= VH_GIVE_UP_MS) {
+        // The call stays up: media that comes back by itself is taken, and starts all this afresh.
+        t->ladder.gave_up = 1;
+        LOG("voice recovery: GAVE UP after %d s and %d attempts: %s. The call stays joined",
+            (int)((now - t->ladder.since) / 1000), t->ladder.attempt, why);
+        return 0;
+    }
+    LOG("voice recovery: media DEAD: %s | %d others, datagrams %u audio ok %u bad %u video %u rtcp %u, last websocket "
+        "message %lld ms ago, heartbeat %s", why, others, c.datagrams, c.audio_ok, c.audio_bad, c.video, c.rtcp,
+        (long long)(now - t->rx_at), t->hb_acked ? "acked" : "waiting");
+    t->fresh = why;
+    return 1;
+}
+
+// The next connection identifies instead of resuming: a new UDP socket, transport key and DAVE group.
+// The people and their SSRCs are kept, Discord's op 11, 5 and 12 bring them up to date.
+static void start_fresh(vthread *t)
+{
+    LOG("voice recovery: a new session in place (identify, not resume): %s", t->fresh);
+    t->fresh = NULL;
+    t->ready = 0;
+    t->seq_ack = -1;
+    if (t->dave) { // audio_release already took it from the engine
+        vau_lock();
+        daveSessionDestroy(t->dave);
+        vau_unlock();
+        t->dave = NULL;
+    }
+    t->dave_ready = t->readds = 0;
+}
+
 // One voice websocket: identify or resume, then serve it until it ends.
-// Returns the close code, 0 when stopped, -1 for a dropped connection, -2 fatal.
+// Returns the close code, 0 when stopped, -1 for a dropped connection, -2 fatal, VOICE_MEDIA_DEAD.
 static int run_session(vthread *t)
 {
     // A fresh identify reads the switch (prefs video_receive, 0 turns video off without a
@@ -1320,9 +1459,12 @@ static int run_session(vthread *t)
         return -1;
     t->hb_acked = 1;
     t->next_hb = 0;
+    const int64_t opened = t->rx_at = mono_ms();
     for (;;) {
         if (t->stop)
             return 0;
+        if (t->fresh)
+            return VOICE_MEDIA_DEAD;
         int speaking;
         uint32_t ssrc;
         uint64_t ticket;
@@ -1341,7 +1483,8 @@ static int run_session(vthread *t)
         int64_t now = mono_ms();
         if (t->next_hb && now >= t->next_hb) {
             if (!t->hb_acked) {
-                LOG("voice: heartbeat not acked, reconnecting");
+                LOG("voice: heartbeat not acked in %lld ms, last message %lld ms ago, reconnecting",
+                    (long long)(now - t->hb_sent), (long long)(now - t->rx_at));
                 return -1;
             }
             t->hb_sent = now;
@@ -1355,9 +1498,15 @@ static int run_session(vthread *t)
         int dead = att_owner == t && vau_udp_dead();
         pthread_mutex_unlock(&lock);
         if (dead) { // a resume would keep the dead socket: identify again, for a new one
-            t->ready = 0;
+            t->fresh = "the UDP socket failed";
+            return VOICE_MEDIA_DEAD;
+        }
+        if (!t->healthy && now - opened > SESSION_MS) {
+            LOG("voice: no session from the voice server in %d s, reconnecting", SESSION_MS / 1000);
             return -1;
         }
+        if (media_watch(t, now))
+            return VOICE_MEDIA_DEAD;
         if (video_wants_tick(t, now) != 0)
             return -1;
         // Keep PR #10's 20 ms idle wait as fallback if the wake pipe is unavailable.
@@ -1372,8 +1521,13 @@ static int run_session(vthread *t)
             vau_speaking_drain();
         if (m == 0)
             continue;
-        if (m == WS_CLOSE)
+        if (m > 0)
+            t->rx_at = mono_ms(), t->n_in++;
+        if (m == WS_CLOSE) {
+            LOG("voice: the voice server closed the websocket, code %d, %lld s after it opened", t->ws.close_code,
+                (long long)(mono_ms() - opened) / 1000);
             return t->ws.close_code;
+        }
         if (m < 0)
             return -1;
         if (m == WS_BINARY) {
@@ -1397,7 +1551,8 @@ static int connect_once(vthread *t)
     }
     int code = run_session(t);
     audio_release(t);
-    ws_close(&t->ws, 1000);
+    // 1000 tells Discord the session is over; one we mean to go on with is closed with a code of our own.
+    ws_close(&t->ws, t->stop ? 1000 : 4000);
     return code;
 }
 
@@ -1408,13 +1563,7 @@ static void finish(vthread *t, enum vstate s, const char *msg, int rejoin)
     if (cur == t) {
         cur = NULL;
         if (rejoin) { // the server dropped our session: ask again, it sends new details
-            token[0] = endpoint[0] = 0;
-            op4 = (voice_op4){.mute = mute, .deaf = deaf, .leave_first = listed[0] != 0};
-            copy(op4.guild, sizeof op4.guild, want_guild);
-            copy(op4.channel, sizeof op4.channel, want_channel);
-            op4_due = 1;
-            joined_ms = mono_ms();
-            set_state_locked(V_JOINING);
+            rejoin_locked();
         } else {
             guild[0] = channel[0] = session_id[0] = token[0] = endpoint[0] = 0;
             copy(err_text, sizeof err_text, msg);
@@ -1441,17 +1590,47 @@ static int sleep_unless_stopped(vthread *t, int seconds)
     return !t->stop;
 }
 
+static int gateway_up(void)
+{
+    pthread_mutex_lock(&lock);
+    const int up = gateway_at && mono_ms() - gateway_at < 5000;
+    pthread_mutex_unlock(&lock);
+    return up;
+}
+
+// 4014 and 4022 mean "removed from the call" but also "the gateway session dropped" and "the voice server
+// changed". The gateway tells which: a move, a new server or our removal replaces this thread (t->stop).
+// If it says nothing and still lists us in the channel, we were not removed: join again. 1 to do so.
+static int still_in_channel(vthread *t)
+{
+    const int64_t start = mono_ms();
+    int64_t up_since = 0;
+    while (!t->stop && mono_ms() - start < VH_GIVE_UP_MS) {
+        if (!gateway_up())
+            up_since = 0; // reconnecting: its READY rejoins by itself, a RESUME catches us up
+        else if (!up_since)
+            up_since = mono_ms();
+        else if (mono_ms() - up_since >= GATEWAY_WAIT_MS)
+            break;
+        usleep(100000);
+    }
+    pthread_mutex_lock(&lock);
+    const int64_t now = mono_ms();
+    const int yes = cur == t && !t->stop && up_since && listed[0] && (!rejoined_ms || now - rejoined_ms > VH_FORGET_MS);
+    if (yes)
+        rejoined_ms = now;
+    pthread_mutex_unlock(&lock);
+    return yes;
+}
+
 static void *voice_main(void *arg)
 {
     vthread *t = arg;
-    int resumes = 0, backoff = 1;
     int64_t unreachable_since = 0;
     for (;;) {
         int code = connect_once(t);
         if (t->stop)
             break;
-        if (t->healthy) // it worked this time: the next drop starts the count again
-            resumes = 0, backoff = 1;
         char msg[160];
         if (code == -2) {
             finish(t, V_ERROR, t->err, 0);
@@ -1461,8 +1640,17 @@ static void *voice_main(void *arg)
             finish(t, V_JOINING, "", 1);
             break;
         }
-        if (code == 4014 || code == 4022) { // kicked, or the call ended
-            finish(t, V_IDLE, "", 0);
+        if (code == 4014 || code == 4022) { // kicked, the call ended, or the server or gateway session changed
+            pthread_mutex_lock(&lock);
+            if (cur == t)
+                set_state_locked(V_CONNECTING);
+            pthread_mutex_unlock(&lock);
+            const int again = still_in_channel(t);
+            if (t->stop)
+                break;
+            LOG("voice recovery: closed with %d, %s", code, again ? "Discord still lists us in the channel: joining again"
+                                                                 : "the call is over");
+            finish(t, again ? V_JOINING : V_IDLE, "", again);
             break;
         }
         if (code == 4017) {
@@ -1478,29 +1666,43 @@ static void *voice_main(void *arg)
             finish(t, V_ERROR, msg, 0);
             break;
         }
-        // A dropped socket or 4015 (voice server crashed): resume, with a limit.
-        LOG("voice: connection ended (%d), resume in %d s", code, backoff);
-        if (code == VOICE_UNREACHABLE) {
+        // A dropped socket, 4015 (voice server crashed) or dead media: again, in place, with the waits
+        // and the limit of voice_health.h. First a resume, unless it cannot help.
+        const int64_t now = mono_ms();
+        if (!t->fresh && code != VOICE_UNREACHABLE && t->ready && t->ladder.active && t->ladder.attempt >= 3)
+            t->fresh = "resuming did not work";
+        if (code != VOICE_MEDIA_DEAD)
+            snprintf(t->ladder.why, sizeof t->ladder.why, "websocket ended (%d)", code);
+        else if (t->fresh)
+            copy(t->ladder.why, sizeof t->ladder.why, t->fresh);
+        if (t->healthy && code != VOICE_MEDIA_DEAD && t->ladder.active)
+            vh_recovered(&t->ladder, now); // the last attempt did connect: new trouble, with the longer waits
+        int wait = vh_fail(&t->ladder, now);
+        if (code == VOICE_UNREACHABLE && !gateway_up()) { // no network at all: wait for it
             if (!unreachable_since)
-                unreachable_since = mono_ms();
-            if (mono_ms() - unreachable_since > UNREACHABLE_MS) {
-                finish(t, V_ERROR, "Lost the voice server.", 0);
-                break;
+                unreachable_since = now;
+            if (wait < 0 && now - unreachable_since <= UNREACHABLE_MS) {
+                wait = 30;
+                t->ladder.gave_up = 0;
             }
-        } else {
+        } else
             unreachable_since = 0;
-            if (++resumes > MAX_RESUMES) {
-                finish(t, V_ERROR, "Lost the voice server.", 0);
-                break;
-            }
+        if (wait < 0) {
+            LOG("voice recovery: GAVE UP after %lld s and %d attempts: %s. The call is over",
+                (long long)(now - t->ladder.since) / 1000, t->ladder.attempt, t->ladder.why);
+            finish(t, V_ERROR, "Lost the voice server.", 0);
+            break;
         }
+        LOG("voice recovery: attempt %d in %d s, %s: %s", t->ladder.attempt, wait,
+            t->fresh || !t->ready ? "identify" : "resume", t->ladder.why);
+        if (t->fresh)
+            start_fresh(t);
         pthread_mutex_lock(&lock);
         if (cur == t)
             set_state_locked(V_CONNECTING);
         pthread_mutex_unlock(&lock);
-        if (!sleep_unless_stopped(t, backoff))
+        if (!sleep_unless_stopped(t, wait))
             break;
-        backoff = backoff < 16 ? backoff * 2 : 16;
     }
     if (t->dave)
         daveSessionDestroy(t->dave);

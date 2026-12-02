@@ -9,6 +9,7 @@
 #include <opus.h>
 
 #include "voice_audio_format.h"
+#include "voice_health.h"
 #define VAU_FRAME 960 // samples per channel in one 20 ms frame
 #define VAU_RTP_PT 0x78 // Opus payload type in RTP
 #define VAU_PORT 9042
@@ -86,6 +87,9 @@ void vau_attach(int udp, const uint8_t key[32], uint32_t ssrc, const char *self_
 void vau_detach(void);
 // The attached socket failed for good: the connection must start again (a new socket).
 int vau_udp_dead(void);
+// The watchdog (voice_health.h): what arrived since vau_attach, and one probe of the UDP path.
+void vau_media_counts(vh_counts *out);
+void vau_probe(void);
 // The DAVE session and its state (protocol version 0 = plain Opus; ready = group keys exist).
 // Call after every change of either, with session NULL before the session is destroyed.
 void vau_dave_state(DAVESessionHandle session, int version, int ready);

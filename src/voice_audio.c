@@ -60,6 +60,7 @@ int sceUserServiceGetForegroundUser(int32_t *user);
 #define KEEPALIVE_MS 5000
 #define REQ_CAP 8
 #define TICK_MS 20
+#define VMAP_MAX 64       // video/RTX SSRCs we know a user for
 #define RX_AUDIO_BUDGET 64 // audio datagrams rx() opens per tick: 64 speakers at 50 pps (video is outside it)
 
 // ---- pure pieces ---------------------------------------------------------------
@@ -335,6 +336,7 @@ static int64_t app_mic_ms, mic_wanted_ms;
 static int app_silent;
 static int64_t app_heard_ms, relay_heard_ms, app_silent_ms, app_silent_retry_ms;
 static peer peers[MAX_PEERS];
+static vh_counts media; // since vau_attach, for voice.c's watchdog (voice_health.h)
 
 // our stream: counters never reset, so a key is never reused with a nonce
 static uint16_t seq;
@@ -1258,11 +1260,38 @@ static void tx(void)
     }
 }
 
-// Every UDP datagram waiting: transport open, decrypt, decode, queue for the mixer.
+// One line each time a table gets another tenth fuller than it ever was: a ceiling is named before it bites.
+static void limits_note(const char *what, int used, int cap, int *seen)
+{
+    const int tenth = vh_tenth(used, cap);
+    if (tenth > *seen) {
+        LOG("voice limits: %s %d of %d (%d0 %%)%s", what, used, cap, tenth,
+            tenth == 10 ? ", FULL: further ones are ignored, the rest keep working" : "");
+        *seen = tenth;
+    }
+}
+
+static int vmap_used(void);
+
+static void limits_tick(void)
+{
+    static int seen_peers, seen_dec, seen_vmap;
+    int users = 0, decoders = 0;
+    for (int i = 0; i < MAX_PEERS; i++) {
+        users += peers[i].used;
+        decoders += peers[i].dec != NULL;
+    }
+    limits_note("people", users, MAX_PEERS, &seen_peers);
+    limits_note("audio decoders", decoders, MAX_PEERS, &seen_dec);
+    limits_note("video ssrcs", vmap_used(), VMAP_MAX, &seen_vmap);
+}
+
+// Every 5 s in a call: where audio stops, at a glance.
 static void stats(int64_t now)
 {
     if (now - st_at < 5000)
         return;
+    limits_tick();
     if (st_at) {
         LOG("voice audio: 5 s rx %u (no peer %u, no key %u, open failed %u) decoded %u mixed %u to app %u B, "
             "mic %u B, sent %u (seal failed %u)%s", st_rx, st_nopeer, st_nokey, st_open_fail, st_decoded, st_mixed,
@@ -1347,7 +1376,6 @@ static peer *identify(uint32_t ssrc, const uint8_t *pkt, size_t n, uint8_t *opus
 #define VQ_SLOTS 1024        // queued datagrams between rx() and the video thread (~1.5 MB)
 #define VQ_PKT 1500
 #define VQ_BATCH 64
-#define VMAP_MAX 64          // video/RTX SSRCs we know a user for
 #define VRX_CALL 4           // streams of the call reassembled at once (each ~0.7 MB of reorder slots)
 #define VRX_MAX (VRX_CALL + 1) // and the watched Go Live's, the last entry
 #define STREAM_SSRC 0x80000000u // flipped in the Go Live server's SSRCs: both servers number their own
@@ -1431,6 +1459,16 @@ static vmap_entry *vmap_find(uint32_t ssrc, int *is_rtx)
         }
     }
     return NULL;
+}
+
+static int vmap_used(void)
+{
+    int n = 0;
+    pthread_mutex_lock(&vq_mu);
+    for (int i = 0; i < VMAP_MAX; i++)
+        n += vmap[i].ssrc != 0;
+    pthread_mutex_unlock(&vq_mu);
+    return n;
 }
 
 // mu held (rx). 1 when the datagram is video and was queued (or dropped for a full queue).
@@ -2785,6 +2823,7 @@ int vau_video_send_rtcp(const uint8_t *plain_rtcp, size_t len)
     return r;
 }
 
+// Every UDP datagram waiting: transport open, decrypt, decode, queue for the mixer.
 static void rx(void)
 {
     uint8_t pkt[VAU_MAX_PKT], opus[VAU_MAX_PKT];
@@ -2796,15 +2835,24 @@ static void rx(void)
             udp_error("receive");
             break;
         }
+        media.datagrams++;
+        if (n == 74 && pkt[0] == 0 && pkt[1] == 2) {
+            media.probe_ok++;
+            continue; // the answer to vau_probe: the path to the voice server works
+        }
         // Video (only when negotiated) leaves before the audio path and outside its budget.
         if (video_on && attached && video < VIDEO_PER_TICK && video_take(pkt, (size_t)n)) {
             video++;
+            media.video++;
             i--;
             continue;
         }
         if (n < 12 || deaf || !attached)
             continue;
         st_rx++;
+        const int is_audio = (pkt[1] & 0x7f) == VAU_RTP_PT;
+        media.rtcp += pkt[1] >= 200 && pkt[1] <= 206;
+        media.audio_bad += is_audio; // taken back below once it opened
         uint32_t ssrc = (uint32_t)pkt[8] << 24 | (uint32_t)pkt[9] << 16 | (uint32_t)pkt[10] << 8 | pkt[11];
         peer *p = peer_by_ssrc(ssrc);
         size_t m = 0;
@@ -2829,6 +2877,8 @@ static void rx(void)
                 continue;
             }
         }
+        media.audio_bad -= is_audio;
+        media.audio_ok += is_audio && !is_silence(opus, m); // silence opens even with a broken DAVE group
         if (!p->dec && !(p->dec = vau_decoder_new()))
             continue;
         if (opus_decode(p->dec, opus, (opus_int32)m, pcm, VAU_FRAME, 0) != VAU_FRAME)
@@ -3171,6 +3221,7 @@ void vau_attach(int fd, const uint8_t k[32], uint32_t ssrc, const char *self, in
     dave_dirty = 1;
     mic_state_reset();
     rtp_next_ms = 0;
+    memset(&media, 0, sizeof media);
     last_ka_ms = now_ms();
     video_reset_locked(); // video is off until voice.c enables it for this connection
     pthread_mutex_unlock(&mu);
@@ -3190,6 +3241,27 @@ void vau_detach(void)
     encryptor = NULL;
     mic_state_reset();
     video_reset_locked();
+    pthread_mutex_unlock(&mu);
+}
+
+void vau_media_counts(vh_counts *out)
+{
+    pthread_mutex_lock(&mu);
+    *out = media;
+    pthread_mutex_unlock(&mu);
+}
+
+// An IP discovery request on the call's socket: the server answers it whoever talks, so silence
+// after it means the path is dead (voice_health.h).
+void vau_probe(void)
+{
+    uint8_t req[74];
+    pthread_mutex_lock(&mu);
+    if (attached && udp >= 0) {
+        voice_ip_discovery_request(req, my_ssrc);
+        if (send(udp, req, sizeof req, 0) < 0)
+            udp_error("probe");
+    }
     pthread_mutex_unlock(&mu);
 }
 
