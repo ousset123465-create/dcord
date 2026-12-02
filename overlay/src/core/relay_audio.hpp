@@ -49,4 +49,9 @@ struct RelayAudio {
         return full;
     }
 };
+// PADSPK is a mono port: one grain of stereo in place to mono (the mean of both channels).
+// Reads pair i and writes sample i, so it is safe in place.
+inline void relay_to_mono(std::int16_t* pcm,unsigned frames){
+    for(unsigned i=0;i<frames;i++)pcm[i]=std::int16_t((int(pcm[2*i])+int(pcm[2*i+1]))/2);
+}
 }

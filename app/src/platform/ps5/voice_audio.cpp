@@ -135,13 +135,17 @@ void probe_audio_devices(int user)
     {
         const char *name;
         int user, type;
-    } outs[] = {{"MAIN (TV / console)", 0xff, 0}, {"PERSONAL (controller headphones or speaker)", user, 3},
-                {"PADSPK (controller speaker only)", user, 4}};
+        unsigned int format; // 0 S16 mono, 1 S16 stereo (shadPS4 OrbisAudioOutParamFormat)
+    } outs[] = {{"MAIN (TV / console)", 0xff, 0, 1},
+                {"PERSONAL (controller headphones or speaker)", user, 3, 1},
+                // One speaker, a mono port: stereo answers 0x80260007 (INVALID_FORMAT), which ovl19
+                // and ovl20 took for "unavailable". The relay opens it in mono too (relay_worker.inc).
+                {"PADSPK (controller speaker only)", user, 4, 0}};
     for (const auto &o : outs)
     {
-        const int h = sceAudioOutOpen(o.user, o.type, 0, 256, kFrequency, 1);
-        sys::log("[HUI] audio probe out %s type=%d user=0x%x: %s rc=0x%08x", o.name, o.type,
-                 static_cast<unsigned>(o.user), h >= 0 ? "available" : "unavailable", static_cast<unsigned>(h));
+        const int h = sceAudioOutOpen(o.user, o.type, 0, 256, kFrequency, o.format);
+        sys::log("[HUI] audio probe out %s type=%d user=0x%x format=%s: %s rc=0x%08x", o.name, o.type,
+                 static_cast<unsigned>(o.user), o.format ? "S16_STEREO" : "S16_MONO", h >= 0 ? "available" : "unavailable", static_cast<unsigned>(h));
         if (o.type == 4) // Call output "Controller speaker only" is offered only if this port opens
             discord::pad_speaker_probe.store(h >= 0 ? discord::probe_available : discord::probe_unavailable);
         if (h >= 0)

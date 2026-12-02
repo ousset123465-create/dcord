@@ -54,12 +54,13 @@ static void hook_diagnostics(){
     last_upd_ms=0;logs.clear();
 }
 static unsigned personal_opens,main_opens,padspk_opens,closes;
-static int user_rc,foreground_user,personal_rc,main_rc,padspk_rc=-1;
+static int user_rc,foreground_user,personal_rc,main_rc,padspk_rc=-1,padspk_stereo_rc=int(0x80260007);
 static int init(){return 0;}
 static int foreground(int* user){*user=foreground_user;return user_rc;}
 static int open(int user,int type,int index,unsigned grain,unsigned rate,unsigned format){
-    assert(index==0&&grain==256&&rate==48000&&format==1);
-    if(type==4){assert(user==foreground_user);++padspk_opens;return padspk_rc;}
+    assert(index==0&&grain==256&&rate==48000&&(format==1||type==4));
+    // The console's answer (ovl19 log): PADSPK in stereo is INVALID_FORMAT; mono is format 0.
+    if(type==4){assert(user==foreground_user&&format<=1);++padspk_opens;return format==0?padspk_rc:padspk_stereo_rc;}
     if(type==3){assert(user==foreground_user);++personal_opens;return personal_rc;}
     assert(type==0&&user==0xff);++main_opens;return main_rc;
 }
@@ -111,22 +112,24 @@ static void device_ports(){
     // Controller speaker: PADSPK opens on its own port; the change reopens once.
     reset();padspk_rc=19;assert(RelayWorker::frame(&r,'C',1|4|8,nullptr,0)&&r.padspk);
     assert(r.update_audio()&&r.out==19&&r.out_port==4&&closes==1&&padspk_opens==1&&personal_opens==0);
-    assert(logged("port=PADSPK"));
+    assert(logged("port=PADSPK")&&logged("format=S16_MONO rc=0x13")&&!logged("S16_STEREO")&&r.mono);
     assert(r.update_audio()&&padspk_opens==1&&closes==1); // retained
     // Bit 3 alone (no bit 2) is not PADSPK: MAIN, so an unknown combination never hijacks the pad.
     reset();assert(RelayWorker::frame(&r,'C',1|8,nullptr,0)&&!r.padspk&&!r.personal);
-    assert(r.update_audio()&&r.out==18&&r.out_port==0&&main_opens==1&&padspk_opens==0);
+    assert(r.update_audio()&&r.out==18&&r.out_port==0&&main_opens==1&&padspk_opens==0&&!r.mono);
     r.close_audio();
-    // PADSPK refused (HYPOTHESIS on PS5): falls back to PERSONAL, logged, and stays put.
+    // PADSPK refused in both formats: each rc is logged, then it falls back to PERSONAL, logged, and stays put.
     reset();padspk_rc=-1;assert(RelayWorker::frame(&r,'C',1|4|8,nullptr,0));
-    assert(r.update_audio()&&r.out==17&&r.out_port==3&&padspk_opens==1&&personal_opens==1);
-    assert(logged("PADSPK failed")&&logged("asked=PADSPK"));
+    assert(r.update_audio()&&r.out==17&&r.out_port==3&&padspk_opens==2&&personal_opens==1&&!r.mono);
+    assert(logged("S16_STEREO rc=0x80260007")&&logged("PADSPK failed")&&logged("asked=PADSPK"));
     for(int i=0;i<3;i++)assert(r.update_audio());
-    assert(padspk_opens==1&&personal_opens==1&&closes==0);
+    assert(padspk_opens==2&&personal_opens==1&&closes==0);
+    {std::int16_t grain[8]={100,300,-100,-300,32767,32767,-32768,-32768};
+     overlay::relay_to_mono(grain,4);assert(grain[0]==200&&grain[1]==-200&&grain[2]==32767&&grain[3]==-32768);}
     r.close_audio();
     // Neither controller port: MAIN keeps the call alive.
     reset();personal_rc=-1;
-    assert(r.update_audio()&&r.out==18&&r.out_port==0&&padspk_opens==1&&personal_opens==1&&main_opens==1);
+    assert(r.update_audio()&&r.out==18&&r.out_port==0&&padspk_opens==2&&personal_opens==1&&main_opens==1);
     assert(r.update_audio()&&main_opens==1);
     // Back to TV: one reopen on MAIN.
     reset();personal_rc=17;assert(RelayWorker::frame(&r,'C',1,nullptr,0));

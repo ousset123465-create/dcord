@@ -10,6 +10,9 @@ struct RelayWorker {
     bool padspk=false; // C frame bits 2+3 ask for PADSPK, the controller's own speaker (src/audio_route.h)
     int out_port=0,opened_for=0; // the open port type, and the port that was asked for when it opened
     static constexpr int PortMain=0,PortPersonal=3,PortPadSpk=4; // sceAudioOutOpen type (shadPS4 OrbisAudioOutPort)
+    static constexpr unsigned S16Mono=0,S16Stereo=1; // sceAudioOutOpen format (shadPS4 OrbisAudioOutParamFormat)
+    bool mono=false; // the open port takes mono grains (PADSPK)
+    bool first_output=false; // the next output call is the port's first: its rc is logged
     int want_port()const{return padspk?PortPadSpk:personal?PortPersonal:PortMain;}
     static const char* port_name(int port){return port==PortPadSpk?"PADSPK":port==PortPersonal?"PERSONAL":"MAIN";}
     bool unavailable=false;
@@ -57,17 +60,25 @@ struct RelayWorker {
         if((wanted&1)&&out<0){
             int rc=fn<int(*)()>(AudioOutInit)();note("RELAY AudioOut init rc=0x%x",unsigned(rc));
             // Call output (audio_out_device, src/audio_route.h): PERSONAL (controller headphone jack /
-            // speaker) or PADSPK (controller speaker, HYPOTHESIS on PS5) are opt-in. The SDK headers
+            // speaker) or PADSPK (controller speaker) are opt-in. The SDK headers
             // define no port enum; values are sceAudioOutOpen's type argument (shadPS4 OrbisAudioOutPort).
             // A failed open falls back PADSPK -> PERSONAL -> MAIN and keeps the call alive.
             const int want=want_port();
-            out=-1;out_personal=false;out_port=PortMain;opened_for=want;
+            out=-1;out_personal=false;out_port=PortMain;opened_for=want;mono=false;first_output=true;
             if(want!=PortMain){
                 int user=-1;int urc=fn<int(*)(int*)>(UserGetForegroundUser)(&user);
                 if(want==PortPadSpk){
-                    out=urc==0?fn<Open>(AudioOutOpen)(user,PortPadSpk,0,256,48000,1):-1;
-                    if(out>=0)out_port=PortPadSpk;
-                    else note("RELAY AudioOut open PADSPK failed user=0x%x user_rc=0x%x rc=0x%x, trying PERSONAL",unsigned(user),unsigned(urc),unsigned(out));
+                    // The controller has one speaker: the port is mono. Asked for stereo it answers
+                    // 0x80260007, SCE_AUDIO_OUT_ERROR_INVALID_FORMAT (console log, ovl19), so mono
+                    // goes first; stereo stays as a second try in case a firmware wants it.
+                    const unsigned formats[]={S16Mono,S16Stereo};
+                    for(unsigned format:formats){
+                        out=urc==0?fn<Open>(AudioOutOpen)(user,PortPadSpk,0,256,48000,format):-1;
+                        note("RELAY AudioOut open PADSPK user=0x%x user_rc=0x%x format=%s rc=0x%x",unsigned(user),unsigned(urc),format==S16Mono?"S16_MONO":"S16_STEREO",unsigned(out));
+                        if(out>=0){out_port=PortPadSpk;mono=format==S16Mono;break;}
+                        if(urc!=0)break;
+                    }
+                    if(out<0)note("RELAY AudioOut open PADSPK failed user=0x%x user_rc=0x%x rc=0x%x, trying PERSONAL",unsigned(user),unsigned(urc),unsigned(out));
                 }
                 if(out<0){
                     out=urc==0?fn<Open>(AudioOutOpen)(user,PortPersonal,0,256,48000,1):-1;
@@ -159,7 +170,9 @@ struct RelayWorker {
                 if(out>=0){const bool primed=audio.primed;
                     if(!audio.render(playback))++underruns;
                     if(!primed&&audio.primed)++primes;
+                    if(mono)relay_to_mono(playback,256);
                     int rc=fn<Output>(AudioOutOutput)(out,playback);++grains;
+                    if(first_output){first_output=false;note("RELAY AudioOut first output port=%s %s rc=0x%x",port_name(out_port),mono?"mono":"stereo",unsigned(rc));}
                     if(rc<0){note("RELAY AudioOut output rc=0x%x",unsigned(rc));ok=false;}}
                 if(in>=0){int rc=fn<Input>(AudioInInput)(in,mic);
                     if(rc<0){++mic_errors;unavailable=true;note("RELAY AudioIn read rc=0x%x",unsigned(rc));
