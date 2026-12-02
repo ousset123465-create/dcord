@@ -230,6 +230,22 @@ inline std::string watch_feed(const std::string &user, bool go_live)
     return go_live && !user.empty() ? "0" + user : user;
 }
 
+// What the viewer shows. The app names a feed by user id; the core turns it into SSRCs (op 12).
+enum class WatchStream
+{
+    none,
+    camera, // their camera: watch_feed(user, false)
+    share,  // a screen share or Go Live
+};
+
+// No picture to draw for a camera (just started, no layer offered, decoding off): the avatar and
+// name stand in for it. A share keeps its black picture with the words alone.
+inline bool watch_placeholder(WatchStream w, VideoViewer::State s, bool has_texture)
+{
+    const bool picture = has_texture && (s == VideoViewer::State::playing || s == VideoViewer::State::ended);
+    return w == WatchStream::camera && !picture;
+}
+
 // The viewer's words for a state ("" while playing or idle).
 inline const char *video_state_text(VideoViewer::State s)
 {

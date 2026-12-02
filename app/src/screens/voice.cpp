@@ -8,6 +8,8 @@
 //   - Mute, Deafen, Audio, Go Live (the game, through Remote Play) and Leave.
 // Square mutes, Triangle deafens, Circle goes back and leaves the call running.
 // Audio opens the connected input/output device choices.
+// L1 on a person whose camera is on (their tile, or their card) opens it full screen; L1 or Circle
+// goes back to the grid, on the same tile.
 
 #include "screens/voice.hpp"
 
@@ -341,17 +343,51 @@ void draw_tile(DrawList &list, const Ink &ink, const discord::Snapshot &s, const
 }
 
 // The viewer's words over a missing picture, and the quality selector with its line under it.
-void draw_watch_state(DrawList &list, const Ink &ink, discord::VideoViewer::State state, const Rect &pic)
+void draw_watch_state(DrawList &list, const Ink &ink, discord::VideoViewer::State state, const Rect &pic, float y)
 {
     using VState = discord::VideoViewer::State;
     const char *words = discord::video_state_text(state);
     if (!*words)
         return;
-    ui::text(list, ink.fonts.semibold, words, pic.cx(), pic.cy() + 4.0f, 34.0f, state == VState::ended ? kText : kDim,
+    ui::text(list, ink.fonts.semibold, words, pic.cx(), y, 34.0f, state == VState::ended ? kText : kDim,
              gfx::Align::center);
     if (state == VState::disabled)
-        ui::text(list, ink.fonts.regular, "Turn on video decoding (video_decode) to watch", pic.cx(), pic.cy() + 48.0f,
+        ui::text(list, ink.fonts.regular, "Turn on video decoding (video_decode) to watch", pic.cx(), y + 44.0f,
                  23.0f, kFaint, gfx::Align::center);
+}
+// A camera without a picture yet: the tile's ground, their avatar and name. Returns the words' baseline.
+float draw_watch_placeholder(DrawList &list, const Ink &ink, const discord::User &who, const Rect &pic, float radius)
+{
+    list.rounded_rect(pic, radius, Color::rgb(0x1a1c21));
+    const float r = std::min(150.0f, pic.h * 0.16f), cy = pic.cy() - r * 0.9f;
+    discord::User face = who;
+    face.voice_room.clear();
+    avatar(list, ink, face, pic.cx(), cy, r, false);
+    ui::text(list, ink.fonts.semibold, fit(ink.fonts.semibold, who.name, 36.0f, pic.w * 0.6f), pic.cx(), cy + r + 52.0f,
+             36.0f, who.loading ? kFaint : kText, gfx::Align::center);
+    return cy + r + 102.0f;
+}
+// Full screen on a camera: the tile's green outline while they speak, and who else is talking.
+void draw_watch_speaking(DrawList &list, const Ink &ink, const std::vector<Face> &people, const std::string &watched)
+{
+    std::string others;
+    for (const Face &f : people)
+    {
+        if (!f.user.speaking || f.ringing)
+            continue;
+        if (f.user.id == watched)
+            list.bordered_rect({8.0f, 8.0f, 1904.0f, 1064.0f}, 0.0f, Color::rgb(0, 0.0f), 8.0f, kOnline);
+        else
+            others += (others.empty() ? "" : ", ") + f.user.name;
+    }
+    if (others.empty())
+        return;
+    others = fit(ink.fonts.semibold, others, 24.0f, 600.0f);
+    const float w = ink.fonts.semibold.measure(others, 24.0f) + 64.0f;
+    const Rect tag{1920.0f - 44.0f - w, 44.0f, w, 48.0f};
+    list.rounded_rect(tag, 24.0f, Color::rgb(0x0d0e12, 0.72f));
+    list.circle(tag.x + 24.0f, tag.cy(), 8.0f, kOnline);
+    ui::text(list, ink.fonts.semibold, others, tag.x + 44.0f, tag.cy() + 9.0f, 24.0f, kText);
 }
 // Auto | 720p | 1080p, its bottom left at (x, bottom).
 void draw_quality(DrawList &list, const Ink &ink, int picked, const std::string &note, float x, float bottom)
@@ -400,6 +436,17 @@ std::vector<discord::grid::Tile> call_tiles(const discord::Snapshot &s, const st
     for (const Face &f : faces_in(s, channel))
         out.push_back(discord::grid::tile_for(s, grid_seat(f), badges));
     return out;
+}
+
+// Someone else's camera is on in the shown room: L1 opens it full screen.
+static bool camera_opens(const discord::Snapshot &s, const std::string &channel, const std::string &user)
+{
+    if (user == s.me.id)
+        return false;
+    for (const discord::grid::Tile &t : call_tiles(s, channel, {}))
+        if (t.user_id == user)
+            return t.opens_camera();
+    return false;
 }
 
 PersonActions person_actions(const discord::Snapshot &s, const std::string &user_id)
@@ -509,7 +556,7 @@ void VoiceRoom::open(const std::string &channel_id)
     watching_.clear(); // a fresh visit starts without the viewer (the client stops on its own)
     watch_notice_ = 0.0f;
     watch_quality_ = VWATCH_AUTO;
-    watch_full_ = false;
+    watch_full_ = watch_camera_ = watch_grid_ = false;
     audio_open_ = audio_list_ = relay_prompt_ = false;
     person_ = -1;
     sheet_ = false;
@@ -534,9 +581,13 @@ bool VoiceRoom::update(const discord::Snapshot &s, const hui::InputFrame &input,
     }
     // The viewer: asked for every frame while it is up (the client stops fetching by itself when
     // these stop coming, whichever way the screen was left); Close or leaving says so at once.
-    auto watch = [&](const std::string &user) {
-        if (user != watching_ || user.empty()) // chosen when it opens: their Go Live when they have one on
-            watch_feed_ = discord::watch_feed(user, !user.empty() && live_of(s, user));
+    auto watch = [&](const std::string &user, bool camera = false) {
+        // Chosen when it opens: their share when they have one on, unless their camera was asked for.
+        if (user != watching_ || user.empty() || (camera && !watch_camera_))
+        {
+            watch_camera_ = !user.empty() && (camera || !discord::has_share(kind_of(s, user)));
+            watch_feed_ = discord::watch_feed(user, !user.empty() && !watch_camera_ && live_of(s, user));
+        }
         watching_ = user;
         watch_full_ = watch_full_ && !user.empty();
         discord::Request r;
@@ -731,6 +782,20 @@ bool VoiceRoom::update(const discord::Snapshot &s, const hui::InputFrame &input,
             plan_at_ = badge_clock_ms_;
         }
     }
+    // L1 on a camera's tile or card: that camera in the viewer, full screen at once.
+    auto open_camera = [&](const std::string &user) {
+        if (s.prefs.video_decode <= 0 || s.prefs.video_mode <= 0) // video off: say why, nothing asked
+        {
+            watch_notice_ = 4.0f;
+            feedback.play(hui::audio::Cue::error, 1.0f, 0.0f, 0.5f);
+            return;
+        }
+        watch_grid_ = !strip; // over the viewer's band, closing goes back to the band
+        watch_full_ = true;
+        watch(user, true);
+        sheet_ = false;
+        feedback.play(hui::audio::Cue::open);
+    };
     if (sheet_)
     {
         watch_full_ = false;
@@ -776,6 +841,8 @@ bool VoiceRoom::update(const discord::Snapshot &s, const hui::InputFrame &input,
             else
                 feedback.play(hui::audio::Cue::error, 1.0f, 0.0f, 0.5f);
         }
+        else if (input.is_pressed(Action::page_prev) && camera_opens(s, shown, sheet_user_))
+            open_camera(sheet_user_);
         else if (input.is_pressed(Action::confirm))
         {
             if (sheet_row_ == 0)
@@ -840,6 +907,18 @@ bool VoiceRoom::update(const discord::Snapshot &s, const hui::InputFrame &input,
         feedback.play(hui::audio::Cue::toggle);
         return true;
     }
+    if (strip && watch_full_ && watch_grid_ && (input.is_pressed(Action::page_prev) || input.is_pressed(Action::back)))
+    {
+        // Back to the grid, on their tile wherever it is now (people come and go); gone: the nearest.
+        for (std::size_t i = 0; i < people.size(); ++i)
+            if (people[i].user.id == watching_)
+                person_ = static_cast<int>(i);
+        person_ = std::min(person_, grid.shown - 1);
+        watch_grid_ = false;
+        watch({});
+        feedback.play(hui::audio::Cue::back);
+        return true;
+    }
     if (strip && (input.is_pressed(Action::page_prev) || (watch_full_ && input.is_pressed(Action::back))))
     {
         watch_full_ = !watch_full_;
@@ -858,6 +937,15 @@ bool VoiceRoom::update(const discord::Snapshot &s, const hui::InputFrame &input,
     if (person_ >= 0)
     {
         person_ = std::min(person_, reachable - 1);
+        if (!strip && person_ >= 0 && input.is_pressed(Action::page_prev))
+        {
+            const std::string user = people[static_cast<std::size_t>(person_)].user.id;
+            if (camera_opens(s, shown, user))
+            {
+                open_camera(user);
+                return true;
+            }
+        }
         const bool off_bottom = strip ? person_ + cols >= reachable : discord::grid::move(grid, person_, 0, 1) < 0;
         if (person_ < 0 || input.is_pressed(Action::back) || (input.nav == Direction::down && off_bottom))
         {
@@ -1093,16 +1181,22 @@ void VoiceRoom::draw(const discord::Snapshot &s, DrawList &list) const
         const bool picture = ours && vv.texture && (state == VState::playing || state == VState::ended);
         if (picture)
             list.image(vv.texture, pic, gfx::kFullUv, Color::rgb(0xffffff, state == VState::ended ? 0.35f : 1.0f), radius);
-        draw_watch_state(list, ink_, state, pic);
+        const discord::User who = person_for(s, watching_);
+        float words_y = pic.cy() + 4.0f;
+        if (discord::watch_placeholder(watch_stream(), state, ours && vv.texture))
+            words_y = draw_watch_placeholder(list, ink_, who, pic, radius);
+        draw_watch_state(list, ink_, state, pic, words_y);
+        if (watch_full_ && watch_camera_)
+            draw_watch_speaking(list, ink_, faces_in(s, channel), watching_);
         // Whose, and what: CAM, or LIVE / SCREEN for a share.
         const float inset = watch_full_ ? 44.0f : 30.0f;
-        const discord::User who = person_for(s, watching_);
         const std::string name = fit(ink_.fonts.semibold, who.name, 28.0f, 420.0f);
         const float nw = ink_.fonts.semibold.measure(name, 28.0f);
         const Rect tag{band.x + inset, band.y + inset, nw + 40.0f, 48.0f};
         list.rounded_rect(tag, 24.0f, Color::rgb(0x0d0e12, 0.72f));
         ui::text(list, ink_.fonts.semibold, name, tag.x + 20.0f, tag.cy() + 10.0f, 28.0f, kText);
-        const discord::VideoBadge what = watch_feed_ != watching_ ? discord::VideoBadge::live
+        const discord::VideoBadge what = watch_camera_              ? discord::VideoBadge::cam
+                                         : watch_feed_ != watching_ ? discord::VideoBadge::live
                                          : s.voice.screens.count(watching_) ? discord::VideoBadge::screen
                                                                             : discord::VideoBadge::cam;
         tile_mark(list, ink_, what, tag.x + tag.w + 10.0f, tag.y + 8.0f, 32.0f);
@@ -1227,13 +1321,16 @@ void VoiceRoom::draw(const discord::Snapshot &s, DrawList &list) const
                               {ui::Button::circle, watching && person_ < 0 ? "Close video" : "Back"},
                               {ui::Button::square, "Mute"},
                               {ui::Button::triangle, "Deafen"},
-                              {ui::Button::dpad, person_ >= 0 ? "People" : "Up: people"}};
+                              {ui::Button::dpad, person_ >= 0 ? "People" : "Up: people"},
+                              {ui::Button::l1, "Full screen"}};
+    const bool full_hint = !watching && person_ >= 0 && person_ < static_cast<int>(people.size()) &&
+                           camera_opens(s, channel, people[static_cast<std::size_t>(person_)].user.id);
     ui::HintLayout layout;
     layout.size = 34.0f;
     layout.text_size = 23.0f;
     layout.cy = kHintsBaseline;
     layout.item_gap = 38.0f;
-    ui::draw_hints(list, ink_.fonts, hint_glyphs(), hints, people.empty() ? 4 : 5, right, true, layout);
+    ui::draw_hints(list, ink_.fonts, hint_glyphs(), hints, people.empty() ? 4 : full_hint ? 6 : 5, right, true, layout);
 
     if (audio_open_)
     {
@@ -1381,10 +1478,11 @@ void VoiceRoom::draw(const discord::Snapshot &s, DrawList &list) const
                      card.x + 32.0f, card.y + card.h - 26.0f, 20.0f, kDnd);
         const ui::Hint sheet_hints[] = {{ui::Button::cross, sheet_row_ == 1 ? "100%" : "Select"},
                                         {ui::Button::dpad, sheet_row_ == 1 ? "Volume" : "Move"},
-                                        {ui::Button::circle, "Close"}};
+                                        {ui::Button::circle, "Close"},
+                                        {ui::Button::l1, "Full screen camera"}};
         ui::HintLayout l = layout;
         l.cy = card.y + card.h + 50.0f;
-        ui::draw_hints(list, ink_.fonts, hint_glyphs(), sheet_hints, 3, card.x + card.w, true, l);
+        ui::draw_hints(list, ink_.fonts, hint_glyphs(), sheet_hints, camera_opens(s, channel, sheet_user_) ? 4 : 3, card.x + card.w, true, l);
     }
     mod_.draw(s, ink_, list);
     if (relay_wait_ || s.overlay_pick.result == "pending")
@@ -1393,6 +1491,9 @@ void VoiceRoom::draw(const discord::Snapshot &s, DrawList &list) const
         ui::text(list, ink_.fonts.regular,
                  s.relay_pick_error.empty() ? "The overlay didn’t load. Source unchanged." : s.relay_pick_error,
                  right, 150.0f, 24.0f, kDnd, gfx::Align::right);
+    else if (watch_notice_ > 0.0f && !sheet_) // L1 on a camera's tile while video is off
+        ui::text(list, ink_.fonts.regular, "Video feeds are Off: Settings > Voice > Video feeds", right, 150.0f, 24.0f,
+                 kDnd, gfx::Align::right);
     if (relay_prompt_)
         confirm_card(list, ink_, "Overlay needs to be loaded",
                      "To capture your mic and send call audio to the TV or controller while the app is paused or a game is running, "

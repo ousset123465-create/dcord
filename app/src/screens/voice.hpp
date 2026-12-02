@@ -9,6 +9,7 @@
 #include "discord/request.hpp"
 #include "discord/call_grid.hpp"
 #include "discord/video_badge.hpp"
+#include "discord/video_viewer.hpp"
 #include "screens/draw.hpp"
 #include "screens/mod_sheet.hpp"
 
@@ -47,6 +48,16 @@ class VoiceRoom
     }
     int watch_quality() const { return watch_quality_; }
     bool watch_full() const { return watch_full_; }
+    // The id the frames are asked for, and whether that is a camera or a share.
+    const std::string &watch_feed() const { return watch_feed_; }
+    discord::WatchStream watch_stream() const
+    {
+        return watching_.empty() ? discord::WatchStream::none
+               : watch_camera_   ? discord::WatchStream::camera
+                                 : discord::WatchStream::share;
+    }
+    // The focused person (grid order), -1 while the controls have the focus.
+    int focused_person() const { return person_; }
     // The user asked to open Settings (to pair Go Live); reading clears it.
     bool take_settings()
     {
@@ -78,6 +89,8 @@ class VoiceRoom
     std::string watch_feed_;   // the id its frames are asked for: their Go Live or their camera (watch_feed)
     int watch_quality_ = 0;    // Auto / 720p / 1080p (R1 in the viewer, VWATCH_* in src/video_watch.h)
     bool watch_full_ = false;  // the viewer fills the screen (L1)
+    bool watch_camera_ = false; // the viewer shows their camera, not a share
+    bool watch_grid_ = false;   // opened full screen from the grid (L1 on a tile or its card): closing goes back there
     float watch_notice_ = 0.0f; // seconds left of "Video decoding is off" on the sheet
     // CAM / LIVE / SCREEN on each face (discord/video_badge.hpp), updated in update(), drawn in draw().
     discord::VideoBadges badges_;

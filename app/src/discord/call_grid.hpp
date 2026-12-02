@@ -193,6 +193,8 @@ struct Tile
     // What the tile draws: the camera over it, a screen share's card with Watch, or the avatar.
     bool shows_video() const { return has_frame && video_on && !ringing; }
     bool shows_share() const { return kind == VideoKind::share && !ringing; }
+    // L1 opens their camera full screen, a frame here or not. A share alone is opened with Watch.
+    bool opens_camera() const { return video_on && !ringing; }
     // The marks at the top left, in order: the share (SCREEN / LIVE), then CAM.
     VideoBadge share_badge() const
     {
