@@ -126,10 +126,9 @@ static void drop_session(gateway *g)
     g->seq = -1;
 }
 
-// After READY_SUPPLEMENTAL or GUILD_CREATE: the people already in a server voice channel whose
-// user object never came (their voice states carry only an id) are asked for with op 8, so
-// their names and avatars show instead of a blank placeholder. A send error surfaces on the
-// next read.
+// The people in voice somebody is looking at whose user object never came (their voice states
+// carry only an id) are asked for with op 8, so their names and avatars show instead of a blank
+// placeholder (chat.h: who, and how many at once). A send error surfaces on the next read.
 static void request_voice_members(gateway *g)
 {
     cJSON *reqs = chat_voice_member_requests(), *r;
@@ -141,7 +140,8 @@ static void request_voice_members(gateway *g)
     }
     cJSON_Delete(reqs);
     if (n)
-        LOG("gateway: asked for %d voice members in %d requests", n, sent);
+        LOG("gateway: asked for %d voice members in %d requests (in flight %d of %d)", n, sent,
+            chat_members_in_flight(NULL), CHAT_MEMBERS_INFLIGHT_MAX);
 }
 
 static void on_dispatch(gateway *g, const char *t, cJSON *d)

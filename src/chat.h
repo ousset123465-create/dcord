@@ -15,18 +15,26 @@ void chat_reset(void);        // the account is gone (another console user's is 
 // Every gateway dispatch: READY builds the account, the rest keep it current
 // (presence, voice states, read state, DMs) and feed the message event ring.
 void chat_dispatch(const char *type, cJSON *d);
-// Op 8 (Request Guild Members) bodies for people in a server voice channel whose user object
-// the tree lacks: [{"guild_id", "user_ids": [...], "presences": false}], batches of up to 100
-// ids of one server (a server with more gets several), the focused server's first, at most 8
-// requests a round. An id is asked for once a session (READY starts over). Empty when nobody
-// new is unknown. The GUILD_MEMBERS_CHUNK answers fill users, count toward the server's
-// members_resolved (logged with members_requested and resolve_ms) and raise a "MEMBERS" event
-// so the app refreshes at once. Caller frees.
+// Op 8 (Request Guild Members) bodies for people in a server voice channel whose user object the
+// tree lacks and somebody is looking at: those the app named (chat_focus_members), the call we are
+// in, the in-game panel's Voice tab; of no other server. [{"guild_id", "user_ids": [...],
+// "presences": false}], batches of up to 100 ids of one server. At most CHAT_MEMBERS_INFLIGHT_MAX
+// requests are unanswered at once (an answer, or 10 s, frees the place) and 40 go a minute. An id
+// is asked for once a session (READY starts over). Empty when nobody new is unknown. The
+// GUILD_MEMBERS_CHUNK answers fill users, count toward the server's members_resolved (logged with
+// members_requested, resolve_ms and in_flight) and raise a "MEMBERS" event so the app refreshes at
+// once. Caller frees.
+#define CHAT_MEMBERS_INFLIGHT_MAX 8
 cJSON *chat_voice_member_requests(void);
-// The app shows this server (selected on its rail): its unknown voice members go first.
+// The app shows this server (selected on its rail). Until it names people with chat_focus_members
+// (an app that cannot), all of the server's unknown voice members are asked for.
 void chat_focus_guild(const char *guild_id);
-// 1 when a round of op 8 is due (new unknown voice members, a focus, more than one round's
-// worth), paced 1.5 s apart. The gateway thread asks between reads.
+// ... and shows these people of it: user ids, comma separated, anything else (or none) names nobody.
+void chat_focus_members(const char *guild_id, const char *ids);
+// Op 8 requests sent and not answered yet; peak (may be NULL): the most at once this session.
+int chat_members_in_flight(int *peak);
+// 1 when a round of op 8 is due (new unknown people on screen, a focus, more than fitted), paced
+// 1 s apart and only with a place free. The gateway thread asks between reads.
 int chat_members_wanted(void);
 // A server's counters: ids asked for, answered, and ms from the first ask to the latest answer
 // (-1 before one). Returns 0 when nothing was asked for it this session.

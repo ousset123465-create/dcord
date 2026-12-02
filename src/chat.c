@@ -1,5 +1,6 @@
 #include "chat.h"
 #include "guild_folders.h"
+#include "id_set.h"
 #include "user_audio.h"
 #include "json_num.h"
 #include "log.h"
@@ -34,8 +35,13 @@ static long next_event; // sequence number of the next event
 
 // Member resolution (chat_voice_member_requests), all under lock.
 #define CHAT_MEMBER_BATCH 100       // Discord's cap of user_ids per op 8
-#define CHAT_MEMBER_ROUND 8         // op 8 requests per round at most
-#define CHAT_MEMBER_PAUSE_MS 1500   // between rounds
+#define CHAT_MEMBER_INFLIGHT CHAT_MEMBERS_INFLIGHT_MAX // op 8 requests not answered yet, at most
+#define CHAT_MEMBER_PAUSE_MS 1000   // between rounds
+#define CHAT_MEMBER_TIMEOUT_MS 10000 // an unanswered request gives its place back after this
+#define CHAT_MEMBER_PER_MIN 40      // op 8 a minute at most: the gateway takes 120 sends in all
+#define CHAT_WANT_MAX 64            // ids on screen the app names at once
+#define CHAT_WANT_PANEL 100         // ... and the in-game panel's Voice tab
+#define CHAT_WANT_PANEL_ROOM 4      // ... of one voice channel there
 #define CHAT_MEMBER_ASKED_MAX 4096  // ids asked for this session
 #define CHAT_MEMBER_GUILDS 128      // servers with counters
 typedef struct {
@@ -47,9 +53,25 @@ static char asked[CHAT_MEMBER_ASKED_MAX][24];
 static int n_asked;
 static member_stat member_stats[CHAT_MEMBER_GUILDS];
 static int n_member_stats;
-static char focus_guild[24]; // the server the app shows: its people are asked for first
+static char focus_guild[24]; // the server the app shows: only its people are asked for
 static int members_wanted;   // a round of op 8 is due
 static int64_t members_round_ms;
+// Who is on screen in focus_guild, as the app last said (chat_focus_members); want_listed 0: an app
+// that names nobody, so the whole server is asked for.
+static char want[CHAT_WANT_MAX][24];
+static int n_want, want_listed;
+static char want_panel[CHAT_WANT_PANEL][24]; // whose names the in-game panel would print
+static char want_panel_guild[24];
+static int n_want_panel;
+// Requests sent and not answered yet, oldest first.
+static struct {
+    char guild[24];
+    int64_t sent_ms;
+} inflight[CHAT_MEMBER_INFLIGHT];
+static int n_inflight, inflight_peak;
+static int64_t minute_ms; // the start of the minute member_minute counts
+static int member_minute;
+static int64_t mono_ms(void);
 static void asked_reset(void);
 static void want_members_if_unknown(cJSON *state);
 static void members_answered(cJSON *d);
@@ -152,11 +174,12 @@ static void set_voice(cJSON *state)
     cJSON *list;
     cJSON_ArrayForEach(list, voice)
     {
-        for (int i = cJSON_GetArraySize(list) - 1; i >= 0; i--)
+        for (cJSON *st = list->child, *next; st; st = next) // by the links: an index walks the list each time
         {
-            const char *uid = str(cJSON_GetArrayItem(list, i), "user_id");
+            next = st->next;
+            const char *uid = str(st, "user_id");
             if (uid && strcmp(uid, user_id) == 0)
-                cJSON_DeleteItemFromArray(list, i);
+                cJSON_Delete(cJSON_DetachItemViaPointer(list, st));
         }
     }
     const char *channel = str(state, "channel_id");
@@ -1235,38 +1258,47 @@ static int listed(cJSON *array, const char *id)
     return 0;
 }
 
+static void keep_ids(id_set *keep, cJSON *array)
+{
+    cJSON *v;
+    cJSON_ArrayForEach(v, array)
+        idset_add(keep, cJSON_GetStringValue(v));
+}
+
 // Lock held. users gains everyone seen (authors, voice, presence) and would only grow: keep
 // me, friends, DM recipients, people in voice and ringing calls. Messages carry their
 // author themselves, so the app needs no others.
 static void prune_users(void)
 {
-    cJSON *users = cJSON_GetObjectItem(tree, "users"), *dms = cJSON_GetObjectItem(tree, "dms");
-    cJSON *voice = cJSON_GetObjectItem(tree, "voice"), *calls = cJSON_GetObjectItem(tree, "calls");
-    const char *me = str(cJSON_GetObjectItem(tree, "me"), "id");
-    cJSON *u = users ? users->child : NULL;
-    while (u) {
-        cJSON *next = u->next, *x, *y;
-        const char *id = u->string;
-        int keep = !id || (me && strcmp(id, me) == 0) || listed(cJSON_GetObjectItem(tree, "friends"), id) ||
-                   listed(cJSON_GetObjectItem(tree, "requests_in"), id) ||
-                   listed(cJSON_GetObjectItem(tree, "requests_out"), id);
-        cJSON_ArrayForEach(x, dms)
-            keep = keep || listed(cJSON_GetObjectItem(x, "recipient_ids"), id);
-        cJSON_ArrayForEach(x, voice)
-            cJSON_ArrayForEach(y, x)
-                keep = keep || (str(y, "user_id") && strcmp(str(y, "user_id"), id) == 0);
-        cJSON_ArrayForEach(x, calls)
-            keep = keep || listed(cJSON_GetObjectItem(x, "ringing"), id);
-        if (!keep)
+    cJSON *users = cJSON_GetObjectItem(tree, "users"), *x, *y;
+    id_set keep;
+    idset_init(&keep);
+    idset_add(&keep, str(cJSON_GetObjectItem(tree, "me"), "id"));
+    keep_ids(&keep, cJSON_GetObjectItem(tree, "friends"));
+    keep_ids(&keep, cJSON_GetObjectItem(tree, "requests_in"));
+    keep_ids(&keep, cJSON_GetObjectItem(tree, "requests_out"));
+    cJSON_ArrayForEach(x, cJSON_GetObjectItem(tree, "dms"))
+        keep_ids(&keep, cJSON_GetObjectItem(x, "recipient_ids"));
+    cJSON_ArrayForEach(x, cJSON_GetObjectItem(tree, "voice"))
+        cJSON_ArrayForEach(y, x)
+            idset_add(&keep, str(y, "user_id"));
+    cJSON_ArrayForEach(x, cJSON_GetObjectItem(tree, "calls"))
+        keep_ids(&keep, cJSON_GetObjectItem(x, "ringing"));
+    for (cJSON *u = users && keep.ok ? users->child : NULL, *next; u; u = next) { // no memory: nobody goes
+        next = u->next;
+        if (u->string && !idset_has(&keep, u->string))
             cJSON_Delete(cJSON_DetachItemViaPointer(users, u));
-        u = next;
     }
+    idset_free(&keep);
 }
 
 // ---- member resolution (op 8 Request Guild Members by user_ids) -------------------------------
-// Each id is asked for once a session (asked[]: reset at READY); requests are batches of up to
-// CHAT_MEMBER_BATCH ids of one server, the focused server's first, at most CHAT_MEMBER_ROUND per
-// round so a busy account stays far under the gateway's 120 sends a minute. Per server:
+// Only for people somebody is looking at: those the app names in the server it shows
+// (chat_focus_members: its viewport and a screen ahead), the call we are in, and the names the
+// in-game panel's Voice tab prints. Never another server: the user objects would only grow the
+// tree every client then copies and searches. Each id is asked for once a session (asked[]: reset
+// at READY); requests are batches of up to CHAT_MEMBER_BATCH ids of one server, at most
+// CHAT_MEMBER_INFLIGHT unanswered at any moment and CHAT_MEMBER_PER_MIN a minute. Per server:
 // members_requested, members_resolved and resolve_ms (first ask to last answer), logged.
 static void asked_reset(void)
 {
@@ -1274,6 +1306,10 @@ static void asked_reset(void)
     n_member_stats = 0;
     members_wanted = 0;
     members_round_ms = 0;
+    n_want_panel = 0; // focus_guild and want stay: the app still shows them after a reconnect
+    n_inflight = inflight_peak = 0;
+    minute_ms = 0;
+    member_minute = 0;
 }
 
 static int was_asked(const char *uid)
@@ -1304,19 +1340,51 @@ static int64_t mono_ms(void)
     return (int64_t)ts.tv_sec * 1000 + ts.tv_nsec / 1000000;
 }
 
-// Lock held. Somebody in a server's voice channel has no user object: a round is due.
+// Lock held. Whether a voice state of server gid, in channel, is one to resolve without being named:
+// the call we are in, or the server on screen with an app that names nobody.
+static int in_scope(const char *gid, const char *channel)
+{
+    const char *mine = cJSON_GetStringValue(cJSON_GetObjectItem(tree, "my_voice"));
+    return (channel && mine && strcmp(channel, mine) == 0) ||
+           (!want_listed && focus_guild[0] && strcmp(gid, focus_guild) == 0);
+}
+
+// Lock held. Somebody to resolve in a server's voice channel has no user object: a round is due.
+// Our own move makes one due too: the people already in the channel come into scope.
 static void want_members_if_unknown(cJSON *state)
 {
-    const char *uid = str(state, "user_id");
-    if (uid && str(state, "guild_id") && !cJSON_GetObjectItem(cJSON_GetObjectItem(tree, "users"), uid) &&
-        !was_asked(uid))
+    const char *uid = str(state, "user_id"), *gid = str(state, "guild_id"), *channel = str(state, "channel_id");
+    const char *me = str(cJSON_GetObjectItem(tree, "me"), "id");
+    if (!uid || !gid)
+        return;
+    if ((me && channel && strcmp(uid, me) == 0) ||
+        (in_scope(gid, channel) && !was_asked(uid) && !cJSON_GetObjectItem(cJSON_GetObjectItem(tree, "users"), uid)))
         members_wanted = 1;
+}
+
+// Lock held. Requests nobody answered in CHAT_MEMBER_TIMEOUT_MS give their place back.
+static void inflight_expire(int64_t now)
+{
+    int kept = 0;
+    for (int i = 0; i < n_inflight; i++)
+        if (now - inflight[i].sent_ms < CHAT_MEMBER_TIMEOUT_MS)
+            inflight[kept++] = inflight[i];
+    n_inflight = kept;
 }
 
 // Lock held. A GUILD_MEMBERS_CHUNK: count the asked ids it answers (found or not_found).
 static void members_answered(cJSON *d)
 {
-    member_stat *s = str(d, "guild_id") ? stat_of(str(d, "guild_id"), 0) : NULL;
+    const char *gid = str(d, "guild_id");
+    // The last chunk of an answer (there is one, for up to 100 ids) frees the server's oldest request.
+    if (gid && json_int(d, "chunk_index", 0) + 1 >= json_int(d, "chunk_count", 1))
+        for (int i = 0; i < n_inflight; i++)
+            if (strcmp(inflight[i].guild, gid) == 0) {
+                n_inflight--;
+                memmove(&inflight[i], &inflight[i + 1], sizeof inflight[0] * (size_t)(n_inflight - i));
+                break;
+            }
+    member_stat *s = gid ? stat_of(gid, 0) : NULL;
     if (!s)
         return;
     cJSON *m, *id;
@@ -1330,64 +1398,104 @@ static void members_answered(cJSON *d)
         if (cJSON_IsString(id) && was_asked(id->valuestring))
             s->missing++;
     s->last_ms = mono_ms();
-    LOG("chat: members guild=%s requested=%d resolved=%d not_found=%d resolve_ms=%lld", s->guild, s->requested,
-        s->resolved, s->missing, (long long)(s->last_ms - s->first_ms));
+    LOG("chat: members guild=%s requested=%d resolved=%d not_found=%d resolve_ms=%lld in_flight=%d peak=%d cap=%d",
+        s->guild, s->requested, s->resolved, s->missing, (long long)(s->last_ms - s->first_ms), n_inflight,
+        inflight_peak, CHAT_MEMBER_INFLIGHT);
+}
+
+// A round being put together.
+typedef struct {
+    cJSON *out;
+    id_set known; // ids with a user object, and asked[]
+    int room;     // requests this round may still open
+    int left;     // ids that did not fit
+} member_round;
+
+// Lock held. Adds one id of server gid to the round, if it is unknown and not asked for yet.
+static void round_add(member_round *r, const char *gid, const char *uid)
+{
+    if (!gid || !uid || !*gid || !*uid || strlen(uid) >= sizeof asked[0] || idset_has(&r->known, uid))
+        return;
+    // The server's last request while it is not full, else a new one while there is room.
+    cJSON *req = NULL, *q;
+    cJSON_ArrayForEach(q, r->out)
+        if (strcmp(str(q, "guild_id"), gid) == 0)
+            req = q;
+    if (req && cJSON_GetArraySize(cJSON_GetObjectItem(req, "user_ids")) >= CHAT_MEMBER_BATCH)
+        req = NULL;
+    if ((!req && r->room <= 0) || n_asked >= CHAT_MEMBER_ASKED_MAX) {
+        r->left++;
+        return;
+    }
+    if (!req) {
+        req = cJSON_CreateObject();
+        cJSON_AddStringToObject(req, "guild_id", gid);
+        cJSON_AddArrayToObject(req, "user_ids");
+        cJSON_AddFalseToObject(req, "presences");
+        cJSON_AddItemToArray(r->out, req);
+        r->room--;
+        snprintf(inflight[n_inflight].guild, sizeof inflight[0].guild, "%s", gid);
+        inflight[n_inflight++].sent_ms = mono_ms();
+        if (n_inflight > inflight_peak)
+            inflight_peak = n_inflight;
+        member_minute++;
+    }
+    cJSON_AddItemToArray(cJSON_GetObjectItem(req, "user_ids"), cJSON_CreateString(uid));
+    snprintf(asked[n_asked], sizeof asked[0], "%s", uid);
+    idset_add(&r->known, asked[n_asked++]);
+    member_stat *s = stat_of(gid, 1);
+    if (s) {
+        if (!s->requested)
+            s->first_ms = mono_ms();
+        s->requested++;
+    }
 }
 
 cJSON *chat_voice_member_requests(void)
 {
-    cJSON *out = cJSON_CreateArray(), *list, *st;
+    member_round r = {.out = cJSON_CreateArray()};
     pthread_mutex_lock(&lock);
-    cJSON *users = cJSON_GetObjectItem(tree, "users"), *voice = cJSON_GetObjectItem(tree, "voice"); // NULL before READY
-    int left = 0;  // ids that did not fit this round
-    // Two passes: the focused server's people first, then everyone else's.
-    for (int pass = 0; pass < 2; pass++)
-        cJSON_ArrayForEach(list, voice)
+    if (!tree) { // before READY
+        pthread_mutex_unlock(&lock);
+        return r.out;
+    }
+    const int64_t now = mono_ms();
+    inflight_expire(now);
+    if (!minute_ms || now - minute_ms >= 60000) {
+        minute_ms = now;
+        member_minute = 0;
+    }
+    r.room = CHAT_MEMBER_INFLIGHT - n_inflight;
+    if (r.room > CHAT_MEMBER_PER_MIN - member_minute)
+        r.room = CHAT_MEMBER_PER_MIN - member_minute;
+    idset_init(&r.known);
+    cJSON *u, *list, *st;
+    cJSON_ArrayForEach(u, cJSON_GetObjectItem(tree, "users"))
+        idset_add(&r.known, u->string);
+    for (int i = 0; i < n_asked; i++)
+        idset_add(&r.known, asked[i]);
+    if (r.known.ok) {
+        // On screen first, then the call we are in (or, with an app that names nobody, the whole
+        // server on screen), then the in-game panel's names.
+        for (int i = 0; want_listed && i < n_want; i++)
+            round_add(&r, focus_guild, want[i]);
+        cJSON_ArrayForEach(list, cJSON_GetObjectItem(tree, "voice"))
             cJSON_ArrayForEach(st, list)
             {
-                const char *uid = str(st, "user_id"), *gid = str(st, "guild_id");
-                if (!uid || !gid || cJSON_GetObjectItem(users, uid) || was_asked(uid))
-                    continue; // known already, asked once this session, or a DM call (its people are DM recipients)
-                if ((pass == 0) != (focus_guild[0] && strcmp(gid, focus_guild) == 0))
-                    continue;
-                // The server's open request (not yet full), else a new one while the round has room.
-                cJSON *req = NULL, *r;
-                cJSON_ArrayForEach(r, out)
-                    if (strcmp(str(r, "guild_id"), gid) == 0 &&
-                        cJSON_GetArraySize(cJSON_GetObjectItem(r, "user_ids")) < CHAT_MEMBER_BATCH)
-                        req = r;
-                if (!req && cJSON_GetArraySize(out) >= CHAT_MEMBER_ROUND) {
-                    left++;
-                    continue;
-                }
-                if (!req) {
-                    req = cJSON_CreateObject();
-                    cJSON_AddStringToObject(req, "guild_id", gid);
-                    cJSON_AddArrayToObject(req, "user_ids");
-                    cJSON_AddFalseToObject(req, "presences");
-                    cJSON_AddItemToArray(out, req);
-                }
-                cJSON *ids = cJSON_GetObjectItem(req, "user_ids");
-                if (listed(ids, uid))
-                    continue;
-                if (n_asked >= CHAT_MEMBER_ASKED_MAX) {
-                    left++;
-                    continue;
-                }
-                cJSON_AddItemToArray(ids, cJSON_CreateString(uid));
-                snprintf(asked[n_asked++], sizeof asked[0], "%s", uid);
-                member_stat *s = stat_of(gid, 1);
-                if (s) {
-                    if (!s->requested)
-                        s->first_ms = mono_ms();
-                    s->requested++;
-                }
+                const char *gid = str(st, "guild_id"); // none: a DM call, its people are DM recipients
+                if (!gid || !in_scope(gid, list->string))
+                    break; // a channel's states are all of one server
+                round_add(&r, gid, str(st, "user_id"));
             }
-    // More than a round's worth: the next round goes after a pause (chat_members_wanted).
-    members_wanted = left > 0 && n_asked < CHAT_MEMBER_ASKED_MAX;
+        for (int i = 0; i < n_want_panel; i++)
+            round_add(&r, want_panel_guild, want_panel[i]);
+    }
+    idset_free(&r.known);
+    // More than fits now: the next round goes after a pause, as answers come (chat_members_wanted).
+    members_wanted = r.left > 0 && n_asked < CHAT_MEMBER_ASKED_MAX;
     members_round_ms = mono_ms();
     pthread_mutex_unlock(&lock);
-    return out;
+    return r.out;
 }
 
 void chat_focus_guild(const char *guild_id)
@@ -1397,16 +1505,52 @@ void chat_focus_guild(const char *guild_id)
     pthread_mutex_lock(&lock);
     if (strcmp(focus_guild, guild_id) != 0) {
         snprintf(focus_guild, sizeof focus_guild, "%s", guild_id);
-        members_wanted = 1; // its unknown voice members go first in the next round
+        n_want = want_listed = 0;
+        members_wanted = 1; // its unknown voice members are asked for in the next round
     }
     pthread_mutex_unlock(&lock);
+}
+
+void chat_focus_members(const char *guild_id, const char *ids)
+{
+    if (!guild_id || !ids)
+        return;
+    pthread_mutex_lock(&lock);
+    snprintf(focus_guild, sizeof focus_guild, "%s", guild_id);
+    want_listed = 1;
+    n_want = 0;
+    for (const char *p = ids; *p && n_want < CHAT_WANT_MAX;) {
+        const size_t n = strcspn(p, ",");
+        if (n > 0 && n < sizeof want[0] && strspn(p, "0123456789") >= n) {
+            memcpy(want[n_want], p, n);
+            want[n_want++][n] = 0;
+        }
+        p += n + (p[n] == ',');
+    }
+    members_wanted |= n_want > 0;
+    pthread_mutex_unlock(&lock);
+}
+
+int chat_members_in_flight(int *peak)
+{
+    pthread_mutex_lock(&lock);
+    inflight_expire(mono_ms());
+    const int n = n_inflight;
+    if (peak)
+        *peak = inflight_peak;
+    pthread_mutex_unlock(&lock);
+    return n;
 }
 
 int chat_members_wanted(void)
 {
     pthread_mutex_lock(&lock);
-    // A round at most every CHAT_MEMBER_PAUSE_MS: a flood of voice joins never floods op 8.
-    int due = tree && members_wanted && mono_ms() - members_round_ms >= CHAT_MEMBER_PAUSE_MS;
+    // A round at most every CHAT_MEMBER_PAUSE_MS, and only with a place free: a flood of voice joins
+    // (or a list scrolled end to end) never floods op 8.
+    const int64_t now = mono_ms();
+    inflight_expire(now);
+    int due = tree && members_wanted && now - members_round_ms >= CHAT_MEMBER_PAUSE_MS &&
+              n_inflight < CHAT_MEMBER_INFLIGHT && (member_minute < CHAT_MEMBER_PER_MIN || now - minute_ms >= 60000);
     pthread_mutex_unlock(&lock);
     return due;
 }
@@ -1556,9 +1700,20 @@ static long room_order(cJSON *g, cJSON *room)
     return (cat + 1) * 100000 + (long)json_int(room, "position", 0);
 }
 
-static int is_friend(const char *id)
+// Lock held. People in each listed server's voice channels: one pass over the voice lists (a
+// channel's states are all of one server), not one per server.
+static void count_in_voice(ovl_lists *out, cJSON *voice)
 {
-    return id && listed(cJSON_GetObjectItem(tree, "friends"), id);
+    cJSON *list;
+    cJSON_ArrayForEach(list, voice)
+    {
+        const char *gid = str(list->child, "guild_id");
+        for (int i = 0; gid && i < out->ng; i++)
+            if (strcmp(out->g[i].id, gid) == 0) {
+                out->g[i].in_voice += cJSON_GetArraySize(list);
+                break;
+            }
+    }
 }
 
 int chat_lists_snapshot(const char *guild_id, ovl_lists *out)
@@ -1590,10 +1745,18 @@ int chat_lists_snapshot(const char *guild_id, ovl_lists *out)
         snprintf(o->icon, sizeof o->icon, "%s", str(g, "icon") ? str(g, "icon") : "");
         snprintf(o->name, sizeof o->name, "%s", str(g, "name") ? str(g, "name") : "Server");
         o->in_voice = 0;
-        cJSON_ArrayForEach(list, voice)
-            cJSON_ArrayForEach(s, list)
-                o->in_voice += str(s, "guild_id") && strcmp(str(s, "guild_id"), id) == 0;
     }
+    count_in_voice(out, voice);
+    // Who the panel would print without a name: the resolver's, only for a server it was asked for
+    // (its own pick or our call's, not the first one by default).
+    snprintf(want_panel_guild, sizeof want_panel_guild, "%s", guild_id ? guild_id : "");
+    n_want_panel = 0;
+    id_set named, friends; // ids with a user object; friends
+    idset_init(&named);
+    idset_init(&friends);
+    cJSON_ArrayForEach(c, cJSON_GetObjectItem(tree, "users"))
+        idset_add(&named, c->string);
+    keep_ids(&friends, cJSON_GetObjectItem(tree, "friends"));
     // The shown server's voice channels, in Discord's order, with who is in each.
     long order[OVL_MAX_CHANNELS];
     cJSON *shown = asked ? asked : first; // the asked server, else the first one
@@ -1618,17 +1781,27 @@ int chat_lists_snapshot(const char *guild_id, ovl_lists *out)
             o->limit = (int)json_int(c, "user_limit", 0);
             o->bitrate = (int)json_int(c, "bitrate", 0);
             size_t used = 0;
-            int names = 0; // shown in who; the rest are "+N"
+            int names = 0, full = 0; // shown in who; the rest are "+N"
             cJSON_ArrayForEach(s, cJSON_GetObjectItem(voice, id))
             {
                 o->users++;
+                if (full)
+                    continue; // only the count goes on: no name is looked up for nobody to read
+                const char *uid = str(s, "user_id");
+                if (asked && names < CHAT_WANT_PANEL_ROOM && n_want_panel < CHAT_WANT_PANEL && uid &&
+                    strlen(uid) < sizeof want_panel[0] && named.ok && !idset_has(&named, uid) && !was_asked(uid)) {
+                    snprintf(want_panel[n_want_panel++], sizeof want_panel[0], "%s", uid);
+                    members_wanted = 1;
+                }
                 const int w = snprintf(o->who + used, sizeof o->who - used, "%s%s", names ? ", " : "",
                                        display_name(str(s, "user_id")));
                 if (w > 0 && used + (size_t)w + 5 < sizeof o->who) { // room left for " +NN"
                     used += (size_t)w;
                     names++;
-                } else
+                } else {
                     o->who[used] = 0;
+                    full = 1;
+                }
             }
             if (o->users > names)
                 snprintf(o->who + used, sizeof o->who - used, "%s+%d", names ? " " : "", o->users - names);
@@ -1643,7 +1816,7 @@ int chat_lists_snapshot(const char *guild_id, ovl_lists *out)
         cJSON_ArrayForEach(s, list)
         {
             const char *uid = str(s, "user_id");
-            if (out->nf >= OVL_MAX_FRIENDS || !uid || (me && strcmp(uid, me) == 0) || !is_friend(uid) ||
+            if (out->nf >= OVL_MAX_FRIENDS || !uid || (me && strcmp(uid, me) == 0) || !idset_has(&friends, uid) ||
                 strlen(uid) >= sizeof out->f[0].user)
                 continue;
             char where[80] = "", guild[24] = "";
@@ -1671,6 +1844,8 @@ int chat_lists_snapshot(const char *guild_id, ovl_lists *out)
             snprintf(f->ahash, sizeof f->ahash, "%s", str(u, "avatar") ? str(u, "avatar") : "");
         }
     }
+    idset_free(&named);
+    idset_free(&friends);
     pthread_mutex_unlock(&lock);
     return 1;
 }

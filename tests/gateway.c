@@ -181,34 +181,75 @@ static void supplemental(const char *gid, const char *cid, int base, int n)
     cJSON_Delete(d);
 }
 
-// Op 8 for people in voice: batches of at most 100 ids per server, the focused server first, a
-// capped round, never the same id twice in a session, counters per server from the chunks.
+// Answers a server's oldest request: people first..first+n-1 found, not_found (may be NULL) not.
+static void answer(const char *gid, int first, int n, const char *not_found)
+{
+    cJSON *chunk = cJSON_CreateObject(), *members = cJSON_AddArrayToObject(chunk, "members");
+    cJSON_AddStringToObject(chunk, "guild_id", gid);
+    cJSON_AddNumberToObject(chunk, "chunk_index", 0);
+    cJSON_AddNumberToObject(chunk, "chunk_count", 1);
+    for (int i = 0; i < n; i++) {
+        char id[24];
+        snprintf(id, sizeof id, "%d", first + i);
+        cJSON *m = cJSON_CreateObject(), *u = cJSON_AddObjectToObject(m, "user");
+        cJSON_AddStringToObject(u, "id", id);
+        cJSON_AddStringToObject(u, "username", "someone");
+        cJSON_AddItemToArray(members, m);
+    }
+    if (not_found)
+        cJSON_AddItemToArray(cJSON_AddArrayToObject(chunk, "not_found"), cJSON_CreateString(not_found));
+    chat_dispatch("GUILD_MEMBERS_CHUNK", chunk);
+    cJSON_Delete(chunk);
+}
+
+static int ids_in(cJSON *reqs, int at)
+{
+    return cJSON_GetArraySize(cJSON_GetObjectItem(cJSON_GetArrayItem(reqs, at), "user_ids"));
+}
+
+static int all_of(cJSON *reqs, const char *gid)
+{
+    cJSON *r;
+    cJSON_ArrayForEach(r, reqs)
+        if (strcmp(cJSON_GetStringValue(cJSON_GetObjectItem(r, "guild_id")), gid) != 0)
+            return 0;
+    return 1;
+}
+
+// Op 8 for people in voice: only the server on screen and the call we are in, batches of at most
+// 100 ids, never more than CHAT_MEMBERS_INFLIGHT_MAX unanswered, never the same id twice a session,
+// counters per server from the chunks; an app that names who is on screen gets only those.
 static void member_requests(void)
 {
     cJSON *ready = cJSON_Parse("{\"session_id\":\"s\",\"user\":{\"id\":\"1\",\"username\":\"me\"},"
-                               "\"guilds\":[{\"id\":\"900\",\"channels\":[{\"id\":\"901\",\"type\":2,\"name\":\"A\"}]},"
+                               "\"guilds\":[{\"id\":\"900\",\"channels\":[{\"id\":\"901\",\"type\":2,\"name\":\"A\"},"
+                               "{\"id\":\"902\",\"type\":2,\"name\":\"A2\"}]},"
                                "{\"id\":\"800\",\"channels\":[{\"id\":\"801\",\"type\":2,\"name\":\"B\"}]}],"
                                "\"private_channels\":[],\"relationships\":[],\"users\":[]}");
     chat_dispatch("READY", ready);
     cJSON_Delete(ready);
     supplemental("900", "901", 10000, 250); // 250 unknown in A
-    supplemental("800", "801", 20000, 3);   // 3 unknown in B, the server on screen
-    chat_focus_guild("800");
+    supplemental("800", "801", 20000, 3);   // 3 unknown in B
+    // Nothing on screen, in no call: nobody is asked for, however many are unknown.
+    chat_focus_guild("");
     cJSON *reqs = chat_voice_member_requests();
-    // B's 3 first, then A's 250 as 100 + 100 + 50: four requests, every id once.
-    assert(cJSON_GetArraySize(reqs) == 4);
-    assert(strcmp(cJSON_GetStringValue(cJSON_GetObjectItem(cJSON_GetArrayItem(reqs, 0), "guild_id")), "800") == 0);
-    assert(cJSON_GetArraySize(cJSON_GetObjectItem(cJSON_GetArrayItem(reqs, 0), "user_ids")) == 3);
-    int total = 0;
-    for (int i = 1; i < 4; i++) {
-        cJSON *r = cJSON_GetArrayItem(reqs, i);
-        assert(strcmp(cJSON_GetStringValue(cJSON_GetObjectItem(r, "guild_id")), "900") == 0);
-        int n = cJSON_GetArraySize(cJSON_GetObjectItem(r, "user_ids"));
-        assert(n == (i < 3 ? 100 : 50));
-        total += n;
-    }
-    assert(total == 250);
+    assert(cJSON_GetArraySize(reqs) == 0 && chat_members_in_flight(NULL) == 0);
     cJSON_Delete(reqs);
+    // B on screen: B's 3 and nobody of A.
+    chat_focus_guild("800");
+    reqs = chat_voice_member_requests();
+    assert(cJSON_GetArraySize(reqs) == 1 && all_of(reqs, "800") && ids_in(reqs, 0) == 3);
+    assert(chat_members_in_flight(NULL) == 1);
+    cJSON_Delete(reqs);
+    answer("800", 20000, 3, NULL);
+    assert(chat_members_in_flight(NULL) == 0);
+    // A on screen, an app that names nobody: 100 + 100 + 50.
+    chat_focus_guild("900");
+    reqs = chat_voice_member_requests();
+    assert(cJSON_GetArraySize(reqs) == 3 && all_of(reqs, "900"));
+    assert(ids_in(reqs, 0) == 100 && ids_in(reqs, 1) == 100 && ids_in(reqs, 2) == 50);
+    cJSON_Delete(reqs);
+    assert(chat_members_in_flight(NULL) == 3);
     // Asked once a session: a second round asks for nobody, and none is due.
     reqs = chat_voice_member_requests();
     assert(cJSON_GetArraySize(reqs) == 0);
@@ -218,22 +259,10 @@ static void member_requests(void)
     long long ms;
     assert(chat_member_counts("900", &requested, &resolved, &ms) && requested == 250 && resolved == 0 && ms == -1);
     // Discord answers 100 of A's (and one not found): counted, users filled.
-    cJSON *chunk = cJSON_CreateObject(), *members = cJSON_AddArrayToObject(chunk, "members");
-    cJSON_AddStringToObject(chunk, "guild_id", "900");
-    for (int i = 0; i < 100; i++) {
-        char id[24];
-        snprintf(id, sizeof id, "%d", 10000 + i);
-        cJSON *m = cJSON_CreateObject(), *u = cJSON_AddObjectToObject(m, "user");
-        cJSON_AddStringToObject(u, "id", id);
-        cJSON_AddStringToObject(u, "username", "someone");
-        cJSON_AddItemToArray(members, m);
-    }
-    cJSON *nf = cJSON_AddArrayToObject(chunk, "not_found");
-    cJSON_AddItemToArray(nf, cJSON_CreateString("10249"));
     long before = chat_tree_version();
-    chat_dispatch("GUILD_MEMBERS_CHUNK", chunk);
-    cJSON_Delete(chunk);
+    answer("900", 10000, 100, "10249");
     assert(chat_tree_version() > before);
+    assert(chat_members_in_flight(NULL) == 2);
     assert(chat_member_counts("900", &requested, &resolved, &ms) && requested == 250 && resolved == 100 && ms >= 0);
     char *events = chat_events_json(0, 0);
     assert(events && strstr(events, "\"t\":\"MEMBERS\"") && strstr(events, "\"guild_id\":\"900\""));
@@ -247,25 +276,59 @@ static void member_requests(void)
     gateway g = {.token = "t", .seq = -1};
     request_voice_members(&g); // the gateway's own round, through the socket
     assert(member_reqs == 1 && member_ids == 1);
-    // 1200 more unknown people: rounds of 8 requests (800 ids), the rest in the next round.
+    // 1200 more unknown people with 3 requests unanswered: 5 more, and no more until answers come.
     supplemental("900", "901", 40000, 1200);
+    assert(chat_members_in_flight(NULL) == 3);
     member_reqs = member_ids = 0;
     request_voice_members(&g);
-    assert(member_reqs == 8 && member_ids == 800);
+    assert(member_reqs == 5 && member_ids == 500 && chat_members_in_flight(NULL) == 8);
+    for (int i = 0; i < 20; i++) { // pressed as hard as one likes
+        member_reqs = 0;
+        request_voice_members(&g);
+        assert(member_reqs == 0 && chat_members_in_flight(NULL) == CHAT_MEMBERS_INFLIGHT_MAX);
+    }
+    answer("900", 10100, 100, NULL); // one answered: one more
     member_reqs = member_ids = 0;
     request_voice_members(&g);
-    assert(member_reqs == 4 && member_ids == 400);
-    // A new session (READY) may ask again.
+    assert(member_reqs == 1 && member_ids == 100 && chat_members_in_flight(NULL) == 8);
+    int rounds = 0, peak = 0, left = 600, total = 0;
+    while (left > 0 && rounds++ < 50) { // every answer makes room for the next batch, the cap never passed
+        answer("900", 50000, 0, NULL);
+        member_reqs = member_ids = 0;
+        request_voice_members(&g);
+        left -= member_ids;
+        total += member_reqs;
+        assert(chat_members_in_flight(&peak) <= CHAT_MEMBERS_INFLIGHT_MAX);
+    }
+    assert(left == 0 && total == 6 && peak == 8);
+    printf("gateway: 1453 unknown people, in flight never over %d (cap %d)\n", peak, CHAT_MEMBERS_INFLIGHT_MAX);
+    // A new session (READY) may ask again. An app that names who is on screen gets those alone.
     ready = cJSON_Parse("{\"session_id\":\"s2\",\"user\":{\"id\":\"1\"},\"guilds\":[{\"id\":\"800\",\"channels\":"
-                        "[{\"id\":\"801\",\"type\":2,\"name\":\"B\"}]}],\"private_channels\":[],\"relationships\":[]}");
+                        "[{\"id\":\"801\",\"type\":2,\"name\":\"B\"},{\"id\":\"802\",\"type\":2,\"name\":\"B2\"}]}],"
+                        "\"private_channels\":[],\"relationships\":[]}");
     chat_dispatch("READY", ready);
     cJSON_Delete(ready);
-    supplemental("800", "801", 20000, 3);
+    assert(chat_members_in_flight(&peak) == 0 && peak == 0);
+    supplemental("800", "801", 20000, 300);
+    supplemental("800", "802", 21000, 4);
+    chat_focus_members("800", "20005,20006,bad;id,20007,,20005");
     reqs = chat_voice_member_requests();
-    assert(cJSON_GetArraySize(reqs) == 1);
+    assert(cJSON_GetArraySize(reqs) == 1 && all_of(reqs, "800") && ids_in(reqs, 0) == 3);
     cJSON_Delete(reqs);
-    puts("gateway: op 8 member batches <= 100 ids, focused server first, 8 a round, never asked twice a session, "
-         "chunk counters and MEMBERS event passed");
+    chat_focus_members("800", "-"); // nobody new in view
+    reqs = chat_voice_member_requests();
+    assert(cJSON_GetArraySize(reqs) == 0);
+    cJSON_Delete(reqs);
+    // Joining B2 brings the people in our call, on screen or not.
+    join = cJSON_Parse("{\"user_id\":\"1\",\"guild_id\":\"800\",\"channel_id\":\"802\"}");
+    chat_dispatch("VOICE_STATE_UPDATE", join);
+    cJSON_Delete(join);
+    reqs = chat_voice_member_requests();
+    assert(cJSON_GetArraySize(reqs) == 1 && ids_in(reqs, 0) == 4);
+    cJSON_Delete(reqs);
+    chat_focus_guild("");
+    puts("gateway: op 8 only for the server on screen (or the people named in it) and our call, batches <= 100 ids, "
+         "8 in flight at most, never asked twice a session, chunk counters and MEMBERS event passed");
 }
 
 static int64_t elapsed_since(int64_t t)

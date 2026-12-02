@@ -2039,7 +2039,7 @@ void Client::poll_chat()
     // The server on screen rides along once: the core asks for its unknown voice members first.
     std::string focus;
     if (focus_pending_ && !focus_guild_.empty())
-        focus = "focus=" + focus_guild_;
+        focus = "focus=" + focus_guild_ + (focus_want_.empty() ? "" : "&want=" + focus_want_);
     focus_pending_ = false;
     const std::string query = held >= 0 ? "?v=" + std::to_string(held) + (focus.empty() ? "" : "&" + focus)
                                         : (focus.empty() ? std::string() : "?" + focus);
@@ -2934,6 +2934,13 @@ void Client::handle(const Request &request)
             focus_pending_ = !focus_guild_.empty();
             members_.focus(focus_guild_, steady_ms());
             last_chat_ms_ = 0; // ask now: its people resolve while the user looks
+        }
+        if (request.content != focus_want_) // who of it is in view (screens/hub_view.hpp MemberAsk)
+        {
+            focus_want_ = request.content;
+            focus_pending_ = !focus_guild_.empty();
+            if (focus_pending_)
+                last_chat_ms_ = 0;
         }
         break;
     case Request::Kind::add_friend: {
