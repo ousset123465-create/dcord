@@ -447,7 +447,8 @@ $(HOST_BUILD)/gif-frames-test: tests/gif_frames.cpp app/src/discord/gif.hpp
 	$(CXX) $(HOST_CXXFLAGS) -std=c++17 -Wall -Wextra -Iapp/src -o $@ $< $(HOST_LDFLAGS)
 
 AUDIO_SETTINGS_TEST_SUPPORT = app/src/core/save_file.cpp app/src/core/version.cpp \
-	app/src/ui/theme.cpp app/src/ui/components/component.cpp app/src/ui/components/scroll_area.cpp
+	app/src/ui/theme.cpp app/src/ui/components/component.cpp app/src/ui/components/scroll_area.cpp \
+	app/src/screens/keyboard.cpp app/src/discord/emoji.cpp
 
 $(HOST_BUILD)/audio-settings-test: tests/audio_settings.cpp src/settings_help.h src/settings_help_lookup.h overlay/src/app/overlay_buttons.hpp app/src/screens/settings.cpp app/src/screens/settings.hpp app/src/discord/model.hpp app/src/discord/audio_devices.hpp $(AUDIO_SETTINGS_TEST_SUPPORT)
 	@mkdir -p $(@D)

@@ -699,6 +699,7 @@ struct Snapshot
         bool ok = false;
         std::string message; // Discord's words when it refused
     } mod_result;
+    std::string profile_error; // why the last profile change was refused, "" when it was not
 };
 
 const User *find_user(const Snapshot &snapshot, const std::string &id);

@@ -3008,6 +3008,47 @@ void Client::handle(const Request &request)
         last_chat_ms_ = 0;
         break;
     }
+    case Request::Kind::profile_set: { // Settings > Account (discord/profile_settings.hpp)
+        json body;
+        if (request.key == "global_name")
+            body["global_name"] = request.content;
+        else if (request.key == "status")
+            body["status"] = request.content;
+        else if (request.key == "custom_status")
+            body["custom_status"] = request.content;
+        else
+            break;
+        const Reply reply = http(port_, "POST", "/api/profile", body.dump());
+        const json r = json::parse(reply.body, nullptr, false);
+        const int status = !r.is_discarded() && r.is_object() ? clamp_num(num(r, "status", 0.0), 0) : 0;
+        const bool ok = reply.status == 200 && status >= 200 && status <= 299;
+        {
+            std::lock_guard<std::mutex> lock(mutex_);
+            if (ok) // shown at once; the gateway's own update follows
+            {
+                if (request.key == "global_name" && !request.content.empty())
+                    snapshot_.me.name = request.content;
+                else if (request.key == "custom_status")
+                    snapshot_.me.custom_status = request.content;
+                else if (request.key == "status")
+                    snapshot_.me.presence = request.content == "idle"        ? Presence::idle
+                                            : request.content == "dnd"       ? Presence::dnd
+                                            : request.content == "invisible" ? Presence::offline
+                                                                             : Presence::online;
+                snapshot_.profile_error.clear();
+            }
+            else
+            {
+                const std::string why = !r.is_discarded() && r.is_object() && r.contains("body") && r["body"].is_object()
+                                            ? text(r["body"], "message") : std::string();
+                snapshot_.profile_error = why.empty() ? "Discord did not save it." : why;
+            }
+            publish();
+        }
+        hui::sys::log("[CLIENT] /api/profile %s answered %d/%d", request.key.c_str(), reply.status, status);
+        last_chat_ms_ = 0;
+        break;
+    }
     case Request::Kind::video_tiles: // taken by submit, never queued
         break;
     case Request::Kind::reconnect:

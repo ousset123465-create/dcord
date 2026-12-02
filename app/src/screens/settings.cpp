@@ -20,6 +20,8 @@
 #include "core/version.hpp"
 #include "discord/call_devices.hpp"
 #include "discord/custom_build.hpp"
+#include "discord/profile_settings.hpp"
+#include "discord/ui_actions.hpp"
 #include "screens/style.hpp"
 
 namespace screens
@@ -51,6 +53,8 @@ enum class Act
     sfx_volume,
     motion,
     swap,
+    profile_name,   // Display name: the keyboard, then PATCH /users/@me global_name
+    profile_custom, // Custom status: the keyboard, then the settings' custom_status
 };
 
 enum class Kind
@@ -80,6 +84,10 @@ struct Row
 };
 
 constexpr const char *kOverlayOpen[] = {"Hold Options", "Custom buttons"};
+// Account > Status (discord/profile_settings.hpp kStatuses): a choice row on the dropdown, its key
+// intercepted by set_pref and sent as a profile change instead of a core pref.
+constexpr const char *kProfileStatus[] = {"Online", "Idle", "Do Not Disturb", "Invisible"};
+constexpr const char *kProfileStatusKey = "profile_status";
 // Prefs::golive_quality. Remote Play streams 1080p at most; Discord wants H.264.
 constexpr const char *kQualities[] = {"720p · 30 fps", "720p · 60 fps", "1080p · 30 fps", "1080p · 60 fps"};
 // Prefs::golive_bitrate: 0 follows the quality (the core's broadcast.c recommended_mbps), level n
@@ -216,15 +224,30 @@ std::vector<Row> build_rows(int section, const discord::Snapshot &s, const hui::
     const discord::Voice &v = s.voice;
     switch (section)
     {
-    case 0:
+    case 0: {
+        Row status{Kind::choice, "Status", "Online, Idle, Do Not Disturb or Invisible, as on desktop.",
+                   "Choose", discord::profile::kStatusUnknown, false, false, Act::pref};
+        status.key = kProfileStatusKey;
+        status.options = kProfileStatus;
+        status.count = discord::profile::kStatusCount;
         return {
             {Kind::value, "Account", "Your Discord account on this console.", s.me.name},
+            {Kind::value, "Display name", "What people see. Up to 32 characters; empty uses your username.",
+             s.me.name, 0, false, false, Act::profile_name},
+            status,
+            {Kind::value, "Custom status", "A line under your name. Up to 128 characters; empty clears it.",
+             "Set", 0, false, false, Act::profile_custom},
+            {Kind::info, "Username",
+             "Discord asks for your password to change it, and this console never has it: change it in Discord.",
+             s.me.username.empty() ? std::string() : "@" + s.me.username},
+            {Kind::info, "Avatar", "Change it in Discord: this console has no picture to upload.", ""},
             {Kind::button, "Sign out",
              s.sign_out_error.empty() ? "Ends this session with Discord and forgets it here." : s.sign_out_error,
              "Sign out", 0, false, false, Act::sign_out},
             {Kind::button, "Quit Dcord", "Stops calls and alerts. Closing with the PS button keeps them on.", "Quit",
              0, false, false, Act::quit},
         };
+    }
     case 1: {
         Row mic{Kind::slider, "Microphone volume", "How loud you are in calls. Join one to see your level here.", "",
                 s.prefs.mic_gain, false, false, Act::pref};
@@ -452,7 +475,9 @@ std::vector<Row> rows_for(int section, const discord::Snapshot &s, const hui::Se
                           (row.key && (!std::strcmp(row.key, "overlay") || !std::strcmp(row.key, "golive_bitrate") ||
                                        !std::strcmp(row.key, "video_mode") || // what each choice does, on the row
                                        call_device_key(row.key))) || // "In this call: ..." while in a call
-                          (row.title == "Bluetooth") || row.title == "Overlay";
+                          (row.title == "Bluetooth") || row.title == "Overlay" ||
+                          row.act == Act::profile_name || row.act == Act::profile_custom || row.title == "Username" ||
+                          row.title == "Avatar" || (row.key && !std::strcmp(row.key, kProfileStatusKey));
         if (!live) row.desc.clear();
         if (row.act == Act::sign_out) row.desc = s.sign_out_error;
     }
@@ -641,7 +666,7 @@ static std::string app_version()
     return hui::read_content_version("/app0/sce_sys/param.json");
 }
 
-SettingsScreen::SettingsScreen(const Ink &ink) : ink_(ink), version_(app_version())
+SettingsScreen::SettingsScreen(const Ink &ink) : ink_(ink), version_(app_version()), keys_(ink)
 {
     sections_scroll_.set_bounds({kSecX - kScrollMargin, kSecY - kScrollMargin,
                                  kSecW + 2.0f * kScrollMargin,
@@ -954,6 +979,9 @@ bool SettingsScreen::update(const discord::Snapshot &s, const hui::InputFrame &i
 {
     time_ += dt;
     sent_time_ += dt;
+    profile_note_left_ = std::max(0.0f, profile_note_left_ - dt);
+    if (typing_ != Typing::none)
+        return update_typing(feedback, requests, input, dt);
     if (!bt_open_ || !bt_pending_valid(s.bt, bt_connecting_addr_, time_, bt_connect_deadline_)) {
         bt_connecting_addr_.clear();
         bt_connect_deadline_ = 0.0f;
@@ -1007,6 +1035,22 @@ bool SettingsScreen::handle_input(const discord::Snapshot &s, const hui::InputFr
         return true;
     }
     auto set_pref = [&](const char *key, int value) {
+        if (!std::strcmp(key, kProfileStatusKey)) // Account > Status: Discord's own setting, not a core pref
+        {
+            discord::UiAction a;
+            a.kind = discord::UiAction::Kind::profile_set;
+            a.key = "status";
+            a.text = discord::profile::kStatuses[std::clamp(value, 0, discord::profile::kStatusCount - 1)].key;
+            discord::Request r;
+            if (discord::to_request(a, r))
+                requests.push_back(r);
+            else
+            {
+                profile_note_ = discord::kNeedsPatch;
+                profile_note_left_ = 4.0f;
+            }
+            return;
+        }
         // Only from 720p · 30 fps up: who has chosen more once knows.
         if (std::string(key) == "golive_quality" && s.prefs.golive_quality == 0 && value > 0)
         {
@@ -1167,6 +1211,11 @@ bool SettingsScreen::handle_input(const discord::Snapshot &s, const hui::InputFr
     if (input.nav == Direction::left || input.nav == Direction::right)
     {
         if (!is_slider) return true;
+        if (row.level < 0) // the current value is unknown: no "next" one, Cross opens the list
+        {
+            feedback.play(hui::audio::Cue::error, 1.0f, 0.0f, 0.5f);
+            return true;
+        }
         const int top = row.kind == Kind::choice ? row.count - 1 : 10;
         const int next = std::clamp(row.level + (input.nav == Direction::right ? 1 : -1), 0, top);
         if (next == row.level)
@@ -1188,6 +1237,15 @@ bool SettingsScreen::handle_input(const discord::Snapshot &s, const hui::InputFr
     {
         switch (row.act)
         {
+        case Act::profile_name:
+        case Act::profile_custom:
+            typing_ = row.act == Act::profile_name ? Typing::display_name : Typing::custom_status;
+            keys_.open(row.act == Act::profile_name ? "Display name" : "Custom status",
+                       row.act == Act::profile_name ? s.me.name : std::string());
+            if (row.act == Act::profile_custom)
+                keys_.clear();
+            feedback.play(hui::audio::Cue::modal_open);
+            break;
         case Act::motion:
             app.reduced_motion = !app.reduced_motion;
             changed = true;
@@ -1206,7 +1264,7 @@ bool SettingsScreen::handle_input(const discord::Snapshot &s, const hui::InputFr
             }
             else if (row.kind == Kind::choice && row.count > 0)
             {
-                dropdown_.begin(row.key, row.count, row.level);
+                dropdown_.begin(row.key, row.count, std::max(0, row.level));
                 feedback.play(hui::audio::Cue::modal_open);
             }
             break;
@@ -1454,6 +1512,17 @@ void SettingsScreen::draw(const discord::Snapshot &s, const hui::Settings &app, 
                      "Discord allows this only with Nitro or in a boosted server. Without them it may lag or fail "
                      "for viewers, and Discord could act on your account. 720p · 30 fps is recommended.",
                      "Use it");
+    if (typing_ != Typing::none)
+        keys_.draw(list);
+    const std::string refused = section_ == 0 ? discord::profile::error_of(s) : std::string();
+    const std::string &line = profile_note_left_ > 0.0f ? profile_note_ : refused;
+    if (!line.empty()) // a refused or unsent profile change, over whatever is up
+    {
+        const float w = ink_.fonts.regular.measure(line, 24.0f) + 48.0f;
+        const Rect note{960.0f - w * 0.5f, 40.0f, w, 56.0f};
+        list.rounded_rect(note, 28.0f, kRaisedHigh);
+        ui::text(list, ink_.fonts.regular, line, note.cx(), note.cy() + 8.0f, 24.0f, kDnd, gfx::Align::center);
+    }
 }
 
 void SettingsScreen::update_usb(const discord::Snapshot &s, const hui::InputFrame &input, hui::ui::Feedback &feedback,
@@ -1732,6 +1801,50 @@ void SettingsScreen::draw_pair(const discord::Snapshot &s, DrawList &list, float
     layout.cy = card.y + card.h - 44.0f;
     ui::draw_hints(list, ink_.fonts, hint_glyphs(), hints.data(), static_cast<int>(hints.size()),
                    card.x + card.w - 48.0f, true, layout);
+}
+
+// Account: the keyboard is up for the display name or the custom status. R2 (Done) checks the
+// text and sends it; Circle keeps things as they were.
+bool SettingsScreen::update_typing(hui::ui::Feedback &feedback, std::vector<discord::Request> &requests,
+                                   const hui::InputFrame &input, float dt)
+{
+    const Keyboard::Result result = keys_.update(input, dt, feedback);
+    if (result == Keyboard::Result::cancel)
+    {
+        typing_ = Typing::none;
+        return true;
+    }
+    if (result != Keyboard::Result::send)
+        return true; // the Emoji key does nothing here
+    const bool name = typing_ == Typing::display_name;
+    const std::string text = discord::profile::trimmed(keys_.text());
+    const std::string why = name ? discord::profile::check_display_name(text) : discord::profile::check_custom_status(text);
+    if (!why.empty())
+    {
+        profile_note_ = why;
+        profile_note_left_ = 4.0f;
+        feedback.play(hui::audio::Cue::error, 1.0f, 0.0f, 0.5f);
+        return true; // the keyboard stays up to fix it
+    }
+    discord::UiAction a;
+    a.kind = discord::UiAction::Kind::profile_set;
+    a.key = name ? "global_name" : "custom_status";
+    a.text = text;
+    discord::Request r;
+    if (discord::to_request(a, r))
+    {
+        requests.push_back(r);
+        feedback.play(hui::audio::Cue::select);
+    }
+    else
+    {
+        profile_note_ = discord::kNeedsPatch;
+        profile_note_left_ = 4.0f;
+        feedback.play(hui::audio::Cue::error, 1.0f, 0.0f, 0.5f);
+    }
+    typing_ = Typing::none;
+    keys_.clear();
+    return true;
 }
 
 } // namespace screens

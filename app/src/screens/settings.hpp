@@ -12,6 +12,7 @@
 #include "core/settings.hpp"
 #include "discord/request.hpp"
 #include "screens/draw.hpp"
+#include "screens/keyboard.hpp"
 #include "ui/components/scroll_area.hpp"
 
 namespace screens
@@ -127,6 +128,20 @@ class SettingsScreen
     float time_ = 0.0f;
     bool usb_open_ = false;
     int usb_at_ = 0;
+    // Account: typing a new display name or custom status on the app's keyboard
+    // (discord/profile_settings.hpp checks it; ui_actions.hpp sends it).
+    enum class Typing
+    {
+        none,
+        display_name,
+        custom_status,
+    };
+    Typing typing_ = Typing::none;
+    Keyboard keys_;
+    std::string profile_note_; // why the last change was refused or not sent
+    float profile_note_left_ = 0.0f;
+    bool update_typing(hui::ui::Feedback &feedback, std::vector<discord::Request> &requests, const hui::InputFrame &input,
+                       float dt);
 
     bool handle_input(const discord::Snapshot &snapshot, const hui::InputFrame &input,
                       hui::ui::Feedback &feedback, std::vector<discord::Request> &requests,
