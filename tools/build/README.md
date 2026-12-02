@@ -6,6 +6,7 @@ compilation and installation. Personal paths were replaced by environment variab
 
 | File | Purpose |
 |---|---|
+| `build22.sh`, `stage22.sh` | ovl22: the ovl21 pair with the build id moved to `ovl22` (`GIT_COMMIT=<short HEAD>-ovl22`), the core size, mapped memory and eboot size against ovl21, voice-wants, focus-audio, call-layout and video-watch in `newtests`, and a `negctl` step (`negctl22.sh`: the ovl21 op 15 code must fail voice-wants-test). |
 | `build21.sh`, `stage21.sh` | ovl21: the ovl20 pair with the build id moved to `ovl21` (`GIT_COMMIT=<short HEAD>-ovl21`), the core size and mapped memory against ovl20, a `dupcheck` step (`video_file.c` is compiled into `stream.c`), a `newtests` step (hub-perf, stream-watch, stream-receive, video-orient, video-file, chat-video-dates) and `.mp4` in the packaged-asset check. |
 | `console/install21.py`, `console/readback21.py` | As the ovl20 pair; backup goes to `/data/PPSA99072.bak-pre-ovl21`. |
 | `build20.sh`, `stage20.sh` | ovl20: the ovl19 pair with the build id moved to `ovl20` (`GIT_COMMIT=<short HEAD>-ovl20`), the core size and mapped memory against ovl19, and an `avsplit` step (`dave-av-split-test`: 12 speakers and 4 cameras against real libdave, with its output). |
