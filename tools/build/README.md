@@ -6,6 +6,8 @@ compilation and installation. Personal paths were replaced by environment variab
 
 | File | Purpose |
 |---|---|
+| `build21.sh`, `stage21.sh` | ovl21: the ovl20 pair with the build id moved to `ovl21` (`GIT_COMMIT=<short HEAD>-ovl21`), the core size and mapped memory against ovl20, a `dupcheck` step (`video_file.c` is compiled into `stream.c`), a `newtests` step (hub-perf, stream-watch, stream-receive, video-orient, video-file, chat-video-dates) and `.mp4` in the packaged-asset check. |
+| `console/install21.py`, `console/readback21.py` | As the ovl20 pair; backup goes to `/data/PPSA99072.bak-pre-ovl21`. |
 | `build20.sh`, `stage20.sh` | ovl20: the ovl19 pair with the build id moved to `ovl20` (`GIT_COMMIT=<short HEAD>-ovl20`), the core size and mapped memory against ovl19, and an `avsplit` step (`dave-av-split-test`: 12 speakers and 4 cameras against real libdave, with its output). |
 | `console/install20.py`, `console/readback20.py` | As the ovl19 pair; backup goes to `/data/PPSA99072.bak-pre-ovl20`. |
 | `build19.sh`, `stage19.sh` | ovl19: the ovl18 pair with the build id moved to `ovl19` (`GIT_COMMIT=<short HEAD>-ovl19`), the core size against ovl18, `audio_route.o` and the objects that include the header-only `video_policy.h` in the path check, and `focus-route-test` in `otest`. The `ffmpeg` step is optional (the ovl18 prefix-mapped FFmpeg install is reused). |
