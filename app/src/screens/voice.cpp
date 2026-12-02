@@ -426,6 +426,7 @@ void VoiceRoom::open(const std::string &channel_id)
 {
     channel_ = channel_id;
     focus_ = kMute;
+    watch_feed_.clear();
     watching_.clear(); // a fresh visit starts without the viewer (the client stops on its own)
     watch_notice_ = 0.0f;
     audio_open_ = audio_list_ = relay_prompt_ = false;
@@ -453,10 +454,12 @@ bool VoiceRoom::update(const discord::Snapshot &s, const hui::InputFrame &input,
     // The viewer: asked for every frame while it is up (the client stops fetching by itself when
     // these stop coming, whichever way the screen was left); Close or leaving says so at once.
     auto watch = [&](const std::string &user) {
+        if (user != watching_ || user.empty()) // chosen when it opens: their Go Live when they have one on
+            watch_feed_ = discord::watch_feed(user, !user.empty() && person_for(s, user).streaming);
         watching_ = user;
         discord::Request r;
         r.kind = discord::Request::Kind::video_watch;
-        r.user_id = user;
+        r.user_id = watch_feed_;
         requests.push_back(r);
     };
     if (!watching_.empty())
@@ -968,7 +971,7 @@ void VoiceRoom::draw(const discord::Snapshot &s, DrawList &list) const
     {
         using VState = discord::VideoViewer::State;
         const discord::Snapshot::VideoView &vv = s.video;
-        const bool ours = vv.user_id == watching_;
+        const bool ours = vv.user_id == watch_feed_;
         // Until the client has taken the watch (a frame or two), it is waiting.
         const VState state = ours ? static_cast<VState>(vv.state) : VState::waiting;
         const Rect band = viewer_band();
@@ -1002,9 +1005,9 @@ void VoiceRoom::draw(const discord::Snapshot &s, DrawList &list) const
             ui::text(list, ink_.fonts.semibold, "LIVE", live.cx(), live.cy() + 7.0f, 19.0f, kText, gfx::Align::center);
             tx += live.w + 8.0f;
         }
-        const Rect cam{tx, tag.y + 8.0f, 66.0f, 32.0f};
+        const Rect cam{tx, tag.y + 8.0f, watch_feed_ == watching_ ? 66.0f : 100.0f, 32.0f};
         list.rounded_rect(cam, 8.0f, kRaisedHigh);
-        ui::text(list, ink_.fonts.semibold, "CAM", cam.cx(), cam.cy() + 7.0f, 19.0f, kText, gfx::Align::center);
+        ui::text(list, ink_.fonts.semibold, watch_feed_ == watching_ ? "CAM" : "SCREEN", cam.cx(), cam.cy() + 7.0f, 19.0f, kText, gfx::Align::center);
         // The close action, top right of the band: Circle.
         const ui::Hint close_hint[] = {{ui::Button::circle, "Close video"}};
         ui::HintLayout cl;

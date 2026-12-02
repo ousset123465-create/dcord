@@ -31,6 +31,33 @@ void vau_video_forget(const char *user_id);
 // Complete H.264 access units reassembled for this user so far in the call (all their SSRCs).
 // Returns 1 when the user has any mapped SSRC.
 int vau_video_user_stats(const char *user_id, unsigned *frames, unsigned *keyframes);
+// ---- a watched Go Live (src/stream.c, stream_watch.h) ----------------------------------------
+// It has its own voice server: its own socket, transport key, nonce counter, SSRCs and DAVE group.
+// stream.c runs that connection; its packets come here and take the cameras' path (video_rtp, DAVE,
+// the decoder, a ring, GET /api/video_frame) as the user "0<streamer>" (sw_screen_user), so a camera
+// and a Go Live of one person are two pictures. SSRCs of the two servers may be equal: inside, the
+// stream's have their top bit flipped. Its sound (Opus) is mixed into the call.
+// fd: the connected UDP socket, stream.c's to close after vau_stream_detach.
+void vau_stream_attach(int fd, const uint8_t key[32], uint32_t self_ssrc, const char *streamer);
+void vau_stream_detach(void);
+// The stream's DAVE state: version 0 is a plain stream, opened as it is; otherwise the streamer's
+// current ratchet, one handle for video and one for audio (NULL: no key yet). The caller destroys them.
+void vau_stream_dave(int version, DAVEKeyRatchetHandle video, DAVEKeyRatchetHandle audio);
+// Op 12 on the stream's voice server.
+void vau_stream_map(const voice_video_user *u);
+// One datagram from the stream's server. Dropped while video is off (video_mode, app focus).
+void vau_stream_packet(const uint8_t *pkt, size_t n);
+// Called with the streamer's id for every full-view frame request of a "0<streamer>" id.
+void vau_stream_on_view(void (*fn)(const char *streamer));
+// What GET /api/voice says about it (voice.c): whose, the state, the last error, DAVE version (-1 unknown).
+typedef struct {
+    char user[24], state[12], error[96];
+    int dave_version;
+    unsigned packets, audio;
+} vau_stream_info;
+void vau_stream_note(const char *user, const char *state, const char *error);
+void vau_stream_get(vau_stream_info *out);
+
 // Seals a plain RTCP packet with the call's key and shared counter and sends it. 0 on success.
 int vau_video_send_rtcp(const uint8_t *plain, size_t len);
 

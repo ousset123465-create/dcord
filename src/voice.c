@@ -558,6 +558,8 @@ char *voice_state_json(void)
 {
     char ids[8][VAU_ID];
     int ns = vau_speaking(ids, 8); // before our lock: the engine reports UMM only with its mutex released
+    vau_stream_info sw;
+    vau_stream_get(&sw);
     pthread_mutex_lock(&lock);
     join_timeout_locked();
     cJSON *o = cJSON_CreateObject();
@@ -579,6 +581,14 @@ char *voice_state_json(void)
     cJSON_AddBoolToObject(o, "video_receive", video_negotiated);
     cJSON_AddNumberToObject(o, "video_mode", vmode_clamp(prefs_get("video_mode")));
     cJSON_AddStringToObject(o, "video_codec", video_codec);
+    // The Go Live being watched (stream_watch.h): why a viewer still waits, in one place.
+    cJSON *w = cJSON_AddObjectToObject(o, "stream_watch");
+    cJSON_AddStringToObject(w, "user_id", sw.user);
+    cJSON_AddStringToObject(w, "state", sw.state);
+    cJSON_AddStringToObject(w, "error", sw.error);
+    cJSON_AddNumberToObject(w, "dave_version", sw.dave_version);
+    cJSON_AddNumberToObject(w, "packets", sw.packets);
+    cJSON_AddNumberToObject(w, "audio_frames", sw.audio);
     cJSON *video = cJSON_AddArrayToObject(o, "video");
     for (int i = 0; i < n_vpeers; i++) {
         const video_peer *p = &vpeers[i];
@@ -1215,7 +1225,7 @@ static int on_text(vthread *t, const char *json)
 // Op 15 MEDIA_SINK_WANTS follows video_mode and each decoded user's tier (video_policy.h), re-sent
 // when either changes (checked every 250 ms). Off: {"any":0}, every stream stopped. Otherwise each
 // user with a camera is asked at their tier's quality (users not decoded yet: T0 while a decoder
-// slot is free, 0 beyond VDEC_MAX_DECODERS: the bandwidth cap), anyone not listed at T0.
+// slot is free, 0 beyond VDEC_CAMERAS: the bandwidth cap), anyone not listed at T0.
 static int video_wants_tick(vthread *t, int64_t now)
 {
     if (!t->video || now - t->wants_at < 250)
@@ -1242,7 +1252,7 @@ static int video_wants_tick(vthread *t, int64_t now)
         vau_video_quality q;
         for (int i = 0; i < n_vpeers; i++)
             decoding += vpeers[i].has_op12 && vau_video_get_quality(vpeers[i].u.user_id, &q);
-        int free_slots = VDEC_MAX_DECODERS - decoding;
+        int free_slots = VDEC_CAMERAS - decoding;
         for (int i = 0; i < n_vpeers && n < WANTS_MAX; i++) {
             const voice_video_user *u = &vpeers[i].u;
             if (!vpeers[i].has_op12 || !voice_video_user_on(u))

@@ -37,6 +37,7 @@
 #include "video_decode.h"
 #include "video_policy.h"
 #include "video_frame.h"
+#include "stream_watch.h"
 #include <stdatomic.h>
 #include "voice.h"
 
@@ -1289,7 +1290,9 @@ static peer *identify(uint32_t ssrc, const uint8_t *pkt, size_t n, uint8_t *opus
 #define VQ_PKT 1500
 #define VQ_BATCH 64
 #define VMAP_MAX 64          // video/RTX SSRCs we know a user for
-#define VRX_MAX 4            // streams reassembled at once (each ~0.7 MB of reorder slots)
+#define VRX_CALL 4           // streams of the call reassembled at once (each ~0.7 MB of reorder slots)
+#define VRX_MAX (VRX_CALL + 1) // and the watched Go Live's, the last entry
+#define STREAM_SSRC 0x80000000u // flipped in the Go Live server's SSRCs: both servers number their own
 #define VIDEO_PER_TICK 2048  // video datagrams rx() moves per 20 ms tick, outside the audio 64
 
 
@@ -1309,8 +1312,27 @@ typedef struct {
 } vmap_entry;
 typedef struct {
     uint16_t len;
+    uint8_t stream; // from the watched Go Live's server, not the call's
     uint8_t b[VQ_PKT];
 } vq_pkt;
+
+// The watched Go Live (voice_video.h). mu, except key_vq and gen (vq_mu, for the video thread).
+static struct {
+    int on, fd;
+    uint8_t key[32];
+    uint32_t counter, self_ssrc, audio_ssrc;
+    char streamer[VAU_ID], user[VAU_ID]; // user: "0<streamer>", the id its pictures go by
+    int dave_version;                    // -1 not known yet: nothing is opened
+    DAVEDecryptorHandle vdave, adave;
+    int vkeyed, akeyed, plain_logged;
+    OpusDecoder *dec;
+    vau_fifo fifo;
+    unsigned packets, audio;
+    char state[12], error[96];           // vau_stream_note
+} vst = {.fd = -1, .dave_version = -1};
+static uint8_t vst_key_vq[32];
+static unsigned vst_gen;
+static void (*_Atomic stream_view_hook)(const char *);
 
 // vq_mu guards the queue, the map, the key copy and the generation. Order: mu, then vq_mu;
 // the video thread never takes mu while holding vq_mu.
@@ -1375,6 +1397,7 @@ static int video_take(const uint8_t *pkt, size_t n)
         } else {
             vq_pkt *q = &vq[(vq_head + vq_count) % VQ_SLOTS];
             q->len = (uint16_t)n;
+            q->stream = 0;
             memcpy(q->b, pkt, n);
             vq_count++;
             st_vq_in++;
@@ -1388,6 +1411,7 @@ static int video_take(const uint8_t *pkt, size_t n)
 typedef struct {
     vrtp_rx rx;
     int used;
+    int stream; // the watched Go Live's, not a camera in the call
     int64_t used_ms;
     unsigned bytes;
     vau_video_rx dv;  // DAVE decrypt and the first-keyframe gate
@@ -1576,7 +1600,7 @@ typedef struct {
     int role; // VROLE_THUMB / VROLE_FULL when the ladder last looked
     vq_ladder ladder;
 } vdec_slot;
-static vdec_slot vslots[VDEC_MAX_DECODERS];
+static vdec_slot vslots[VDEC_SLOTS];
 
 // ---- video_mode, the app's views, the ladder (voice_video.h) ---------------------------------
 static _Atomic unsigned video_quality_gen;         // op 15 must follow
@@ -1674,6 +1698,9 @@ void vau_video_note_view(const char *user_id, int role, unsigned consumed, unsig
     vviews[slot].consumed = consumed;
     vviews[slot].stale = stale;
     pthread_mutex_unlock(&vq_mu);
+    void (*hook)(const char *) = atomic_load(&stream_view_hook);
+    if (hook && role == VROLE_FULL && sw_screen_user(user_id))
+        hook(sw_screen_user(user_id)); // the viewer is up: this is the subscription (stream_watch.h)
 }
 
 // vq_mu held.
@@ -1689,7 +1716,7 @@ int vau_video_get_quality(const char *user_id, vau_video_quality *q)
 {
     int found = 0;
     pthread_mutex_lock(&vq_mu);
-    for (int i = 0; user_id && i < VDEC_MAX_DECODERS && !found; i++) {
+    for (int i = 0; user_id && i < VDEC_SLOTS && !found; i++) {
         const vdec_slot *v = &vslots[i];
         if (!v->used || !v->ladder_on || strcmp(v->user, user_id))
             continue;
@@ -1817,17 +1844,19 @@ static void video_decoder_release(video_stream *s, const char *why)
 // A decoder for this stream. NULL, or a static reason it was refused.
 static const char *video_decoder_acquire(video_stream *s, const char *who, int threads)
 {
-    int used[VDEC_MAX_DECODERS];
-    const char *users[VDEC_MAX_DECODERS];
+    int used[VDEC_SLOTS];
+    const char *users[VDEC_SLOTS];
     pthread_mutex_lock(&vq_mu);
-    for (int i = 0; i < VDEC_MAX_DECODERS; i++)
+    for (int i = 0; i < VDEC_SLOTS; i++)
         used[i] = vslots[i].used, users[i] = vslots[i].user;
-    const int slot = vslot_choose(used, users, VDEC_MAX_DECODERS, who); // video_policy.h (tested)
+    // Cameras share the first VDEC_CAMERAS rings; the last is kept for the Go Live being watched.
+    const int slot = s->stream ? (used[VDEC_SLOTS - 1] ? -1 : VDEC_SLOTS - 1)
+                               : vslot_choose(used, users, VDEC_CAMERAS, who); // video_policy.h (tested)
     pthread_mutex_unlock(&vq_mu);
     if (slot == -2)
         return "this user has a decoder already (another layer)";
     if (slot < 0)
-        return "every decoder is in use (VDEC_MAX_DECODERS)";
+        return "every decoder is in use";
     vdec *d = vdec_open(threads);
     if (!d)
         return vdec_available() ? "decoder open failed" : "no H.264 decoder in this build";
@@ -2027,7 +2056,21 @@ static void video_frame(void *user, const vrtp_frame *f)
     // mu is held through the decrypt because peer_free may destroy the decryptor (<0.5 ms for a
     // 300 KB keyframe on the host, far under the engine's 20 ms tick).
     pthread_mutex_lock(&mu);
-    if (video_on && attached) { // video_receive negotiated for this connection: else dormant
+    if (s->stream) {
+        if (vst.on && vst.dave_version >= 0) {
+            tried = 1;
+            if (vst.dave_version > 0 && !vst.vkeyed)
+                vau_video_rx_fail(&s->dv, "no key");
+            else
+                verdict = vau_video_open_unit(&s->dv, vst.dave_version > 0 ? vst.vdave : NULL, f->data, f->len,
+                                              f->keyframe, &video_plain, &video_plain_cap, &out, &out_len);
+            if (verdict == VAU_VIDEO_DELIVER && !vst.plain_logged) {
+                vst.plain_logged = 1;
+                LOG("stream watch: first unit opened, the screen share is %s", vst.dave_version > 0
+                        ? "DAVE end-to-end encrypted" : "NOT DAVE encrypted (transport encryption only)");
+            }
+        }
+    } else if (video_on && attached) { // video_receive negotiated for this connection: else dormant
         tried = 1;
         if (dave_version <= 0) {
             verdict = vau_video_open_unit(&s->dv, NULL, f->data, f->len, f->keyframe, &video_plain,
@@ -2056,10 +2099,10 @@ static void video_frame(void *user, const vrtp_frame *f)
         s->rx.want_pli = 1; // a fresh keyframe resynchronises (rate-limited by vrtp_take_keyframe_request)
 }
 
-static video_stream *video_stream_for(video_stream *vs, uint32_t ssrc, int64_t now)
+static video_stream *video_stream_for(video_stream *vs, uint32_t ssrc, int stream, int64_t now)
 {
     video_stream *free_one = NULL, *oldest = NULL;
-    for (int i = 0; i < VRX_MAX; i++) {
+    for (int i = stream ? VRX_CALL : 0; i < (stream ? VRX_MAX : VRX_CALL); i++) {
         if (vs[i].used && vs[i].rx.ssrc == ssrc) {
             vs[i].used_ms = now;
             return &vs[i];
@@ -2078,10 +2121,29 @@ static video_stream *video_stream_for(video_stream *vs, uint32_t ssrc, int64_t n
     if (vrtp_init(&s->rx, ssrc, video_frame, s) != 0)
         return NULL;
     s->used = 1;
+    s->stream = stream;
     s->used_ms = now;
     s->orient = -1;
     LOG("video rx: reassembling ssrc %u", ssrc);
     return s;
+}
+
+// A keyframe request to the Go Live's server, sealed with its key and its one nonce counter.
+static int stream_send_pli(uint32_t ssrc)
+{
+    uint8_t pli[12], out[12 + 20];
+    int r = -1;
+    pthread_mutex_lock(&mu);
+    if (vst.on && vst.fd >= 0) {
+        const size_t n = vrtp_build_pli(pli, vst.self_ssrc, ssrc ^ STREAM_SSRC);
+        const size_t m = voice_gcm_seal_rtcp(vst.key, vst.counter, pli, n, out, sizeof out);
+        if (m) {
+            vst.counter++;
+            r = send(vst.fd, out, m, MSG_DONTWAIT) == (ssize_t)m ? 0 : -1;
+        }
+    }
+    pthread_mutex_unlock(&mu);
+    return r;
 }
 
 static void *video_main(void *arg)
@@ -2091,7 +2153,7 @@ static void *video_main(void *arg)
     static uint8_t plain[VQ_PKT];
     static video_stream vs[VRX_MAX];
     static uint32_t seen[32]; // (ssrc, pt) pairs already logged, Phase 0 evidence
-    unsigned gen = 0, n_seen = 0;
+    unsigned gen = 0, stream_gen = 0, n_seen = 0;
     unsigned st_open_fail = 0, st_bad = 0, st_other_pt = 0, st_unmapped_rtx = 0, st_pli = 0, st_pli_fail = 0;
     int64_t st_at = now_ms();
     for (;;) {
@@ -2109,18 +2171,28 @@ static void *video_main(void *arg)
             batch[i] = vq[(vq_head + i) % VQ_SLOTS];
         vq_head = (vq_head + n) % VQ_SLOTS;
         vq_count -= n;
-        uint8_t k[32];
+        uint8_t k[32], ks[32];
         memcpy(k, vq_key, sizeof k);
+        memcpy(ks, vst_key_vq, sizeof ks);
+        const unsigned cur_stream_gen = vst_gen;
         const uint32_t self_ssrc = vq_self_ssrc;
         const unsigned cur_gen = vq_gen;
         pthread_mutex_unlock(&vq_mu);
+        if (cur_stream_gen != stream_gen) { // another Go Live (or none)
+            stream_gen = cur_stream_gen;
+            if (vs[VRX_CALL].used) {
+                video_decoder_release(&vs[VRX_CALL], "the watched stream closed");
+                vrtp_free(&vs[VRX_CALL].rx);
+            }
+            memset(&vs[VRX_CALL], 0, sizeof vs[VRX_CALL]);
+        }
         if (cur_gen != gen) { // another connection (or none): nothing of the last one is valid
-            for (int i = 0; i < VRX_MAX; i++)
+            for (int i = 0; i < VRX_CALL; i++)
                 if (vs[i].used) {
                     video_decoder_release(&vs[i], "the call ended");
                     vrtp_free(&vs[i].rx);
                 }
-            memset(vs, 0, sizeof vs);
+            memset(vs, 0, VRX_CALL * sizeof vs[0]); // the Go Live has a connection of its own
             n_seen = 0;
             gen = cur_gen;
             if (video_dump.active) {
@@ -2136,7 +2208,7 @@ static void *video_main(void *arg)
         }
         const int64_t now = now_ms();
         for (unsigned i = 0; i < n; i++) {
-            size_t m = voice_gcm_open(k, batch[i].b, batch[i].len, plain, sizeof plain);
+            size_t m = voice_gcm_open(batch[i].stream ? ks : k, batch[i].b, batch[i].len, plain, sizeof plain);
             vrtp_hdr h;
             if (!m) {
                 st_open_fail++;
@@ -2146,6 +2218,8 @@ static void *video_main(void *arg)
                 st_bad++;
                 continue;
             }
+            if (batch[i].stream)
+                h.ssrc ^= STREAM_SSRC;
             int is_rtx = h.pt == VRTP_PT_H264_RTX;
             uint32_t media = h.ssrc;
             pthread_mutex_lock(&vq_mu);
@@ -2175,7 +2249,7 @@ static void *video_main(void *arg)
                 st_other_pt++; // a codec we did not offer (AV1, VP8...): counted, not parsed
                 continue;
             }
-            video_stream *s = video_stream_for(vs, media, now);
+            video_stream *s = video_stream_for(vs, media, batch[i].stream, now);
             if (s && h.ext_len && s->ext_logged < 2 && (h.orient >= 0 || !s->ext_logged)) {
                 // Once for the first extensions seen, once more for the first orientation.
                 char ext[160];
@@ -2193,8 +2267,8 @@ static void *video_main(void *arg)
             vrtp_poll(&vs[i].rx, now);
             if (vrtp_take_keyframe_request(&vs[i].rx, now)) {
                 uint8_t pli[12];
-                size_t pn = vrtp_build_pli(pli, self_ssrc, vs[i].rx.ssrc);
-                if (vau_video_send_rtcp(pli, pn) == 0)
+                size_t pn = vs[i].stream ? 0 : vrtp_build_pli(pli, self_ssrc, vs[i].rx.ssrc);
+                if ((vs[i].stream ? stream_send_pli(vs[i].rx.ssrc) : vau_video_send_rtcp(pli, pn)) == 0)
                     st_pli++;
                 else
                     st_pli_fail++;
@@ -2274,7 +2348,7 @@ static void *video_main(void *arg)
 
 static void video_start(void)
 {
-    for (int i = 0; i < VDEC_MAX_DECODERS; i++)
+    for (int i = 0; i < VDEC_SLOTS; i++)
         vdec_ring_init(&vslots[i].ring);
     vq = calloc(VQ_SLOTS, sizeof *vq);
     if (!vq) {
@@ -2299,7 +2373,9 @@ static void video_reset_locked(void)
     pthread_mutex_lock(&vq_mu);
     vq_gen++;
     vq_count = 0;
-    memset(vmap, 0, sizeof vmap);
+    for (int i = 0; i < VMAP_MAX; i++) // the watched Go Live's own connection keeps its SSRCs
+        if (strcmp(vmap[i].user, vst.user) != 0 || !vst.user[0])
+            memset(&vmap[i], 0, sizeof vmap[i]);
     memcpy(vq_key, key, sizeof vq_key);
     vq_self_ssrc = my_ssrc;
     pthread_mutex_unlock(&vq_mu);
@@ -2404,7 +2480,7 @@ int vau_video_user_counters(const char *user_id, vau_video_counters *c)
             if (vmap[i].decode_error[0])
                 snprintf(c->decode_error, sizeof c->decode_error, "%s", vmap[i].decode_error);
         }
-    for (int i = 0; user_id && i < VDEC_MAX_DECODERS; i++)
+    for (int i = 0; user_id && i < VDEC_SLOTS; i++)
         c->decoding |= vslots[i].used && strcmp(vslots[i].user, user_id) == 0;
     pthread_mutex_unlock(&vq_mu);
     c->decode_us_avg = timed ? (unsigned)(total_us / timed) : 0;
@@ -2417,7 +2493,7 @@ int vau_video_latest_frame(const char *user_id, uint64_t after_seq, uint8_t *nv1
     int slot = -1;
     uint32_t ssrc = 0;
     pthread_mutex_lock(&vq_mu);
-    for (int i = 0; user_id && i < VDEC_MAX_DECODERS && slot < 0; i++)
+    for (int i = 0; user_id && i < VDEC_SLOTS && slot < 0; i++)
         if (vslots[i].used && strcmp(vslots[i].user, user_id) == 0)
             slot = i, ssrc = vslots[i].ssrc;
     pthread_mutex_unlock(&vq_mu);
@@ -2425,6 +2501,191 @@ int vau_video_latest_frame(const char *user_id, uint64_t after_seq, uint8_t *nv1
         return 0;
     // The ring outlives any owner; the tag check refuses it if another stream took the slot since.
     return vdec_ring_read(&vslots[slot].ring, ssrc, after_seq, nv12, cap, info);
+}
+
+// ---- a watched Go Live (voice_video.h) ---------------------------------------------------------
+
+static void stream_free_locked(void) // mu held
+{
+    if (vst.vdave)
+        daveDecryptorDestroy(vst.vdave);
+    if (vst.adave)
+        daveDecryptorDestroy(vst.adave);
+    if (vst.dec)
+        opus_decoder_destroy(vst.dec);
+    vst.vdave = vst.adave = NULL;
+    vst.dec = NULL;
+    vst.on = vst.vkeyed = vst.akeyed = vst.plain_logged = 0;
+    vst.fd = -1;
+    vst.dave_version = -1;
+    vst.audio_ssrc = 0;
+    memset(&vst.fifo, 0, sizeof vst.fifo);
+}
+
+void vau_stream_attach(int fd, const uint8_t k[32], uint32_t self_ssrc, const char *streamer)
+{
+    pthread_once(&video_once, video_start);
+    vau_stream_detach();
+    pthread_mutex_lock(&mu);
+    vst.fd = fd;
+    memcpy(vst.key, k, sizeof vst.key);
+    vst.counter = 0;
+    vst.self_ssrc = self_ssrc;
+    vst.packets = vst.audio = 0;
+    snprintf(vst.streamer, sizeof vst.streamer, "%s", streamer);
+    snprintf(vst.user, sizeof vst.user, "%c%.30s", SW_PREFIX, streamer);
+    pthread_mutex_lock(&vq_mu);
+    memcpy(vst_key_vq, k, sizeof vst_key_vq);
+    pthread_mutex_unlock(&vq_mu);
+    vst.on = video_thread_ok;
+    pthread_mutex_unlock(&mu);
+}
+
+void vau_stream_detach(void)
+{
+    char user[VAU_ID];
+    pthread_mutex_lock(&mu);
+    snprintf(user, sizeof user, "%s", vst.user);
+    stream_free_locked();
+    vst.user[0] = 0;
+    pthread_mutex_unlock(&mu);
+    if (user[0])
+        vau_video_forget(user);
+    pthread_mutex_lock(&vq_mu);
+    vst_gen++; // the video thread frees its reassembly and decoder
+    pthread_mutex_unlock(&vq_mu);
+}
+
+void vau_stream_dave(int version, DAVEKeyRatchetHandle video, DAVEKeyRatchetHandle audio)
+{
+    pthread_mutex_lock(&mu);
+    if (vst.on) {
+        if (vst.dave_version != version)
+            LOG("stream watch: DAVE version %d%s", version, version > 0 ? "" : " (the stream is not end-to-end encrypted)");
+        vst.dave_version = version;
+        if (!vst.vdave && version > 0)
+            vst.vdave = daveDecryptorCreate();
+        if (!vst.adave && version > 0)
+            vst.adave = daveDecryptorCreate();
+        if (video && vst.vdave) {
+            daveDecryptorTransitionToKeyRatchet(vst.vdave, video);
+            vst.vkeyed = 1;
+        }
+        if (audio && vst.adave) {
+            daveDecryptorTransitionToKeyRatchet(vst.adave, audio);
+            vst.akeyed = 1;
+        }
+    }
+    pthread_mutex_unlock(&mu);
+}
+
+void vau_stream_map(const voice_video_user *u)
+{
+    voice_video_user m = *u;
+    pthread_mutex_lock(&mu);
+    const int ours = vst.on && !strcmp(u->user_id, vst.streamer);
+    if (ours) {
+        vst.audio_ssrc = u->audio_ssrc;
+        snprintf(m.user_id, sizeof m.user_id, "%.31s", vst.user);
+    }
+    pthread_mutex_unlock(&mu);
+    if (!ours)
+        return; // another viewer's "no video"
+    if (m.video_ssrc)
+        m.video_ssrc ^= STREAM_SSRC;
+    if (m.rtx_ssrc)
+        m.rtx_ssrc ^= STREAM_SSRC;
+    for (int i = 0; i < m.n_streams; i++) {
+        m.streams[i].ssrc ^= STREAM_SSRC;
+        if (m.streams[i].rtx_ssrc)
+            m.streams[i].rtx_ssrc ^= STREAM_SSRC;
+    }
+    vau_video_map(&m);
+}
+
+void vau_stream_packet(const uint8_t *pkt, size_t n)
+{
+    if (n < 12 || n > VQ_PKT || (pkt[0] >> 6) != 2 || (pkt[1] >= 200 && pkt[1] <= 206) || video_off_now())
+        return;
+    const unsigned pt = pkt[1] & 0x7f;
+    if (pt == VAU_RTP_PT) { // the shared game's or app's sound
+        uint8_t opus[VAU_MAX_PKT];
+        int16_t pcm[2 * VAU_FRAME];
+        const uint32_t ssrc = (uint32_t)pkt[8] << 24 | (uint32_t)pkt[9] << 16 | (uint32_t)pkt[10] << 8 | pkt[11];
+        pthread_mutex_lock(&mu);
+        if (vst.on && !deaf && ssrc == vst.audio_ssrc && vst.dave_version >= 0 && (!vst.dave_version || vst.akeyed)) {
+            const size_t m = vau_open_packet(vst.dave_version > 0 ? vst.adave : NULL, vst.key, pkt, n, opus, sizeof opus, NULL);
+            if (m && !vst.dec)
+                vst.dec = vau_decoder_new();
+            if (m && vst.dec) {
+                // Discord's clients send 20 ms; this console's own Go Live sends 10 ms frames.
+                static int16_t part[2 * VAU_FRAME];
+                static int have;
+                const int got = opus_decode(vst.dec, opus, (opus_int32)m, pcm, VAU_FRAME, 0);
+                if (got == VAU_FRAME) {
+                    vau_fifo_push(&vst.fifo, pcm);
+                    have = 0;
+                    vst.audio++;
+                } else if (got > 0) {
+                    for (int i = 0; i < got; i++) {
+                        part[2 * have] = pcm[2 * i];
+                        part[2 * have + 1] = pcm[2 * i + 1];
+                        if (++have == VAU_FRAME) {
+                            vau_fifo_push(&vst.fifo, part);
+                            have = 0;
+                            vst.audio++;
+                        }
+                    }
+                }
+            }
+        }
+        pthread_mutex_unlock(&mu);
+        return;
+    }
+    pthread_mutex_lock(&mu);
+    const int on = vst.on;
+    vst.packets += on != 0;
+    pthread_mutex_unlock(&mu);
+    pthread_mutex_lock(&vq_mu);
+    if (on && vq) {
+        if (vq_count == VQ_SLOTS) {
+            st_vq_full++;
+        } else {
+            vq_pkt *q = &vq[(vq_head + vq_count) % VQ_SLOTS];
+            q->len = (uint16_t)n;
+            q->stream = 1;
+            memcpy(q->b, pkt, n);
+            vq_count++;
+            st_vq_in++;
+            pthread_cond_signal(&vq_cv);
+        }
+    }
+    pthread_mutex_unlock(&vq_mu);
+}
+
+void vau_stream_on_view(void (*fn)(const char *)) { atomic_store(&stream_view_hook, fn); }
+
+void vau_stream_note(const char *user, const char *state, const char *error)
+{
+    pthread_mutex_lock(&mu);
+    if (user)
+        snprintf(vst.streamer, sizeof vst.streamer, "%s", user);
+    snprintf(vst.state, sizeof vst.state, "%s", state);
+    snprintf(vst.error, sizeof vst.error, "%s", error ? error : "");
+    pthread_mutex_unlock(&mu);
+}
+
+void vau_stream_get(vau_stream_info *o)
+{
+    memset(o, 0, sizeof *o);
+    pthread_mutex_lock(&mu);
+    snprintf(o->user, sizeof o->user, "%.23s", vst.streamer);
+    snprintf(o->state, sizeof o->state, "%s", vst.state[0] ? vst.state : "idle");
+    snprintf(o->error, sizeof o->error, "%s", vst.error);
+    o->dave_version = vst.dave_version;
+    o->packets = vst.packets;
+    o->audio = vst.audio;
+    pthread_mutex_unlock(&mu);
 }
 
 int vau_video_send_rtcp(const uint8_t *plain_rtcp, size_t len)
@@ -2523,6 +2784,13 @@ static void play(void)
                 any = 1;
             }
         }
+    if (vst.on && vau_fifo_pop(&vst.fifo, f)) { // the watched Go Live's sound, at the streamer's volume
+        const int gain = ua_gain_q8(vst.streamer);
+        if (gain > 0) {
+            ua_mix_add(acc, f, 2 * VAU_FRAME, gain);
+            any = 1;
+        }
+    }
     const int volume = prefs_get("call_volume"); // 5 = as received
     if (any && volume != 5)
         for (int i = 0; i < 2 * VAU_FRAME; i++)

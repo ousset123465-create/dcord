@@ -176,6 +176,13 @@ class VideoViewer
     unsigned frames_ = 0, stale_ = 0;
 };
 
+// What Watch stream asks the core for: someone's Go Live is their id with a 0 in front (it comes
+// from its own voice server, src/stream_watch.h), their camera is the id itself.
+inline std::string watch_feed(const std::string &user, bool go_live)
+{
+    return go_live && !user.empty() ? "0" + user : user;
+}
+
 // The viewer's words for a state ("" while playing or idle).
 inline const char *video_state_text(VideoViewer::State s)
 {

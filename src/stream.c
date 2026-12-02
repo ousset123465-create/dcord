@@ -8,10 +8,16 @@
 //     then the transport seal with one nonce counter for both.
 // Everything in conn that both halves touch is guarded by mlock.
 // ponytail: no resume; a dropped stream connection ends the broadcast with an error.
+//
+// The other direction, watching someone's Go Live, uses the same connection code with conn.watch
+// set: the same identify, UDP setup and DAVE group, but nothing is sent except heartbeats and
+// keyframe requests; a thread hands the received datagrams to the video engine (voice_video.h
+// vau_stream_*). stream_watch.h decides when.
 #include "stream.h"
 #include "json_num.h"
 
 #include <arpa/inet.h>
+#include <errno.h>
 #include <netinet/in.h>
 #include <pthread.h>
 #include <stdint.h>
@@ -27,9 +33,12 @@
 #include "broadcast.h"
 #include "capture_proto.h"
 #include "log.h"
+#include "stream_watch.h"
 #include "tls.h"
+#include "video_policy.h"
 #include "voice.h"
 #include "voice_proto.h"
+#include "voice_video.h"
 #include "ws.h"
 
 #define IDS 32
@@ -43,7 +52,13 @@
 #define VIDEO_EXT 0
 
 typedef struct {
-    unsigned gen; // the stream_start it serves (see gen below)
+    unsigned gen; // the stream_start it serves (see gen below), or the watch (watch_gen)
+    int watch;    // receiving `streamer`'s Go Live, not sending ours
+    char streamer[IDS];
+    voice_video_user seen; // the streamer's op 12, which may come before the session (op 4)
+    pthread_t rx;
+    int rx_started;
+    _Atomic int rx_stop;
     char endpoint[256], token[256], server_id[IDS], user_id[IDS], session_id[64];
     ws_conn ws;
     int udp;
@@ -92,11 +107,19 @@ static int created;
 static unsigned gen;
 static char guild[IDS], channel[IDS], self[IDS], session[64], key_[160];
 static char rtc_server[IDS], endpoint[256], token[256];
-static cJSON *gw_queue[4];
+static cJSON *gw_queue[12];
 static int gw_count;
 static conn *media; // the live connection, for the frame senders (mlock)
 static uint8_t sps_pps[512];
 static size_t sps_pps_len; // the latest parameter sets (mlock)
+
+// Watching (lock). Every connection asked for is a generation; an older one makes way.
+static stream_watch sw;
+static unsigned watch_gen;
+static int watch_open;         // the generation watch_gen wants its connection
+static int watch_running;      // a watch connection's thread lives
+static int watch_ticking;      // watch_main runs (only while someone looks, or something is open)
+static char watch_session[64], watch_self[IDS];
 
 static int64_t mono_ms(void)
 {
@@ -152,7 +175,7 @@ static void gw_push(int op, cJSON *d)
     cJSON *m = cJSON_CreateObject();
     cJSON_AddNumberToObject(m, "op", op);
     cJSON_AddItemToObject(m, "d", d);
-    if (gw_count < 4)
+    if (gw_count < (int)(sizeof gw_queue / sizeof *gw_queue))
         gw_queue[gw_count++] = m;
     else {
         LOG("stream: gateway queue full, dropped op %d", op);
@@ -496,9 +519,12 @@ static void on_audio(const uint8_t *opus, size_t n)
 
 static const bc_sink sink = {.video = on_video, .audio = on_audio};
 
+static void watch_viewed(const char *streamer);
+
 void stream_init(void)
 {
     bc_set_sink(&sink);
+    vau_stream_on_view(watch_viewed);
 }
 
 // ---- the stream connection ------------------------------------------------------
@@ -605,7 +631,7 @@ static int select_protocol(conn *c, const char *address, uint16_t port)
     cJSON_AddNumberToObject(v, "priority", 1000);
     cJSON_AddNumberToObject(v, "payload_type", PT_H264);
     cJSON_AddNumberToObject(v, "rtx_payload_type", PT_H264_RTX);
-    cJSON_AddTrueToObject(v, "encode");
+    cJSON_AddBoolToObject(v, "encode", !c->watch);
     cJSON_AddTrueToObject(v, "decode");
     cJSON_AddItemToArray(codecs, v);
     return send_text(c, m);
@@ -623,6 +649,10 @@ static int udp_open(conn *c, const char *ip, int port)
     setsockopt(fd, SOL_SOCKET, SO_RCVTIMEO, &tv, sizeof tv);
     int buf = 1 << 20; // a keyframe goes out as one burst of packets
     setsockopt(fd, SOL_SOCKET, SO_SNDBUF, &buf, sizeof buf);
+    if (c->watch) { // and comes in as one
+        buf = 2 << 20;
+        setsockopt(fd, SOL_SOCKET, SO_RCVBUF, &buf, sizeof buf);
+    }
     if (connect(fd, (struct sockaddr *)&a, sizeof a) != 0) {
         close(fd);
         return -1;
@@ -652,8 +682,13 @@ static int fatal(conn *c, const char *msg)
 }
 
 // mlock held. Media may flow once the transport key is in and, with DAVE, our key is.
+static void update_watch(conn *c);
 static void update_media(conn *c)
 {
+    if (c->watch) {
+        update_watch(c);
+        return;
+    }
     int ok = c->healthy;
     if (ok && c->dave_version > 0) {
         DAVEKeyRatchetHandle r = c->dave_ready ? daveSessionGetKeyRatchet(c->dave, c->user_id) : NULL;
@@ -671,6 +706,23 @@ static void update_media(conn *c)
         c->need_idr = 1;
     }
     c->media_ok = ok;
+}
+
+// mlock held. The streamer's key for this epoch, one ratchet for the video and one for the sound.
+static void update_watch(conn *c)
+{
+    if (!c->healthy)
+        return;
+    const int keys = c->dave_version > 0 && c->dave && c->dave_ready;
+    DAVEKeyRatchetHandle v = keys ? daveSessionGetKeyRatchet(c->dave, c->streamer) : NULL;
+    DAVEKeyRatchetHandle a = keys ? daveSessionGetKeyRatchet(c->dave, c->streamer) : NULL;
+    if (keys && !v)
+        LOG("stream watch: the DAVE group has no key for %s yet", c->streamer);
+    vau_stream_dave(c->dave_version, v, a); // the engine's mutex is taken inside, never the other way round
+    if (v)
+        daveKeyRatchetDestroy(v);
+    if (a)
+        daveKeyRatchetDestroy(a);
 }
 
 static void dave_failed(const char *source, const char *reason, void *user)
@@ -718,7 +770,7 @@ static int on_ready(conn *c, cJSON *d)
     cJSON *m;
     cJSON_ArrayForEach(m, cJSON_GetObjectItem(d, "modes"))
         gcm |= cJSON_IsString(m) && strcmp(m->valuestring, VOICE_MODE_GCM) == 0;
-    if (!gcm || !c->video_ssrc)
+    if (!gcm || (!c->watch && !c->video_ssrc))
         return fatal(c, "Discord's stream server offered no setup this build supports.");
     LOG("stream: ready, audio ssrc %u, video ssrc %u, rtx %u", c->audio_ssrc, c->video_ssrc, c->rtx_ssrc);
     const char *ip = str(d, "ip");
@@ -731,8 +783,64 @@ static int on_ready(conn *c, cJSON *d)
     return select_protocol(c, address, port) == 0 ? 0 : -1;
 }
 
+// The watched stream's datagrams, until rx_stop. A keepalive every 5 s holds the NAT mapping open.
+static void *watch_rx(void *arg)
+{
+    conn *c = arg;
+    uint8_t pkt[1500];
+    uint32_t ka = 0;
+    int64_t next_ka = 0;
+    while (!c->rx_stop) {
+        const int64_t now = mono_ms();
+        if (now >= next_ka) {
+            const uint8_t k[8] = {(uint8_t)ka, (uint8_t)(ka >> 8), (uint8_t)(ka >> 16), (uint8_t)(ka >> 24)};
+            (void)send(c->udp, k, sizeof k, MSG_DONTWAIT);
+            ka++;
+            next_ka = now + 5000;
+        }
+        const ssize_t n = recv(c->udp, pkt, sizeof pkt, 0); // SO_RCVTIMEO: 200 ms here
+        if (n > 0)
+            vau_stream_packet(pkt, (size_t)n);
+        else if (n < 0 && errno != EAGAIN && errno != EWOULDBLOCK && errno != EINTR)
+            usleep(50000); // the socket reports an error: the websocket's end decides
+    }
+    return NULL;
+}
+
+// Op 15: everything this server has is the one stream we came for, at full quality.
+static int watch_session_up(conn *c, cJSON *d)
+{
+    cJSON *k = cJSON_GetObjectItem(d, "secret_key");
+    if (cJSON_GetArraySize(k) != 32)
+        return fatal(c, "Discord's stream server sent a bad key.");
+    const char *video = str(d, "video_codec");
+    pthread_mutex_lock(&mlock);
+    for (int i = 0; i < 32; i++)
+        c->key[i] = (uint8_t)json_item_int(cJSON_GetArrayItem(k, i), 0);
+    vau_stream_attach(c->udp, c->key, c->audio_ssrc, c->streamer);
+    if (c->seen.user_id[0])
+        vau_stream_map(&c->seen);
+    dave_start(c, (int)num(d, "dave_protocol_version"));
+    c->healthy = 1;
+    update_watch(c);
+    pthread_mutex_unlock(&mlock);
+    LOG("stream watch: session up, video codec %s, DAVE version %d", video ? video : "-", c->dave_version);
+    if (video && strcmp(video, "H264") != 0)
+        LOG("stream watch: the server chose %s; this console decodes H.264 only", video);
+    struct timeval tv = {.tv_usec = 200000};
+    setsockopt(c->udp, SOL_SOCKET, SO_RCVTIMEO, &tv, sizeof tv);
+    c->rx_started = pthread_create(&c->rx, NULL, watch_rx, c) == 0;
+    if (!c->rx_started)
+        return fatal(c, "Could not start receiving the stream.");
+    if (send_plain(c, voice_json_sink_wants_any(100)) != 0)
+        return -1;
+    return send_key_package(c);
+}
+
 static int on_session(conn *c, cJSON *d)
 {
+    if (c->watch)
+        return watch_session_up(c, d);
     const char *video = str(d, "video_codec");
     if (!video || strcmp(video, "H264") != 0)
         return fatal(c, "Discord's stream server did not take H.264.");
@@ -801,7 +909,8 @@ static void dave_ready(conn *c)
     c->dave_ready = 1;
     update_media(c);
     pthread_mutex_unlock(&mlock);
-    bc_request_keyframe(); // a new viewer needs a picture to start from
+    if (!c->watch)
+        bc_request_keyframe(); // a new viewer needs a picture to start from
 }
 
 static void on_binary(conn *c, const uint8_t *msg, size_t len)
@@ -890,6 +999,17 @@ static int on_text(conn *c, const char *json)
     case 6:
         c->hb_acked = 1;
         break;
+    case 12: { // a user's video SSRCs: the streamer's are what we came for
+        voice_video_user u;
+        if (!c->watch || voice_op12_parse(d, &u) != 0)
+            break;
+        LOG("stream watch: op 12 user %s audio %u video %u rtx %u, %d streams", u.user_id, u.audio_ssrc, u.video_ssrc,
+            u.rtx_ssrc, u.n_streams);
+        if (strcmp(u.user_id, c->streamer) == 0)
+            c->seen = u;
+        vau_stream_map(&u); // nothing before the session is up: watch_session_up gives it again
+        break;
+    }
     case 11: {
         cJSON *u;
         cJSON_ArrayForEach(u, cJSON_GetObjectItem(d, "user_ids"))
@@ -949,7 +1069,7 @@ static int on_text(conn *c, const char *json)
 static int still_wanted(const conn *c)
 {
     pthread_mutex_lock(&lock);
-    int w = want && c->gen == gen;
+    int w = c->watch ? watch_open && c->gen == watch_gen : want && c->gen == gen;
     pthread_mutex_unlock(&lock);
     return w && voice_wanted();
 }
@@ -980,14 +1100,22 @@ static int serve(conn *c)
         }
         // A viewer who lost the picture asks (PLI/FIR); otherwise one every KEY_EVERY_MS for late
         // joiners. Each keyframe is several times a normal frame, so not every second any more.
-        const int asked = read_rtcp(c);
+        const int asked = c->watch ? 0 : read_rtcp(c); // watch_rx reads a watched stream's socket
         if (c->media_ok && (now >= next_key || (asked && now - last_asked >= 500))) {
             bc_request_keyframe();
             next_key = now + KEY_EVERY_MS;
             if (asked)
                 last_asked = now;
         }
-        if (now >= next_log) {
+        if (c->watch) {
+            if (now >= next_log) {
+                vau_stream_info i;
+                vau_stream_get(&i);
+                LOG("stream watch: %s, %u video packets, %u sound frames, DAVE %d ready %d, %d users", c->streamer,
+                    i.packets, i.audio, c->dave_version, c->dave_ready, c->n_users);
+                next_log = now + 5000;
+            }
+        } else if (now >= next_log) {
             pthread_mutex_lock(&mlock);
             LOG("stream: sent %u frames, %u audio, %u packets, %u dropped; media %d, DAVE %d ready %d, %d users; "
                 "video %llu kbit/s",
@@ -1039,6 +1167,7 @@ static int serve(conn *c)
 }
 
 static void connect_locked(void);
+static void watch_ended(conn *c, int code);
 
 static void *stream_main(void *arg)
 {
@@ -1055,6 +1184,10 @@ static void *stream_main(void *arg)
         ws_close(&c->ws, 1000);
     } else
         tls_close(&c->ws.tls);
+    if (c->watch) {
+        watch_ended(c, code);
+        return NULL;
+    }
     pthread_mutex_lock(&mlock);
     media = NULL;
     pthread_mutex_unlock(&mlock);
@@ -1120,6 +1253,151 @@ static void connect_locked(void)
         free(c);
 }
 
+// ---- watching (stream_watch.h) ----------------------------------------------------
+
+static void key_op(int code, const char *key) // lock held
+{
+    cJSON *d = cJSON_CreateObject();
+    cJSON_AddStringToObject(d, "stream_key", key);
+    gw_push(code, d);
+}
+
+static void watch_connect(void) // lock held
+{
+    if (watch_running || !watch_open)
+        return; // an older connection ends first (still_wanted): watch_ended comes back here
+    conn *c = calloc(1, sizeof *c);
+    if (!c)
+        return;
+    c->gen = watch_gen;
+    c->watch = 1;
+    c->udp = -1;
+    c->seq_ack = -1;
+    copy(c->endpoint, sizeof c->endpoint, sw.endpoint);
+    copy(c->token, sizeof c->token, sw.token);
+    copy(c->server_id, sizeof c->server_id, sw.rtc_server);
+    copy(c->user_id, sizeof c->user_id, watch_self);
+    copy(c->session_id, sizeof c->session_id, watch_session);
+    copy(c->streamer, sizeof c->streamer, sw.user);
+    pthread_attr_t attr;
+    pthread_attr_init(&attr);
+    pthread_attr_setdetachstate(&attr, PTHREAD_CREATE_DETACHED);
+    pthread_attr_setstacksize(&attr, 512 * 1024);
+    pthread_t th;
+    if (pthread_create(&th, &attr, stream_main, c) == 0)
+        watch_running = 1;
+    else
+        free(c);
+    pthread_attr_destroy(&attr);
+}
+
+static void watch_do(int todo) // lock held
+{
+    if (todo & (SW_DO_LEAVE | SW_DO_CLOSE)) {
+        watch_open = 0;
+        watch_gen++;
+    }
+    if (todo & SW_DO_LEAVE) {
+        LOG("stream watch: leaving %s (op 19)", sw.old_key);
+        key_op(19, sw.old_key);
+    }
+    if (todo & SW_DO_WATCH) {
+        LOG("stream watch: asking to watch %s (op 20)", sw.key);
+        key_op(20, sw.key);
+    }
+    if (todo & SW_DO_CONNECT) {
+        watch_open = 1;
+        watch_gen++;
+        watch_connect();
+    }
+}
+
+// The watch connection's thread, at its end: frees everything it had.
+static void watch_ended(conn *c, int code)
+{
+    if (c->rx_started) {
+        c->rx_stop = 1;
+        pthread_join(c->rx, NULL);
+    }
+    vau_stream_detach(); // before the socket closes: the engine sends keyframe requests on it
+    char why[200];
+    copy(why, sizeof why, code == -2 ? c->err : code == 4017 ? "Discord asked for end-to-end encryption the watch did not set up"
+                                                             : "Lost Discord's stream server");
+    LOG("stream watch: connection ended (code %d)%s%s", code, code ? ": " : "", code ? why : "");
+    if (c->dave)
+        daveSessionDestroy(c->dave);
+    if (c->udp >= 0)
+        close(c->udp);
+    pthread_mutex_lock(&lock);
+    const int current = watch_open && c->gen == watch_gen;
+    watch_running = 0;
+    if (current && code == 0) {
+        watch_open = 0; // the call ended under it: watch_main leaves the stream next
+    } else if (current) {
+        char line[96];
+        snprintf(line, sizeof line, "%.60s (code %d)", why, code);
+        watch_do(sw_on_lost(&sw, line, mono_ms()));
+    } else {
+        watch_connect(); // a newer one was waiting for this one
+    }
+    pthread_mutex_unlock(&lock);
+    free(c);
+}
+
+// Runs while a viewer looks or a watch is open: 10 times a second it compares what is wanted with
+// what is. video_mode Off and the app leaving the screen come through vau_video_mode.
+static void *watch_main(void *arg)
+{
+    (void)arg;
+    int shown = -1;
+    for (;;) {
+        char g[IDS], ch[IDS], me[IDS], sess[64];
+        const int in_call = voice_current(g, ch, me, sess);
+        const int allowed = vau_video_mode() != VMODE_OFF;
+        char user[SW_ID], error[96];
+        pthread_mutex_lock(&lock);
+        if (in_call) {
+            copy(watch_session, sizeof watch_session, sess);
+            copy(watch_self, sizeof watch_self, me);
+        }
+        const int64_t now = mono_ms();
+        watch_do(sw_tick(&sw, allowed, in_call ? g : "", in_call ? ch : "", in_call ? me : "", now));
+        const int state = sw.state, done = state == SW_IDLE && !watch_running && now - sw.viewed_ms > SW_VIEW_MS;
+        copy(user, sizeof user, sw.user);
+        copy(error, sizeof error, sw.error);
+        if (done)
+            watch_ticking = 0;
+        pthread_mutex_unlock(&lock);
+        if (state != shown) {
+            LOG("stream watch: %s%s%s%s", sw_state_name(state), user[0] ? " " : "", user, state == SW_FAILED ? ":" : "");
+            if (state == SW_FAILED)
+                LOG("stream watch: failed: %s", error);
+            shown = state;
+        }
+        vau_stream_note(user[0] ? user : NULL, sw_state_name(state), error);
+        if (done)
+            return NULL;
+        usleep(100000);
+    }
+}
+
+// The engine's hook (a web thread): the app asked for a frame of this user's Go Live.
+static void watch_viewed(const char *streamer)
+{
+    pthread_mutex_lock(&lock);
+    sw_view(&sw, streamer, mono_ms());
+    if (!watch_ticking) {
+        pthread_attr_t attr;
+        pthread_attr_init(&attr);
+        pthread_attr_setdetachstate(&attr, PTHREAD_CREATE_DETACHED);
+        pthread_attr_setstacksize(&attr, 256 * 1024);
+        pthread_t th;
+        watch_ticking = pthread_create(&th, &attr, watch_main, NULL) == 0;
+        pthread_attr_destroy(&attr);
+    }
+    pthread_mutex_unlock(&lock);
+}
+
 int stream_start(void)
 {
     char g[IDS], ch[IDS], me[IDS], sess[64];
@@ -1179,6 +1457,22 @@ void stream_on_dispatch(const char *type, cJSON *d)
 {
     const char *k = str(d, "stream_key");
     pthread_mutex_lock(&lock);
+    if (sw_mine(&sw, k)) { // the Go Live we watch
+        const int64_t now = mono_ms();
+        int todo = 0;
+        if (strcmp(type, "STREAM_CREATE") == 0)
+            todo = sw_on_create(&sw, str(d, "rtc_server_id"), now);
+        else if (strcmp(type, "STREAM_SERVER_UPDATE") == 0)
+            todo = sw_on_server(&sw, str(d, "endpoint"), str(d, "token"), now);
+        else if (strcmp(type, "STREAM_DELETE") == 0) {
+            LOG("stream watch: STREAM_DELETE reason %s%s", str(d, "reason") ? str(d, "reason") : "-",
+                cJSON_IsTrue(cJSON_GetObjectItem(d, "unavailable")) ? " (unavailable)" : "");
+            todo = sw_on_delete(&sw, str(d, "reason"), now);
+        }
+        watch_do(todo);
+        pthread_mutex_unlock(&lock);
+        return;
+    }
     if (!want || !k || strcmp(k, key_) != 0) {
         pthread_mutex_unlock(&lock);
         return;

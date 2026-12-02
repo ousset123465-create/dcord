@@ -22,7 +22,9 @@
 #include <stddef.h>
 #include <stdint.h>
 
-#define VDEC_MAX_DECODERS 4    // concurrent decoders (process-wide): the 4 auto thumbnails (video_policy.h VTHUMB_MAX)
+#define VDEC_CAMERAS 4         // of them for the call's cameras: the 4 auto thumbnails (video_policy.h VTHUMB_MAX)
+#define VDEC_SLOTS 5           // picture rings in the engine: the cameras, and one watched Go Live
+#define VDEC_MAX_DECODERS 6    // concurrent decoders (process-wide): the rings, and one posted video (video_file.c)
 #define VDEC_MAX_W 1920        // larger pictures are refused (memory bound)
 #define VDEC_MAX_H 1088
 #define VDEC_SIZE_OK(w, h) (((w) >= (h) ? (w) : (h)) <= VDEC_MAX_W && ((w) >= (h) ? (h) : (w)) <= VDEC_MAX_H) // portrait too

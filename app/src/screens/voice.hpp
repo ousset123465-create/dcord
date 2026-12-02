@@ -73,6 +73,7 @@ class VoiceRoom
     std::string sheet_user_; // whose sheet (a face may move as people come and go)
     std::string message_user_; // see take_message
     std::string watching_;     // see watching()
+    std::string watch_feed_;   // the id its frames are asked for: their Go Live or their camera (watch_feed)
     float watch_notice_ = 0.0f; // seconds left of "Video decoding is off" on the sheet
     // CAM / LIVE / SCREEN on each face (discord/video_badge.hpp), updated in update(), drawn in draw().
     discord::VideoBadges badges_;
