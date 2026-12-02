@@ -18,7 +18,7 @@
 #include <vector>
 
 #include "screens/style.hpp"
-#include "discord/audio_devices.hpp"
+#include "discord/call_devices.hpp"
 #include "discord/call_clock.hpp"
 #include "discord/video_viewer.hpp"
 #include "screens/hub_model.hpp"
@@ -29,6 +29,14 @@ namespace screens
 
 namespace
 {
+
+// The Call output / Call input device picked on the call screen while the relay prompt is up
+// (one call screen, the UI thread): sent after the relay pick, so the exact port is kept.
+discord::CallDevice &relay_device()
+{
+    static discord::CallDevice d;
+    return d;
+}
 
 using namespace style;
 namespace gfx = hui::gfx;
@@ -389,6 +397,15 @@ bool VoiceRoom::update(const discord::Snapshot &s, const hui::InputFrame &input,
             r.kind = discord::Request::Kind::relay_pick;
             r.content = relay_input_ ? "input" : "output";
             requests.push_back(r);
+            // then the exact device picked (TV / console, Controller, ...): the relay alone is "TV / Controller"
+            for (const auto &[key, value] : discord::call_device_prefs(relay_input_, relay_device()))
+            {
+                discord::Request p;
+                p.kind = discord::Request::Kind::set_pref;
+                p.content = key;
+                p.value = value;
+                requests.push_back(p);
+            }
             relay_reply_ = s.relay_pick_reply;
             relay_wait_ = true;
             relay_prompt_ = false;
@@ -400,7 +417,7 @@ bool VoiceRoom::update(const discord::Snapshot &s, const hui::InputFrame &input,
     if (audio_open_)
     {
         const bool input_device = audio_row_ == 0;
-        const auto devices = discord::audio_devices(s, input_device);
+        const auto devices = discord::call_devices(s, input_device);
         audio_at_ = std::clamp(audio_at_, 0, static_cast<int>(devices.size()) - 1);
         if (input.is_pressed(Action::back))
         {
@@ -420,18 +437,23 @@ bool VoiceRoom::update(const discord::Snapshot &s, const hui::InputFrame &input,
             if (!audio_list_)
             {
                 audio_list_ = true;
-                audio_at_ = discord::audio_device_selected(s, input_device, devices);
+                audio_at_ = discord::call_device_selected(s, input_device, devices);
             }
             else
             {
                 const auto &d = devices[audio_at_];
                 if (relay_wait_ || s.overlay_pick.result == "pending") return true;
-                if (d.choice == 1 && !s.prefs.overlay)
+                // The PS5's own ports (TV / console, Controller, ...) play through the overlay's relay.
+                const bool console_port = input_device ? d.device == AUDIO_IN_CONTROLLER
+                                                       : d.device == AUDIO_OUT_TV || d.device == AUDIO_OUT_CONTROLLER ||
+                                                             d.device == AUDIO_OUT_PAD_SPEAKER;
+                if (console_port && !s.prefs.overlay)
                 {
+                    relay_device() = d;
                     relay_prompt_ = true;
                     relay_input_ = input_device;
                     audio_list_ = false;
-                    audio_at_ = discord::audio_device_selected(s, input_device, devices);
+                    audio_at_ = discord::call_device_selected(s, input_device, devices);
                     feedback.play(hui::audio::Cue::focus);
                     return true;
                 }
@@ -442,12 +464,9 @@ bool VoiceRoom::update(const discord::Snapshot &s, const hui::InputFrame &input,
                     r.value = value;
                     requests.push_back(r);
                 };
-                if (d.choice == 4)
-                {
-                    pref(input_device ? "usb_in_vid" : "usb_out_vid", d.vid);
-                    pref(input_device ? "usb_in_pid" : "usb_out_pid", d.pid);
-                }
-                pref(input_device ? "microphone" : "speaker", d.choice);
+                // Same prefs as Settings > Voice: the USB id, the older keys, then the device itself.
+                for (const auto &[key, value] : discord::call_device_prefs(input_device, d))
+                    pref(key, value);
                 audio_list_ = false;
                 feedback.play(hui::audio::Cue::toggle);
             }
@@ -1010,15 +1029,15 @@ void VoiceRoom::draw(const discord::Snapshot &s, DrawList &list) const
     if (audio_open_)
     {
         const bool input_device = audio_row_ == 0;
-        const auto devices = discord::audio_devices(s, input_device);
-        const int selected = discord::audio_device_selected(s, input_device, devices);
+        const auto devices = discord::call_devices(s, input_device);
+        const int selected = discord::call_device_selected(s, input_device, devices);
         const int at = std::clamp(audio_at_, 0, static_cast<int>(devices.size()) - 1);
         const int first = at / 6 * 6;
         const int count = audio_list_ ? std::min(6, static_cast<int>(devices.size()) - first) : 2;
         const Rect panel{650.0f, kCtrlY - 136.0f - count * 68.0f, 620.0f, 76.0f + count * 68.0f};
         list.shadow(panel, 20.0f, 40.0f, Color::rgb(0, 0.5f));
         list.rounded_rect(panel, 20.0f, kRaised);
-        ui::text(list, ink_.fonts.semibold, audio_list_ ? (input_device ? "Input device" : "Output device") : "Audio",
+        ui::text(list, ink_.fonts.semibold, audio_list_ ? (input_device ? "Call input" : "Call output") : "Audio",
                  panel.x + 28.0f, panel.y + 48.0f, 30.0f, kText);
         for (int i = 0; i < count; ++i)
         {
@@ -1035,9 +1054,9 @@ void VoiceRoom::draw(const discord::Snapshot &s, DrawList &list) const
             }
             else
             {
-                const auto options = discord::audio_devices(s, i == 0);
-                const int saved = discord::audio_device_selected(s, i == 0, options);
-                ui::text(list, ink_.fonts.regular, i == 0 ? "Input device" : "Output device", r.x + 16.0f,
+                const auto options = discord::call_devices(s, i == 0);
+                const int saved = discord::call_device_selected(s, i == 0, options);
+                ui::text(list, ink_.fonts.regular, i == 0 ? "Call input" : "Call output", r.x + 16.0f,
                          r.cy() + 9.0f, 26.0f, kText);
                 // "Automatic (DAC)" closed shows the device itself; the open list keeps the full label.
                 std::string shown = options[saved].name;

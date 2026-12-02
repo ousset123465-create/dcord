@@ -11,6 +11,7 @@
 #include <vector>
 
 #include "../../../src/audio_route.h"
+#include "discord/audio_probe.hpp"
 #include "discord/model.hpp"
 
 namespace discord
@@ -84,7 +85,11 @@ inline std::vector<CallDevice> call_devices(const Snapshot &s, bool input)
         out.push_back({AUDIO_IN_CONTROLLER, 0, 0, audio_in_name(AUDIO_IN_CONTROLLER)});
     else
         for (int d : {AUDIO_OUT_TV, AUDIO_OUT_CONTROLLER, AUDIO_OUT_PAD_SPEAKER})
-            out.push_back({d, 0, 0, audio_out_name(d)});
+            // The controller-speaker port only when the probe did not refuse it (or it is the saved
+            // choice, so the list still shows what is stored; the core falls back from it, logged).
+            if (d != AUDIO_OUT_PAD_SPEAKER || pad_speaker_probe.load(std::memory_order_relaxed) != probe_unavailable ||
+                call_out_device(s.prefs) == AUDIO_OUT_PAD_SPEAKER)
+                out.push_back({d, 0, 0, audio_out_name(d)});
     const bool bt_mic_ok = s.bt.mic != "failed" && s.bt.mic != "console";
     if (!s.bt.name.empty() && (!input || bt_mic_ok))
         out.push_back({input ? int{AUDIO_IN_BLUETOOTH} : int{AUDIO_OUT_BLUETOOTH}, 0, 0,

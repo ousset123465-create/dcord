@@ -5,6 +5,7 @@
 
 #include "platform/ps5/sce_module.hpp"
 #include "platform/ps5/system.hpp"
+#include "discord/audio_probe.hpp"
 
 #include <cerrno>
 #include <csignal>
@@ -141,6 +142,8 @@ void probe_audio_devices(int user)
         const int h = sceAudioOutOpen(o.user, o.type, 0, 256, kFrequency, 1);
         sys::log("[HUI] audio probe out %s type=%d user=0x%x: %s rc=0x%08x", o.name, o.type,
                  static_cast<unsigned>(o.user), h >= 0 ? "available" : "unavailable", static_cast<unsigned>(h));
+        if (o.type == 4) // Call output "Controller speaker only" is offered only if this port opens
+            discord::pad_speaker_probe.store(h >= 0 ? discord::probe_available : discord::probe_unavailable);
         if (h >= 0)
             sceAudioOutClose(h);
     }

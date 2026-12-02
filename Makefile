@@ -454,7 +454,7 @@ $(HOST_BUILD)/audio-settings-test: tests/audio_settings.cpp src/settings_help.h 
 	$(CXX) $(HOST_LDFLAGS) $(HOST_CXXFLAGS) -std=c++20 -Wall -Wextra -Werror -g $(HOST_LEGACY_ASAN) -ffunction-sections -fdata-sections \
 		-Iapp/src -Wl,--gc-sections -o $@ $< $(AUDIO_SETTINGS_TEST_SUPPORT)
 
-$(HOST_BUILD)/call-audio-test: tests/call_audio.cpp app/src/screens/voice.cpp app/src/screens/voice.hpp app/src/discord/audio_devices.hpp app/src/discord/model.hpp
+$(HOST_BUILD)/call-audio-test: tests/call_audio.cpp app/src/screens/voice.cpp app/src/screens/voice.hpp app/src/discord/call_devices.hpp app/src/discord/audio_probe.hpp app/src/discord/model.hpp
 	@mkdir -p $(@D)
 	$(CXX) $(HOST_LDFLAGS) $(HOST_CXXFLAGS) -std=c++20 -Wall -Wextra -Werror -g $(HOST_LEGACY_ASAN) -ffunction-sections -fdata-sections \
 		-Iapp/src -Wl,--gc-sections -o $@ $<

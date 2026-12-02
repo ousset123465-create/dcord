@@ -43,33 +43,40 @@ int main()
     };
     room.open("call");
     move(hui::Direction::right); move(hui::Direction::right);
-    assert(press(hui::Action::confirm)); // Audio panel, then Input device.
+    assert(press(hui::Action::confirm)); // Audio panel, then Call input: Automatic, Controller mic, USB mic.
     assert(press(hui::Action::confirm));
     move(hui::Direction::down); move(hui::Direction::down);
     assert(press(hui::Action::confirm));
-    assert(requests.size() == 3);
+    // Same prefs as Settings > Voice (call_device_prefs): USB id, the older key, then the device.
+    assert(requests.size() == 4);
     assert(requests[0].kind == discord::Request::Kind::set_pref && requests[0].content == "usb_in_vid" && requests[0].value == 1);
     assert(requests[1].content == "usb_in_pid" && requests[1].value == 2);
     assert(requests[2].content == "microphone" && requests[2].value == 4);
+    assert(requests[3].content == "audio_in_device" && requests[3].value == AUDIO_IN_USB);
     for (const auto& request : requests) s.prefs.set(request.content, request.value);
     requests.clear();
-    move(hui::Direction::down); // Output device: Automatic, TV, DAC (USB controller parked).
+    // Call output: Automatic, TV / console, Controller, Controller speaker only (not probed on the
+    // host), DAC.
+    move(hui::Direction::down);
     assert(press(hui::Action::confirm));
-    move(hui::Direction::down); move(hui::Direction::down);
+    for (int i = 0; i < 4; ++i) move(hui::Direction::down);
     assert(press(hui::Action::confirm));
-    assert(requests.size() == 3 && requests[0].content == "usb_out_vid" && requests[0].value == 3);
+    assert(requests.size() == 4 && requests[0].content == "usb_out_vid" && requests[0].value == 3);
     assert(requests[1].content == "usb_out_pid" && requests[1].value == 4);
     assert(requests[2].content == "speaker" && requests[2].value == 4);
+    assert(requests[3].content == "audio_out_device" && requests[3].value == AUDIO_OUT_USB);
     for (const auto& request : requests) s.prefs.set(request.content, request.value);
     assert(s.prefs.usb_in_vid == 1 && s.prefs.usb_in_pid == 2);
     requests.clear();
-    assert(press(hui::Action::confirm)); // Reopen Output; device disappears while focused.
-    move(hui::Direction::down); move(hui::Direction::down);
+    assert(press(hui::Action::confirm)); // Reopen Output (on the DAC); device disappears while focused.
     s.voice.controller_available = false;
     s.voice.usb_devices.clear();
+    s.prefs.usb_out_vid = s.prefs.usb_out_pid = 0; // nothing saved to keep listed as "(not connected)"
     s.prefs.overlay = true;
-    assert(press(hui::Action::confirm)); // Clamped to TV, no stale USB identity.
-    assert(requests.size() == 1 && requests[0].content == "speaker" && requests[0].value == 1);
+    assert(press(hui::Action::confirm)); // Clamped to the last console port, no stale USB identity.
+    assert(!requests.empty() && requests.back().content == "audio_out_device" &&
+           requests.back().value == AUDIO_OUT_PAD_SPEAKER);
+    for (const auto& request : requests) assert(request.content != "usb_out_vid" && request.content != "usb_out_pid");
     assert(press(hui::Action::back)); // Close panel, keep call screen.
     assert(!press(hui::Action::back)); // Leave screen; call continues.
     room.open("call"); // Reopening resets popup and control focus.
@@ -99,11 +106,13 @@ int main()
         };
         s.prefs.overlay = false;
         s.prefs.speaker = s.prefs.microphone = 0;
+        s.prefs.audio_out_device = s.prefs.audio_in_device = -1; // follow the older keys again
         requests.clear();
         open_list();
         press(hui::Action::confirm); // Automatic saves without a dialog.
-        assert(requests.size() == 1 && requests[0].kind == discord::Request::Kind::set_pref);
-        assert(requests[0].value == 0);
+        assert(!requests.empty());
+        for (const auto& request : requests) assert(request.kind == discord::Request::Kind::set_pref && request.value == 0);
+        assert(requests.back().content == (input_device ? "audio_in_device" : "audio_out_device"));
         requests.clear();
         open_list(); move(hui::Direction::down);
         press(hui::Action::confirm); // TV opens the dialog; no preference request.
@@ -114,8 +123,12 @@ int main()
         assert(!press(hui::Action::back));
         open_list(); move(hui::Direction::down);
         press(hui::Action::confirm); press(hui::Action::confirm);
-        assert(requests.size() == 1 && requests[0].kind == discord::Request::Kind::relay_pick);
+        assert(requests.size() >= 2 && requests[0].kind == discord::Request::Kind::relay_pick);
         assert(requests[0].content == (input_device ? "input" : "output"));
+        // then the exact port picked (TV / console, Controller mic), last
+        assert(requests.back().kind == discord::Request::Kind::set_pref);
+        assert(requests.back().content == (input_device ? "audio_in_device" : "audio_out_device"));
+        assert(requests.back().value == (input_device ? int{AUDIO_IN_CONTROLLER} : int{AUDIO_OUT_TV}));
         assert(s.prefs.speaker == 0 && s.prefs.microphone == 0);
         requests.clear();
         s.overlay_pick = {s.overlay_pick.seq + 1, input_device ? "input" : "output", "pending"};
@@ -127,8 +140,9 @@ int main()
         room.update(s, idle, 0.1f, feedback, requests);
         assert(s.prefs.speaker == 0 && s.prefs.microphone == 0);
         open_list(); move(hui::Direction::down); press(hui::Action::confirm);
-        assert(requests.size() == 1 && requests[0].kind == discord::Request::Kind::set_pref);
+        assert(!requests.empty() && requests[0].kind == discord::Request::Kind::set_pref);
         assert(requests[0].content == (input_device ? "microphone" : "speaker") && requests[0].value == 1);
+        assert(requests.back().content == (input_device ? "audio_in_device" : "audio_out_device"));
     }
-    puts("Call audio: panel/list back, input/output requests, USB ordering, hot unplug, reopen, relay dialog/ignore/directions/pending guard passed");
+    puts("Call audio: Call output/Call input lists, device prefs, panel/list back, input/output requests, USB ordering, hot unplug, reopen, relay dialog/ignore/directions/pending guard passed");
 }
