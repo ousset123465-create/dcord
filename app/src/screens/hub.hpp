@@ -68,6 +68,11 @@ class Hub
     {
         return selected_;
     }
+    // The moderator sheet is up: it has the buttons.
+    bool sheet_open() const
+    {
+        return mod_.active();
+    }
     // The people of the server shown who have no name yet and are on screen, then those a screen
     // away: whom the app has the core ask Discord about (hub_view.hpp MemberAsk).
     std::vector<std::string> unnamed_in_view(const discord::Snapshot &snapshot) const;

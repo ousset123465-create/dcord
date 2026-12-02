@@ -203,6 +203,8 @@ class Client
     CallClock call_clock_;          // the call timer's start (client thread, poll_voice)
     MemberTracker members_;         // the focused server's "Loading…" faces, for the log (client thread)
     std::string focus_want_; // who of it is in view without a name ("-" nobody, "" not said)
+    std::int64_t last_profile_ms_ = 0;
+    void poll_profile();
     std::string focus_guild_;       // the server on screen, sent once with the next /api/chat
     bool focus_pending_ = false;
     std::int64_t voice_since_ = 0;  // call_clock_'s last answer

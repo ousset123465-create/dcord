@@ -17,6 +17,7 @@
 #include "screens/chat.hpp"
 #include "screens/home.hpp"
 #include "screens/hub.hpp"
+#include "screens/self_sheet.hpp"
 #include "screens/server.hpp"
 #include "screens/signin.hpp"
 #include "screens/style.hpp"
@@ -296,6 +297,8 @@ constexpr app::TourStep kTour[] = {
     {0.6f, 0, Direction::none, "home-declined"},
     // The connection fails: the pill on home, then the room, with the failure.
     {0.9f, 0, Direction::none, "voice-error"},
+    {0.4f, action_bit(Action::west)}, // Square: the profile sheet, and again: the call
+    {0.6f, 0, Direction::none, "home-profile"},
     {0.4f, action_bit(Action::west)},
     {0.9f, 0, Direction::none, "voice-error-room"},
     {0.4f, action_bit(Action::back)},
@@ -306,7 +309,7 @@ class DiscordApp final : public app::Concept
   public:
     explicit DiscordApp(app::Context &context)
         : context_(context), ink_{context.fonts, context.art}, home_(ink_), hub_(ink_), server_(ink_), chat_(ink_), voice_(ink_),
-          settings_(ink_), update_(ink_)
+          settings_(ink_), update_(ink_), self_(ink_)
     {
     }
 
@@ -340,6 +343,9 @@ class DiscordApp final : public app::Concept
         reinstall_quitting_ = false;
         browser_cooldown_ = std::max(0.0f, browser_cooldown_ - dt);
         std::vector<discord::Request> requests;
+        bool square_taken = false; // Square had its meaning on Home already this frame
+        if (context_.snapshot.connection == discord::Connection::signing_in)
+            self_.close(); // signed out: nobody's profile
         const discord::Call *ring = discord::ringing_call(context_.snapshot);
         if (!ring) // the ring is over: the next one, even for the same DM, is news again
         {
@@ -465,6 +471,28 @@ class DiscordApp final : public app::Concept
                 quitting_ = false;
                 feedback.play(hui::audio::Cue::modal_close);
             }
+        }
+        else if (route_ == Route::home && self_.active()) // your own profile, over Home
+        {
+            square_taken = true;
+            switch (self_.update(context_.snapshot, input, dt, discord::steady_now_ms(), feedback, requests))
+            {
+            case SelfProfileSheet::Leave::settings:
+                open_settings(feedback);
+                break;
+            case SelfProfileSheet::Leave::call:
+                open_voice(context_.snapshot.voice.channel_id);
+                feedback.play(hui::audio::Cue::open);
+                break;
+            case SelfProfileSheet::Leave::none:
+                break;
+            }
+        }
+        else if (route_ == Route::home && input.is_pressed(Action::west) && hub_.selected().empty() &&
+                 !hub_.sheet_open()) // Square on Home: your profile (Square again: the call)
+        {
+            square_taken = true;
+            self_.open(feedback);
         }
         else if (route_ == Route::home && input.is_pressed(Action::back) && hub_.on_rail()) // Circle on the rail: quit?
         {
@@ -618,8 +646,8 @@ class DiscordApp final : public app::Concept
             voice_wait_ = 0.0f;
         }
         const bool waiting = !joining_.empty() || leaving_;
-        // Square on the home and server pages: back to the voice room you are in.
-        if (!waiting && input.is_pressed(Action::west) && context_.snapshot.voice.active() &&
+        // Square on a server's pages: back to the voice room you are in (on Home: from the profile sheet).
+        if (!waiting && !square_taken && input.is_pressed(Action::west) && context_.snapshot.voice.active() &&
             (route_ == Route::home || route_ == Route::server) &&
             context_.snapshot.connection == discord::Connection::ready)
         {
@@ -638,6 +666,8 @@ class DiscordApp final : public app::Concept
             fade_.snap(0.0f);
             feedback.play(hui::audio::Cue::open);
         }
+        if (route_ != Route::home)
+            self_.close(); // a banner or a call took over: Home comes back without the sheet
         update_banners(dt, feedback);
         fade_.target = 1.0f;
         fade_.update(dt, 16.0f);
@@ -694,7 +724,10 @@ class DiscordApp final : public app::Concept
         else if (context_.snapshot.connection != discord::Connection::ready && !reconnecting)
             draw_waiting(frame.scene, ink_, context_.snapshot, time_);
         else if (route_ == Route::home)
+        {
             hub_.draw(context_.snapshot, frame.scene);
+            self_.draw(context_.snapshot, frame.scene);
+        }
         else if (route_ == Route::server)
             server_.draw(context_.snapshot, frame.scene);
         else if (route_ == Route::voice)
@@ -754,6 +787,7 @@ class DiscordApp final : public app::Concept
     VoiceRoom voice_;
     SettingsScreen settings_;
     UpdateDialog update_;
+    SelfProfileSheet self_; // Square on Home
     Route route_ = Route::home;
     Route settings_from_ = Route::home; // the screen Circle returns to from settings
     Route voice_from_ = Route::home; // the screen Circle returns to from the voice room

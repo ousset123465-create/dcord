@@ -587,7 +587,7 @@ void Hub::update(const discord::Snapshot &s, const hui::InputFrame &input, float
         }
         if (row.kind == hub::HomeRow::Kind::request)
         {
-            // Cross: Accept theirs / Cancel ours; Triangle: Ignore theirs (Square is the call's key).
+            // Cross: Accept theirs / Cancel ours; Triangle: Ignore theirs (Square is the profile's key).
             const discord::FriendRequestRow &rq = row.request;
             discord::UiAction a;
             a.user_id = rq.user_id;
@@ -1102,7 +1102,9 @@ void Hub::draw_content(const discord::Snapshot &s, DrawList &list) const
         hints[n++] = {ui::Button::circle, "Back"};
     }
     hints[n++] = {ui::Button::options, "Settings"};
-    if (s.voice.active())
+    if (selected_.empty()) // Home: the profile, and from it the call (screens/self_sheet.hpp)
+        hints[n++] = {ui::Button::square, "Profile"};
+    else if (s.voice.active())
         hints[n++] = {ui::Button::square, "Call"};
     list.rounded_rect({kContentX, 1000.0f, kContentW, 80.0f}, 0.0f, kGround);
     draw_hints(list, ink_, hints, n);

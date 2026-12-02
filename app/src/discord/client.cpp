@@ -780,7 +780,11 @@ void apply_tree(Snapshot &s, const json &t)
             users[id] = user_from(u);
     const json &me = t.contains("me") ? t["me"] : json::object();
     s.me = user_from(me);
-    s.me.presence = Presence::online;
+    s.me.presence = s.self_status == "idle"        ? Presence::idle
+                    : s.self_status == "dnd"       ? Presence::dnd
+                    : s.self_status == "invisible" ? Presence::offline
+                                                   : Presence::online;
+    s.me.custom_status = s.self_custom;
     s.nitro = me.contains("premium_type") && me["premium_type"].is_number() && me["premium_type"].get<double>() > 0;
     const json &presence = t.contains("presence") ? t["presence"] : json::object();
     const json &voice = t.contains("voice") ? t["voice"] : json::object();
@@ -1787,6 +1791,8 @@ void Client::run()
                     poll_chat();
                 if (now - last_mentions_ms_ >= 30000)
                     poll_mentions();
+                if (now - last_profile_ms_ >= 600000) // a change made on another client shows within ten minutes
+                    poll_profile();
             }
             // Quick while connected (the core's speaking window is ~300 ms, so rings follow it),
             // quick while joining, slower otherwise.
@@ -2068,6 +2074,7 @@ void Client::poll_chat()
             prefetched_ = false;
             events_next_ = -1;
             last_voice_ms_ = 0;
+            last_profile_ms_ = 0;
             open_ = Request{};
             ++account_;
         }
@@ -2107,6 +2114,20 @@ void Client::poll_chat()
                 ++queued;
             }
     }
+    publish();
+}
+
+// GET /api/profile: the account's own status, for the self-profile sheet. A core without it: not known.
+void Client::poll_profile()
+{
+    last_profile_ms_ = now_ms();
+    const Reply reply = http(port_, "GET", "/api/profile");
+    const json r = reply.status == 200 ? json::parse(reply.body, nullptr, false) : json();
+    if (!r.is_object() || clamp_num(num(r, "status", 0.0), 0) != 200 || !r.contains("body") || !r["body"].is_object())
+        return;
+    std::lock_guard<std::mutex> lock(mutex_);
+    snapshot_.self_status = text(r["body"], "status");
+    snapshot_.self_custom = text(r["body"], "custom_status");
     publish();
 }
 
@@ -3036,12 +3057,15 @@ void Client::handle(const Request &request)
                 if (request.key == "global_name" && !request.content.empty())
                     snapshot_.me.name = request.content;
                 else if (request.key == "custom_status")
-                    snapshot_.me.custom_status = request.content;
+                    snapshot_.me.custom_status = snapshot_.self_custom = request.content;
                 else if (request.key == "status")
+                {
+                    snapshot_.self_status = request.content;
                     snapshot_.me.presence = request.content == "idle"        ? Presence::idle
                                             : request.content == "dnd"       ? Presence::dnd
                                             : request.content == "invisible" ? Presence::offline
                                                                              : Presence::online;
+                }
                 snapshot_.profile_error.clear();
             }
             else

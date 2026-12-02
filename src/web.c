@@ -945,6 +945,24 @@ static void api_profile(int c, const char *body)
     cJSON_Delete(in);
 }
 
+// The account's own status and custom status as Discord has them, for the self-profile sheet:
+// {"status": N, "body": {"status": "online"|"idle"|"dnd"|"invisible", "custom_status": "text"}}.
+// Only these two of the settings leave the core.
+static void api_profile_now(int c)
+{
+    http_response res = rest("GET", "/users/@me/settings", NULL);
+    cJSON *in = res.body ? cJSON_Parse(res.body) : NULL, *body = cJSON_CreateObject();
+    const char *status = cJSON_GetStringValue(cJSON_GetObjectItem(in, "status"));
+    const char *custom = cJSON_GetStringValue(cJSON_GetObjectItem(cJSON_GetObjectItem(in, "custom_status"), "text"));
+    cJSON_AddStringToObject(body, "status", status ? status : "");
+    cJSON_AddStringToObject(body, "custom_status", custom ? custom : "");
+    free(res.body);
+    res.body = cJSON_PrintUnformatted(body);
+    cJSON_Delete(body);
+    cJSON_Delete(in);
+    reply_rest(c, res);
+}
+
 // Where the call's audio is while the app is on screen: {"tv": true} the app (TV and the
 // console's own mic), false the USB controller. With the app covered it is always the
 // controller, when one is plugged in (controller_voice.h).
@@ -1368,6 +1386,9 @@ static void handle(int c, int local)
     } else if (post && strcmp(path, "/api/mod") == 0) {
         if (signed_in(c))
             api_mod(c, body);
+    } else if (get && strcmp(path, "/api/profile") == 0) {
+        if (signed_in(c))
+            api_profile_now(c);
     } else if (post && strcmp(path, "/api/profile") == 0) {
         if (signed_in(c))
             api_profile(c, body);

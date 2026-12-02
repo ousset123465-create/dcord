@@ -700,6 +700,9 @@ struct Snapshot
         std::string message; // Discord's words when it refused
     } mod_result;
     std::string profile_error; // why the last profile change was refused, "" when it was not
+    // The account's own status ("online", "idle", "dnd", "invisible") and custom status as Discord
+    // has them (GET /api/profile); self_status "" until the core has answered.
+    std::string self_status, self_custom;
 };
 
 const User *find_user(const Snapshot &snapshot, const std::string &id);
