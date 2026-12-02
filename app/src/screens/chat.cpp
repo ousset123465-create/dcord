@@ -91,6 +91,7 @@ void apply_text_level(int level)
 }
 constexpr float kAttachH = 128.0f;
 constexpr float kVideoW = 480.0f, kVideoH = 270.0f; // a posted video: its still, with a play button
+constexpr float kDateRow = 58.0f; // the date between two days, a row of the list
 constexpr float kStickerSize = 160.0f;
 constexpr float kReactH = 40.0f;
 constexpr float kPadTop = 10.0f;
@@ -510,7 +511,10 @@ std::vector<Chat::Row> Chat::layout(const discord::Snapshot &s) const
     for (int i = static_cast<int>(ms.size()) - 1; i >= 0; --i)
     {
         const discord::Message &m = ms[static_cast<std::size_t>(i)];
-        const bool grouped = i > 0 && ms[static_cast<std::size_t>(i - 1)].author_id == m.author_id &&
+        // A new day starts a date row, and the author's name and time again under it.
+        const bool day = discord::dates::starts_day(i == 0, i > 0 ? ms[static_cast<std::size_t>(i - 1)].time_ms : 0, m.time_ms,
+                                                    s.utc_offset_minutes);
+        const bool grouped = !day && i > 0 && ms[static_cast<std::size_t>(i - 1)].author_id == m.author_id &&
                              m.time_ms - ms[static_cast<std::size_t>(i - 1)].time_ms < kGroupMs &&
                              m.reply_author.empty() && !m.mentions_me;
         // Far above the view, a one-line estimate: a fresh page of history is
@@ -518,8 +522,9 @@ std::vector<Chat::Row> Chat::layout(const discord::Snapshot &s) const
         const bool far = bottom > std::max(scroll_.value, scroll_.target) + 2600.0f && i != focus_;
         const float h = far ? (grouped ? kPadGrouped : kPadTop + kNameLine) + kLineH + kPadBottom
                             : row_height(s, i, grouped);
-        rows[static_cast<std::size_t>(i)] = {i, bottom, h, grouped};
-        bottom += h;
+        const float above = day ? kDateRow : 0.0f;
+        rows[static_cast<std::size_t>(i)] = {i, bottom, h, grouped, above};
+        bottom += h + above;
     }
     return rows;
 }
@@ -536,9 +541,11 @@ std::pair<float, float> Chat::focus_range(const Row &row) const
     // Scroll values that keep a row in view. A row taller than the view
     // swaps the ends: it then fills the view, and Up/Down read through it.
     const float top_edge = kTop + 30.0f;
-    const float base = kListBottom - row.bottom - row.height;
+    // With its date row: going up to the first message of a day shows which day.
+    const float height = row.height + row.above;
+    const float base = kListBottom - row.bottom - height;
     const float a = top_edge - base;
-    const float b = kListBottom - row.height - base;
+    const float b = kListBottom - height - base;
     return {std::max(0.0f, std::min(a, b)), std::max(0.0f, std::max(a, b))};
 }
 
@@ -1366,6 +1373,18 @@ void Chat::draw_message(const discord::Snapshot &s, DrawList &list, const Row &r
         text_x = bubble.x + 24.0f;
     }
 
+    // Not from today: the time is on every message, also inside a run where the name line is missing.
+    const std::int64_t today = discord::dates::day_of(s.now_ms, s.utc_offset_minutes);
+    const bool old_day = s.now_ms > 0 && discord::dates::day_of(m.time_ms, s.utc_offset_minutes) != today;
+    if (row.grouped && old_day)
+    {
+        const std::string at = discord::dates::hhmm(m.time_ms, s.utc_offset_minutes);
+        if (dm()) // beside the bubble, on its open side
+            ui::text(list, ink_.fonts.regular, at, mine ? bubble.x - 14.0f : bubble.x + bubble.w + 14.0f, y + 32.0f, 18.0f,
+                     kFaint, mine ? gfx::Align::right : gfx::Align::left);
+        else // in the avatar's column
+            ui::text(list, ink_.fonts.regular, at, left() + 52.0f, y + 27.0f, 18.0f, kFaint, gfx::Align::center);
+    }
     if (!row.grouped)
     {
         const float acx = dm() && mine ? kRight - 52.0f : left() + 52.0f;
@@ -1387,7 +1406,8 @@ void Chat::draw_message(const discord::Snapshot &s, DrawList &list, const Row &r
             avatar(list, ink_, face, acx, y + 34.0f, 36.0f, false);
         }
         const std::string name = mine ? std::string("You") : author_name(s, m);
-        const std::string when = clock_time(m.time_ms, s.utc_offset_minutes);
+        const std::string when = old_day ? discord::dates::hhmm(m.time_ms, s.utc_offset_minutes)
+                                         : clock_time(m.time_ms, s.utc_offset_minutes);
         if (dm() && mine)
         {
             const float tw = ink_.fonts.regular.measure(when, 22.0f);
@@ -1860,9 +1880,20 @@ void Chat::draw(const discord::Snapshot &s, DrawList &list) const
     list.push_clip({0, top, 1920, kListBottom - top + 4.0f});
     const std::vector<Row> rows = layout(s);
     Rect focused_rect{};
+    const std::int64_t today = s.now_ms > 0 ? discord::dates::day_of(s.now_ms, s.utc_offset_minutes) : 0;
     for (const Row &row : rows)
     {
         const Rect r = row_rect(row);
+        if (row.above > 0.0f && r.y > top && r.y - row.above < kListBottom) // the date row, where the list has room for it
+        {
+            const std::int64_t ms = messages(s)[static_cast<std::size_t>(row.index)].time_ms;
+            const std::string &label = date_labels_.of(discord::dates::day_of(ms, s.utc_offset_minutes), today);
+            const float cy = r.y - row.above * 0.5f, mid = (left() + kRight) * 0.5f;
+            const float half = ink_.fonts.semibold.measure(label, 21.0f) * 0.5f + 22.0f;
+            list.rounded_rect({left(), cy - 1.0f, mid - half - left(), 2.0f}, 1.0f, kLine);
+            list.rounded_rect({mid + half, cy - 1.0f, kRight - mid - half, 2.0f}, 1.0f, kLine);
+            ui::text(list, ink_.fonts.semibold, label, mid, cy + 7.0f, 21.0f, kDim, gfx::Align::center);
+        }
         if (r.y > kListBottom || r.y + r.h < top)
             continue;
         const bool focused = row.index == focus_ && mode_ != Mode::channels;
@@ -1873,7 +1904,8 @@ void Chat::draw(const discord::Snapshot &s, DrawList &list) const
     if (!rows.empty())
     {
         // Above the oldest message: the channel's start, or more to come.
-        const Rect first = row_rect(rows.front());
+        Rect first = row_rect(rows.front());
+        first.y -= rows.front().above; // over its date row
         if (first.y - 60.0f > top - 40.0f)
         {
             std::string name = "this conversation";

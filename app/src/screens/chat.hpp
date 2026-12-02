@@ -8,6 +8,7 @@
 #include <vector>
 
 #include "core/tween.hpp"
+#include "discord/chat_dates.hpp"
 #include "discord/request.hpp"
 #include "discord/video_attachment.hpp"
 #include "screens/draw.hpp"
@@ -52,6 +53,7 @@ class Chat
         float bottom; // distance from the list's bottom edge to the row's bottom
         float height;
         bool grouped; // continues the previous author's run: no avatar or name
+        float above = 0.0f; // the date row over it (a new day): part of the list, its height counts
     };
     enum class Mode
     {
@@ -132,6 +134,7 @@ class Chat
     int action_ = 0;  // focused entry in the action menu (actions, then reactions)
     discord::video::Player video_;       // the posted video shown full screen (Mode::video)
     discord::Attachment video_file_;
+    mutable discord::dates::Labels date_labels_; // the date rows' words, kept until today changes
     int image_at_ = 0; // the picture shown full screen, among the message's
     std::string reply_to_; // message id the composer answers
     hui::tween::Spring scroll_; // pixels the list is pushed down (history above revealed)
