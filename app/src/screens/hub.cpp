@@ -9,8 +9,10 @@
 #include "screens/hub.hpp"
 
 #include <algorithm>
+#include <chrono>
 #include <cmath>
 #include <string>
+#include <string_view>
 #include <vector>
 
 #include "discord/call_clock.hpp"
@@ -30,6 +32,8 @@ using hui::Action;
 using hui::Direction;
 using hub::ChannelRow;
 using hub::RailItem;
+using hub::RowRange;
+using ColumnRow = hub::RowSpan; // a row of the column or of Home's content, laid out
 
 // Columns.
 constexpr float kRailW = 128.0f;
@@ -49,16 +53,15 @@ constexpr float kListBottom = 1080.0f - kMeH - 12.0f;
 // Content.
 constexpr float kContentTop = 132.0f;
 constexpr float kContentBottom = 1000.0f;
+constexpr int kStageFaces = 15; // people shown in a voice channel's content: three rows of five
 
 const Color kRailGround = Color::rgb(0x101216);
 const Color kColumnGround = Color::rgb(0x1b1e24);
 
-// ---- the column's rows, laid out ----
-struct ColumnRow
+double clock_now_ms()
 {
-    float y = 0, h = 0;
-    bool focusable = true;
-};
+    return std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now().time_since_epoch()).count();
+}
 
 // The occupant marks after a name in a voice channel (discord/occupant_badges.hpp): a camera, and a
 // monitor for a screen share or Go Live.
@@ -124,9 +127,10 @@ std::vector<ColumnRow> friends_layout(const std::vector<hub::HomeRow> &rows)
     for (std::size_t i = 0; i < rows.size(); ++i)
     {
         const hub::HomeRow &r = rows[i];
-        if (r.kind == hub::HomeRow::Kind::header && i > 0)
+        const bool header = r.kind == hub::HomeRow::Kind::header;
+        if (header && i > 0)
             y += 18.0f; // air between sections
-        const float h = r.kind == hub::HomeRow::Kind::header ? 56.0f
+        const float h = header ? 56.0f
                         : r.kind == hub::HomeRow::Kind::active_empty ? 76.0f
                                                                       : 84.0f;
         out.push_back({y, h, r.focusable()});
@@ -197,9 +201,9 @@ void caret(DrawList &list, float cx, float cy, float s, bool open, Color c)
     }
 }
 
-discord::User face_of(const discord::Snapshot &s, const std::string &id, const std::string &fallback_name)
+discord::User face_of(const hub::People &people, const std::string &id, const std::string &fallback_name)
 {
-    if (const discord::User *u = discord::find_user(s, id))
+    if (const discord::User *u = people.find(id))
         return *u;
     if (fallback_name.empty() || fallback_name == discord::loading_user(id).name)
         return discord::loading_user(id); // asked for (op 8): "Loading…", not a made-up name
@@ -219,36 +223,20 @@ void voice_badge(DrawList &list, float cx, float cy, bool mine)
     speaker(list, bx, by, 16.0f, mine ? kGround : kOnline);
 }
 
-// Pictures wanted soon (faces in the selected server's voice channels, DMs, friends): asked for
-// before they scroll into view, so they are there when the user gets to them. Disk-cached ones
-// load at once; the rest download. Capped, so a huge friends list does not crowd the GPU.
-void prefetch_faces(const Ink &ink, const discord::Snapshot &s, const std::string &guild_id)
+std::vector<int> focusable_rows(const std::vector<ColumnRow> &rows)
 {
-    if (!ink.art.remote)
-        return;
-    int budget = 160;
-    auto want = [&](const std::string &user_id) {
-        if (budget <= 0)
-            return;
-        if (const discord::User *u = discord::find_user(s, user_id); u && !u->avatar_url.empty())
-        {
-            ink.art.remote(u->avatar_url);
-            --budget;
-        }
-    };
-    if (const discord::Guild *g = guild_id.empty() ? nullptr : discord::find_guild(s, guild_id))
-        for (const discord::Room &r : g->rooms)
-            if (const auto seats = s.seats.find(r.id); seats != s.seats.end())
-                for (const discord::VoiceSeat &seat : seats->second)
-                    want(seat.user_id);
-    int dms = 0;
-    for (const discord::Conversation &c : s.dms)
-        if (!c.user_id.empty() && dms++ < 40)
-            want(c.user_id);
-    int friends = 0;
-    for (const discord::User &u : s.friends)
-        if (u.is_friend && friends++ < 60)
-            want(u.id);
+    std::vector<int> out;
+    for (int i = 0; i < static_cast<int>(rows.size()); ++i)
+        if (rows[static_cast<std::size_t>(i)].focusable)
+            out.push_back(i);
+    return out;
+}
+
+// The at-th of focus (clamped), -1 when there is none.
+int focused_row(const std::vector<int> &focus, int at)
+{
+    return focus.empty() ? -1
+                         : focus[static_cast<std::size_t>(std::clamp(at, 0, static_cast<int>(focus.size()) - 1))];
 }
 
 void draw_hints(DrawList &list, const Ink &ink, const ui::Hint *hints, int count)
@@ -265,19 +253,122 @@ void draw_hints(DrawList &list, const Ink &ink, const ui::Hint *hints, int count
 
 // ---- state ----------------------------------------------------------------------
 
+Hub::Hub(const Ink &ink) : art_(ink.art), ink_{ink.fonts, art_}
+{
+    // The app's pictures, a few new ones a frame: the loader reads and decodes a cached one there
+    // and then, on this thread, and a busy server would ask for a hundred at once.
+    if (!art_.remote)
+        return;
+    art_.remote = [this, load = ink.art.remote](const std::string &url) -> hui::app::ArtSet::Remote {
+        if (pictures_.known(url))
+            return load(url);
+        if (!pictures_.admit(url))
+            return {};
+        const double begun = clock_now_ms();
+        const hui::app::ArtSet::Remote out = load(url);
+        pictures_.spent(clock_now_ms() - begun);
+        return out;
+    };
+}
+
 void Hub::show(const std::string &guild_id)
 {
     selected_ = guild_id;
     zone_ = Zone::column;
 }
 
-void Hub::select_rail(const discord::Snapshot &s, int index)
+const Hub::Model &Hub::model(const discord::Snapshot &s) const
 {
-    const std::vector<RailItem> rail = hub::rail_items(s, open_folders_);
-    if (index < 0 || index >= static_cast<int>(rail.size()))
+    Key key;
+    key.snapshot = &s;
+    key.friends = s.friends.data();
+    key.now_ms = s.now_ms;
+    key.second = clock_ms_ / 1000; // whatever the rest misses is a second old at most
+    key.users = s.friends.size();
+    key.guilds = s.guilds.size();
+    key.folders = s.folders.size();
+    key.dms = s.dms.size();
+    key.seats = s.seats.size();
+    key.asks = s.requests_in.size() * 1000003 + s.requests_out.size();
+    key.speaking = s.voice.speaking.size();
+    key.voice_state = static_cast<int>(s.voice.state);
+    key.ui = ui_;
+    key.voice_channel = s.voice.channel_id;
+    key.selected = selected_;
+    if (built_ && key == key_ && s.now_ms != 0) // no time: a snapshot made by hand, never trusted to hold
+        return model_;
+    const double begun = clock_now_ms();
+    key_ = std::move(key);
+    build(s);
+    built_ = true;
+    frame_.rebuilt = true;
+    frame_.built_ms += clock_now_ms() - begun;
+    return model_;
+}
+
+void Hub::build(const discord::Snapshot &s) const
+{
+    Model &m = model_;
+    m = {};
+    m.people = hub::People(s);
+    m.rail = hub::rail_items(s, open_folders_);
+    for (const RailItem &it : m.rail)
+    {
+        RailMark mark;
+        if (it.kind == RailItem::Kind::home)
+            for (const discord::Conversation &c : s.dms)
+                mark.unread += c.unread;
+        else if (it.kind == RailItem::Kind::guild)
+        {
+            const discord::Guild &g = s.guilds[static_cast<std::size_t>(it.guild)];
+            mark.unread = g.unread;
+            for (const discord::Channel &c : g.channels)
+                mark.dot |= c.has_unread;
+            mark.voice = hub::guild_voice(s, g);
+        }
+        else if (!it.open) // an open folder's servers say it themselves
+        {
+            const discord::GuildFolder &f = s.folders[static_cast<std::size_t>(it.folder)];
+            mark.unread = hub::folder_unread(s, f);
+            mark.voice = hub::folder_voice(s, f);
+        }
+        m.marks.push_back(mark);
+    }
+    if (selected_.empty())
+    {
+        m.dms = hub::dm_rows(s);
+        m.column = home_layout(s);
+        m.home = hub::home_rows(s);
+        m.content = friends_layout(m.home);
+        m.content_focus = focusable_rows(m.content);
+    }
+    else if (const discord::Guild *g = discord::find_guild(s, selected_))
+    {
+        const auto collapsed = collapsed_.find(selected_);
+        m.channels = hub::channel_rows(s, *g, collapsed == collapsed_.end() ? std::set<std::string>{} : collapsed->second,
+                                       m.people);
+        m.column = guild_layout(m.channels);
+    }
+    m.column_focus = focusable_rows(m.column);
+}
+
+int Hub::column_row(const Model &m) const
+{
+    const auto at = column_at_.find(selected_);
+    return focused_row(m.column_focus, at == column_at_.end() ? 0 : at->second);
+}
+
+int Hub::content_row(const Model &m) const
+{
+    return focused_row(m.content_focus, friend_at_);
+}
+
+void Hub::select_rail(const Model &m, int index)
+{
+    if (index < 0 || index >= static_cast<int>(m.rail.size()))
         return;
     rail_at_ = index;
-    const RailItem &it = rail[static_cast<std::size_t>(index)];
+    const RailItem &it = m.rail[static_cast<std::size_t>(index)];
     if (it.kind == RailItem::Kind::home)
         selected_.clear();
     else if (it.kind == RailItem::Kind::guild)
@@ -285,41 +376,29 @@ void Hub::select_rail(const discord::Snapshot &s, int index)
     // A folder keeps what was shown: Cross opens it.
 }
 
-int Hub::column_count(const discord::Snapshot &s) const
+std::vector<std::string> Hub::unnamed_in_view(const discord::Snapshot &s) const
 {
+    std::vector<std::string> out;
+    const Model &m = model(s);
     if (selected_.empty())
-        return static_cast<int>(home_layout(s).size());
-    const discord::Guild *g = discord::find_guild(s, selected_);
-    return g ? static_cast<int>(hub::channel_rows(s, *g, collapsed_.count(selected_) ? collapsed_.at(selected_)
-                                                                                      : std::set<std::string>{})
-                                    .size())
-             : 0;
-}
-
-std::vector<int> Hub::column_focusables(const discord::Snapshot &s) const
-{
-    std::vector<ColumnRow> rows;
-    if (selected_.empty())
-        rows = home_layout(s);
-    else if (const discord::Guild *g = discord::find_guild(s, selected_))
-        rows = guild_layout(hub::channel_rows(s, *g, collapsed_.count(selected_) ? collapsed_.at(selected_)
-                                                                                   : std::set<std::string>{}));
-    std::vector<int> out;
-    for (int i = 0; i < static_cast<int>(rows.size()); ++i)
-        if (rows[static_cast<std::size_t>(i)].focusable)
-            out.push_back(i);
-    return out;
-}
-
-std::vector<int> Hub::content_focusables(const discord::Snapshot &s) const
-{
-    std::vector<int> out;
-    if (!selected_.empty())
         return out;
-    const std::vector<hub::HomeRow> rows = hub::home_rows(s);
-    for (int i = 0; i < static_cast<int>(rows.size()); ++i)
-        if (rows[static_cast<std::size_t>(i)].focusable())
-            out.push_back(i);
+    const RowRange seen = hub::rows_in_view(m.column, column_scroll_.value, kHeaderH, kListBottom);
+    const RowRange near = hub::rows_near_view(m.column, column_scroll_.value, kHeaderH, kListBottom);
+    for (int pass = 0; pass < 2; ++pass)
+        for (int i = near.first; i < near.last; ++i)
+            if (const ChannelRow &r = m.channels[static_cast<std::size_t>(i)];
+                r.kind == ChannelRow::Kind::member && r.loading && seen.has(i) == (pass == 0))
+                out.push_back(r.id);
+    // The voice channel the focus is on shows its first people in the content too.
+    if (const int at = column_row(m); at >= 0 && m.channels[static_cast<std::size_t>(at)].kind == ChannelRow::Kind::voice)
+        for (int i = at + 1; i < std::min(at + 1 + kStageFaces, static_cast<int>(m.channels.size())); ++i)
+        {
+            const ChannelRow &r = m.channels[static_cast<std::size_t>(i)];
+            if (r.kind != ChannelRow::Kind::member)
+                break;
+            if (r.loading && !near.has(i))
+                out.push_back(r.id);
+        }
     return out;
 }
 
@@ -328,7 +407,19 @@ void Hub::update(const discord::Snapshot &s, const hui::InputFrame &input, float
     // The selected server may be gone (left, removed): back to Home.
     if (!selected_.empty() && !discord::find_guild(s, selected_))
         selected_.clear();
-    clock_ms_ += static_cast<std::int64_t>(dt * 1000.0f);
+    const double begun = clock_now_ms();
+    frame_ = {};
+    struct Timed // the update's share of the frame, however it returns
+    {
+        double begun, &out;
+        ~Timed()
+        {
+            out = clock_now_ms() - begun;
+        }
+    } timed{begun, frame_.update_ms};
+    clock_rest_ += dt * 1000.0f;
+    clock_ms_ += static_cast<std::int64_t>(clock_rest_);
+    clock_rest_ -= std::floor(clock_rest_);
     friend_requests_.sync(s, clock_ms_);
     note_left_ = std::max(0.0f, note_left_ - dt);
     if (mod_.active()) // the moderator sheet over the Hub takes the input
@@ -336,7 +427,8 @@ void Hub::update(const discord::Snapshot &s, const hui::InputFrame &input, float
         mod_.update(s, input, clock_ms_, feedback, requests_);
         return;
     }
-    const std::vector<RailItem> rail = hub::rail_items(s, open_folders_);
+    const Model &m = model(s); // holds until the next model(): what is opened below shows after it
+    const std::vector<RailItem> &rail = m.rail;
     rail_at_ = std::clamp(rail_at_, 0, static_cast<int>(rail.size()) - 1);
     // Keep the rail focus on the selected server (it may have moved: a folder closed, a reorder).
     if (zone_ != Zone::rail)
@@ -348,10 +440,10 @@ void Hub::update(const discord::Snapshot &s, const hui::InputFrame &input, float
                 rail_at_ = i;
         }
 
-    const std::vector<int> col = column_focusables(s);
+    const std::vector<int> &col = m.column_focus;
     int &col_at = column_at_[selected_];
     col_at = std::clamp(col_at, 0, std::max(0, static_cast<int>(col.size()) - 1));
-    const std::vector<int> people = content_focusables(s);
+    const std::vector<int> &people = m.content_focus;
     friend_at_ = std::clamp(friend_at_, 0, std::max(0, static_cast<int>(people.size()) - 1));
     const int dy = input.nav == Direction::down ? 1 : input.nav == Direction::up ? -1 : 0;
 
@@ -373,13 +465,14 @@ void Hub::update(const discord::Snapshot &s, const hui::InputFrame &input, float
         {
             int at = rail_at_;
             step(at, static_cast<int>(rail.size()));
-            select_rail(s, at);
+            select_rail(m, at);
         }
         const RailItem &it = rail[static_cast<std::size_t>(rail_at_)];
         if (input.is_pressed(Action::confirm) && it.kind == RailItem::Kind::folder)
         {
             if (!open_folders_.erase(it.id))
                 open_folders_.insert(it.id);
+            ++ui_;
             feedback.play(hui::audio::Cue::toggle);
         }
         else if ((input.is_pressed(Action::confirm) || input.nav == Direction::right) &&
@@ -412,7 +505,7 @@ void Hub::update(const discord::Snapshot &s, const hui::InputFrame &input, float
             }
             else if (!friends && input.is_pressed(Action::confirm))
             {
-                const std::vector<hub::DmRow> dms = hub::dm_rows(s);
+                const std::vector<hub::DmRow> &dms = m.dms;
                 const std::size_t i = static_cast<std::size_t>(row - 2);
                 if (i < dms.size())
                 {
@@ -426,12 +519,12 @@ void Hub::update(const discord::Snapshot &s, const hui::InputFrame &input, float
         if (!g || !input.is_pressed(Action::confirm))
             break;
         std::set<std::string> &collapsed = collapsed_[selected_];
-        const std::vector<ChannelRow> rows = hub::channel_rows(s, *g, collapsed);
-        const ChannelRow &r = rows[static_cast<std::size_t>(row)];
+        const ChannelRow &r = m.channels[static_cast<std::size_t>(row)];
         if (r.kind == ChannelRow::Kind::category)
         {
             if (!collapsed.erase(r.id))
                 collapsed.insert(r.id);
+            ++ui_;
             feedback.play(hui::audio::Cue::toggle);
         }
         else if (r.kind == ChannelRow::Kind::text)
@@ -458,9 +551,11 @@ void Hub::update(const discord::Snapshot &s, const hui::InputFrame &input, float
             feedback.play(hui::audio::Cue::back);
             break;
         }
+        const std::vector<hub::HomeRow> &rows = m.home;
         if (dy != 0)
+        {
             step(friend_at_, static_cast<int>(people.size()));
-        const std::vector<hub::HomeRow> rows = hub::home_rows(s);
+        }
         const hub::HomeRow &row = rows[static_cast<std::size_t>(people[static_cast<std::size_t>(friend_at_)])];
         if (row.kind == hub::HomeRow::Kind::request)
         {
@@ -549,26 +644,19 @@ void Hub::update(const discord::Snapshot &s, const hui::InputFrame &input, float
     }
     }
 
-    // Scroll each column to its focus.
+    // Scroll each column to its focus, as it is after the presses above.
+    const Model &now = model(s);
     keep_visible(rail_scroll_, kRailTop + rail_at_ * kRailStep - kRailR, 2 * kRailR, 24.0f, 1000.0f, dt);
-    if (!col.empty())
+    if (const int at = column_row(now); at >= 0)
     {
-        std::vector<ColumnRow> rows;
-        if (selected_.empty())
-            rows = home_layout(s);
-        else if (const discord::Guild *g = discord::find_guild(s, selected_))
-            rows = guild_layout(hub::channel_rows(s, *g, collapsed_[selected_]));
-        const int at = col[static_cast<std::size_t>(std::clamp(column_at_[selected_], 0, static_cast<int>(col.size()) - 1))];
-        if (at < static_cast<int>(rows.size()))
-            keep_visible(column_scroll_, rows[static_cast<std::size_t>(at)].y, rows[static_cast<std::size_t>(at)].h,
-                         kListTop, kListBottom, dt);
+        const ColumnRow &r = now.column[static_cast<std::size_t>(at)];
+        keep_visible(column_scroll_, r.y, r.h, kListTop, kListBottom, dt);
     }
-    if (!people.empty() && selected_.empty())
+    if (const int at = content_row(now); at >= 0)
     {
-        const std::vector<ColumnRow> rows = friends_layout(hub::home_rows(s));
-        const ColumnRow &r = rows[static_cast<std::size_t>(people[static_cast<std::size_t>(friend_at_)])];
+        const ColumnRow &r = now.content[static_cast<std::size_t>(at)];
         // On the first row everything above it (Active Now's header) stays in view with it.
-        const float top = friend_at_ == 0 ? rows.front().y : r.y;
+        const float top = friend_at_ == 0 ? now.content.front().y : r.y;
         keep_visible(content_scroll_, top, r.y + r.h - top, kContentTop, kContentBottom, dt);
     }
 }
@@ -577,18 +665,53 @@ void Hub::update(const discord::Snapshot &s, const hui::InputFrame &input, float
 
 void Hub::draw(const discord::Snapshot &s, DrawList &list) const
 {
-    prefetch_faces(ink_, s, selected_); // first: what is on screen asks after, and is fetched first
+    const double begun = clock_now_ms();
+    pictures_.begin_frame();
+    const Model &m = model(s);
+    frame_.drawn = 0;
     list.rounded_rect({0, 0, 1920, 1080}, 0.0f, kGround);
     draw_content(s, list);
     draw_column(s, list);
     draw_rail(s, list);
     mod_.draw(s, ink_, list);
+    fetch_ahead(s); // last: what is on screen has had its turn
+    frame_.mode = selected_.empty() ? "home" : "server";
+    frame_.page = selected_;
+    frame_.rows = static_cast<int>(m.column.size() + m.content.size());
+    frame_.pictures = pictures_.started();
+    frame_.loading = static_cast<int>(unnamed_in_view(s).size());
+    frame_.draw_ms = clock_now_ms() - begun;
+    if (std::string line = timing_.add(frame_, clock_ms_); !line.empty())
+        timing_line_ = std::move(line);
+}
+
+// Pictures just out of view, so they are there when the user gets to them: a screen's worth up and
+// down the lists shown, with what this frame's few places have left.
+void Hub::fetch_ahead(const discord::Snapshot &s) const
+{
+    if (!ink_.art.remote)
+        return;
+    const Model &m = model(s);
+    auto want = [&](const discord::User *u) {
+        if (u && !u->avatar_url.empty() && !pictures_.known(u->avatar_url))
+            ink_.art.remote(u->avatar_url);
+    };
+    const RowRange column = hub::rows_near_view(m.column, column_scroll_.value, kHeaderH, kListBottom);
+    for (int i = column.first; i < column.last && !pictures_.full(); ++i)
+        if (!selected_.empty())
+            want(m.channels[static_cast<std::size_t>(i)].user);
+        else if (i >= 2 && i - 2 < static_cast<int>(m.dms.size()))
+            want(m.people.find(m.dms[static_cast<std::size_t>(i - 2)].user_id));
+    const RowRange content = hub::rows_near_view(m.content, content_scroll_.value, kHeaderH, kContentBottom);
+    for (int i = content.first; i < content.last && !pictures_.full(); ++i)
+        want(m.home[static_cast<std::size_t>(i)].user);
 }
 
 void Hub::draw_rail(const discord::Snapshot &s, DrawList &list) const
 {
     list.rounded_rect({0, 0, kRailW, 1080}, 0.0f, kRailGround);
-    const std::vector<RailItem> rail = hub::rail_items(s, open_folders_);
+    const Model &m = model(s);
+    const std::vector<RailItem> &rail = m.rail;
     const float cx = kRailW * 0.5f;
     list.push_clip({0, 0, kRailW, 1080});
     // An open folder's servers sit on one plate, tinted with the folder's colour.
@@ -612,24 +735,16 @@ void Hub::draw_rail(const discord::Snapshot &s, DrawList &list) const
             continue;
         const bool selected = (it.kind == RailItem::Kind::home && selected_.empty()) ||
                               (it.kind == RailItem::Kind::guild && it.id == selected_);
-        int unread = 0;
-        bool dot = false;
-        hub::GuildVoice in_voice;
+        const RailMark &mark = m.marks[i];
         switch (it.kind)
         {
         case RailItem::Kind::home:
             list.circle(cx, cy, kRailR, selected ? kCoral : kRaisedHigh);
             home_glyph(list, cx, cy, kRailR * 1.05f, selected ? kOnCoral : kText, selected ? kCoral : kRaisedHigh);
-            for (const discord::Conversation &c : s.dms)
-                unread += c.unread;
             break;
         case RailItem::Kind::guild: {
             const discord::Guild &g = s.guilds[static_cast<std::size_t>(it.guild)];
             art_circle(list, ink_, g.art, hui::gfx::first_letter(g.name), cx, cy, kRailR, g.icon_url);
-            unread = g.unread;
-            for (const discord::Channel &c : g.channels)
-                dot |= c.has_unread;
-            in_voice = hub::guild_voice(s, g);
             break;
         }
         case RailItem::Kind::folder: {
@@ -651,8 +766,6 @@ void Hub::draw_rail(const discord::Snapshot &s, DrawList &list) const
                         art_circle(list, ink_, g->art, hui::gfx::first_letter(g->name), gx, gy, 12.0f, g->icon_url);
                         ++n;
                     }
-                unread = hub::folder_unread(s, f);
-                in_voice = hub::folder_voice(s, f);
             }
             break;
         }
@@ -660,12 +773,12 @@ void Hub::draw_rail(const discord::Snapshot &s, DrawList &list) const
         // Selected: a bar on the rail's edge, in the app's accent. Unread: a short one.
         if (selected)
             list.rounded_rect({0.0f, cy - 22.0f, 6.0f, 44.0f}, 3.0f, kCoral);
-        else if (dot || unread > 0)
+        else if (mark.dot || mark.unread > 0)
             list.rounded_rect({0.0f, cy - 6.0f, 5.0f, 12.0f}, 2.5f, kText);
-        if (unread > 0)
-            count_badge(list, ink_, unread, cx + kRailR + 6.0f, cy + kRailR - 8.0f, 30.0f);
-        if (in_voice.active())
-            voice_badge(list, cx, cy, in_voice.mine);
+        if (mark.unread > 0)
+            count_badge(list, ink_, mark.unread, cx + kRailR + 6.0f, cy + kRailR - 8.0f, 30.0f);
+        if (mark.voice.active())
+            voice_badge(list, cx, cy, mark.voice.mine);
         if (zone_ == Zone::rail && static_cast<int>(i) == rail_at_)
             focus_outline(list, {cx - kRailR - 6.0f, cy - kRailR - 6.0f, 2 * kRailR + 12.0f, 2 * kRailR + 12.0f},
                           it.kind == RailItem::Kind::folder ? 26.0f : kRailR + 6.0f, 1.0f);
@@ -692,15 +805,10 @@ void Hub::draw_rail(const discord::Snapshot &s, DrawList &list) const
 
 std::string Hub::rail_tooltip(const discord::Snapshot &s, std::int64_t now_ms) const
 {
-    const std::vector<RailItem> rail = hub::rail_items(s, open_folders_);
-    if (zone_ != Zone::rail || rail_at_ < 0 || rail_at_ >= static_cast<int>(rail.size()))
+    const Model &m = model(s);
+    if (zone_ != Zone::rail || rail_at_ < 0 || rail_at_ >= static_cast<int>(m.rail.size()))
         return {};
-    const RailItem &it = rail[static_cast<std::size_t>(rail_at_)];
-    hub::GuildVoice v;
-    if (it.kind == RailItem::Kind::guild)
-        v = hub::guild_voice(s, s.guilds[static_cast<std::size_t>(it.guild)]);
-    else if (it.kind == RailItem::Kind::folder && !it.open)
-        v = hub::folder_voice(s, s.folders[static_cast<std::size_t>(it.folder)]);
+    const hub::GuildVoice &v = m.marks[static_cast<std::size_t>(rail_at_)].voice;
     std::string tip = hub::voice_tooltip(v);
     if (v.mine)
         if (const std::string timer = discord::call_timer(s.voice, now_ms); !timer.empty())
@@ -723,18 +831,16 @@ void Hub::draw_home_column(const discord::Snapshot &s, DrawList &list) const
     const float x = kColX + 20.0f, w = kColW - 40.0f;
     ui::text(list, ink_.fonts.display, "Home", x, 76.0f, 44.0f, kText);
     list.rounded_rect({kColX, kHeaderH - 2.0f, kColW, 2.0f}, 0.0f, kLine);
-    const std::vector<ColumnRow> rows = home_layout(s);
-    const std::vector<hub::DmRow> dms = hub::dm_rows(s);
-    const std::vector<int> col = column_focusables(s);
-    const int at = col.empty() ? -1 : col[static_cast<std::size_t>(std::clamp(
-                                           column_at_.count("") ? column_at_.at("") : 0, 0, static_cast<int>(col.size()) - 1))];
+    const Model &m = model(s);
+    const std::vector<hub::DmRow> &dms = m.dms;
+    const int at = column_row(m);
     list.push_clip({kColX, kHeaderH, kColW, kListBottom - kHeaderH});
-    for (int i = 0; i < static_cast<int>(rows.size()); ++i)
+    const RowRange view = hub::rows_in_view(m.column, column_scroll_.value, kHeaderH, kListBottom);
+    frame_.drawn += view.size();
+    for (int i = view.first; i < view.last; ++i)
     {
-        const ColumnRow &r = rows[static_cast<std::size_t>(i)];
+        const ColumnRow &r = m.column[static_cast<std::size_t>(i)];
         const float y = r.y - column_scroll_.value;
-        if (y > kListBottom || y + r.h < kHeaderH)
-            continue;
         const Rect rect{x - 8.0f, y + 4.0f, w + 16.0f, r.h - 8.0f};
         const bool focused = zone_ == Zone::column && i == at;
         if (i == 0)
@@ -761,7 +867,7 @@ void Hub::draw_home_column(const discord::Snapshot &s, DrawList &list) const
             }
             else
             {
-                discord::User face = face_of(s, d.user_id, d.title);
+                discord::User face = face_of(m.people, d.user_id, d.title);
                 face.voice_room.clear();
                 avatar(list, ink_, face, acx, rect.cy(), 24.0f);
             }
@@ -780,7 +886,7 @@ void Hub::draw_home_column(const discord::Snapshot &s, DrawList &list) const
                      bold ? kText : kDim);
             std::string sub = d.group ? "Group" : std::string();
             if (!d.group)
-                if (const discord::User *u = discord::find_user(s, d.user_id))
+                if (const discord::User *u = m.people.find(d.user_id))
                     sub = hub::activity_line(*u);
             if (d.in_call)
                 sub = "Call in progress";
@@ -801,23 +907,17 @@ void Hub::draw_guild_column(const discord::Snapshot &s, const discord::Guild &g,
     ui::text(list, ink_.fonts.display, fit(ink_.fonts.display, g.name, 40.0f, w), x, 74.0f, 40.0f, kText);
     ui::text(list, ink_.fonts.regular, compact(g.members) + " members", x, 102.0f, 20.0f, kFaint);
     list.rounded_rect({kColX, kHeaderH - 2.0f, kColW, 2.0f}, 0.0f, kLine);
-    const auto collapsed = collapsed_.find(g.id);
-    const std::vector<ChannelRow> rows =
-        hub::channel_rows(s, g, collapsed == collapsed_.end() ? std::set<std::string>{} : collapsed->second);
-    const std::vector<ColumnRow> layout = guild_layout(rows);
-    const std::vector<int> col = column_focusables(s);
-    const auto pos = column_at_.find(g.id);
-    const int at = col.empty() ? -1
-                               : col[static_cast<std::size_t>(std::clamp(pos == column_at_.end() ? 0 : pos->second, 0,
-                                                                         static_cast<int>(col.size()) - 1))];
+    const Model &m = model(s);
+    const std::vector<ChannelRow> &rows = m.channels;
+    const int at = column_row(m);
     list.push_clip({kColX, kHeaderH, kColW, kListBottom - kHeaderH});
-    for (int i = 0; i < static_cast<int>(rows.size()); ++i)
+    const RowRange view = hub::rows_in_view(m.column, column_scroll_.value, kHeaderH, kListBottom);
+    frame_.drawn += view.size();
+    for (int i = view.first; i < view.last; ++i)
     {
         const ChannelRow &r = rows[static_cast<std::size_t>(i)];
-        const ColumnRow &l = layout[static_cast<std::size_t>(i)];
+        const ColumnRow &l = m.column[static_cast<std::size_t>(i)];
         const float y = l.y - column_scroll_.value;
-        if (y > kListBottom || y + l.h < kHeaderH)
-            continue;
         const bool focused = zone_ == Zone::column && i == at;
         const Rect rect{x - 8.0f, y + 3.0f, w + 16.0f, l.h - 6.0f};
         if (focused || (r.kind != ChannelRow::Kind::member && r.connected))
@@ -869,23 +969,15 @@ void Hub::draw_guild_column(const discord::Snapshot &s, const discord::Guild &g,
             break;
         }
         case ChannelRow::Kind::member: {
-            discord::User face = face_of(s, r.id, r.name);
+            discord::User face = face_of(m.people, r.id, r.name);
             face.voice_room.clear();
-            bool speaking = false, muted = false;
-            if (const auto seats = s.seats.find(r.channel_id); seats != s.seats.end())
-                for (const discord::VoiceSeat &seat : seats->second)
-                    if (seat.user_id == r.id)
-                    {
-                        speaking = seat.speaking || s.voice.speaking.count(r.id) > 0;
-                        muted = seat.muted || seat.deafened;
-                    }
-            if (speaking)
+            if (r.speaking)
                 list.ring(x + 58.0f, rect.cy(), 17.0f, 3.0f, kOnline);
             avatar(list, ink_, face, x + 58.0f, rect.cy(), 14.0f, false);
             // Not known yet: "Loading…" in the faint ink, repainted with the name when it lands.
             // After the name, right to left as desktop: muted, then the screen share and the camera.
             float mx = x + w - 14.0f;
-            if (muted)
+            if (r.muted)
             {
                 mic_off(list, mx, rect.cy(), 20.0f, kFaint);
                 mx -= 30.0f;
@@ -961,11 +1053,9 @@ void Hub::draw_content(const discord::Snapshot &s, DrawList &list) const
     {
         // What Cross does on the focused row: an Active Now row joins (or shows the person).
         const hub::HomeRow *row = nullptr;
-        const std::vector<hub::HomeRow> rows = hub::home_rows(s);
-        const std::vector<int> people = content_focusables(s);
-        if (!people.empty())
-            row = &rows[static_cast<std::size_t>(people[static_cast<std::size_t>(
-                std::clamp(friend_at_, 0, static_cast<int>(people.size()) - 1))])];
+        const Model &m = model(s);
+        if (const int at = content_row(m); at >= 0)
+            row = &m.home[static_cast<std::size_t>(at)];
         if (row && row->kind == hub::HomeRow::Kind::active)
             hints[n++] = {ui::Button::cross, row->active.joinable() ? "Join" : "Show"};
         else if (row && row->kind == hub::HomeRow::Kind::request)
@@ -999,20 +1089,20 @@ void Hub::draw_friends(const discord::Snapshot &s, DrawList &list) const
     ui::text(list, ink_.fonts.regular, sub, x + w, 74.0f, 22.0f, kDim, gfx::Align::right);
     list.rounded_rect({kContentX, kHeaderH - 2.0f, kContentW, 2.0f}, 0.0f, kLine);
 
-    const std::vector<hub::HomeRow> rows = hub::home_rows(s);
-    const std::vector<ColumnRow> layout = friends_layout(rows);
-    const std::vector<int> people = content_focusables(s);
-    const int at = people.empty() ? -1 : people[static_cast<std::size_t>(std::clamp(friend_at_, 0, static_cast<int>(people.size()) - 1))];
-    bool any_friend = false;
+    const Model &m = model(s);
+    const std::vector<hub::HomeRow> &rows = m.home;
+    const int at = content_row(m);
+    const bool any_friend = std::any_of(rows.begin(), rows.end(), [](const hub::HomeRow &r) {
+        return r.kind == hub::HomeRow::Kind::person;
+    });
     list.push_clip({kContentX, kHeaderH, kContentW, kContentBottom - kHeaderH});
-    for (int i = 0; i < static_cast<int>(rows.size()); ++i)
+    const RowRange view = hub::rows_in_view(m.content, content_scroll_.value, kHeaderH, kContentBottom);
+    frame_.drawn += view.size();
+    for (int i = view.first; i < view.last; ++i)
     {
         const hub::HomeRow &r = rows[static_cast<std::size_t>(i)];
-        const ColumnRow &l = layout[static_cast<std::size_t>(i)];
-        any_friend |= r.kind == hub::HomeRow::Kind::person;
+        const ColumnRow &l = m.content[static_cast<std::size_t>(i)];
         const float y = l.y - content_scroll_.value;
-        if (y > kContentBottom || y + l.h < kHeaderH)
-            continue;
         if (r.kind == hub::HomeRow::Kind::header)
         {
             ui::text(list, ink_.fonts.semibold, std::string(r.label) + " — " + std::to_string(r.count), x, y + 40.0f,
@@ -1142,7 +1232,7 @@ void Hub::draw_friends(const discord::Snapshot &s, DrawList &list) const
             focus_outline(list, rect, 14.0f, 1.0f);
     }
     if (!any_friend) // below Active Now's quiet card
-        empty_note(list, ink_, {x, layout.back().y + layout.back().h + 24.0f - content_scroll_.value, w, 200.0f},
+        empty_note(list, ink_, {x, m.content.back().y + m.content.back().h + 24.0f - content_scroll_.value, w, 200.0f},
                    "No friends yet", "Friends you add on Discord show up here.");
     list.pop_clip();
     if (note_left_ > 0.0f)
@@ -1155,15 +1245,11 @@ void Hub::draw_friends(const discord::Snapshot &s, DrawList &list) const
 void Hub::draw_channel(const discord::Snapshot &s, const discord::Guild &g, DrawList &list) const
 {
     const float x = kContentX + 48.0f, w = kContentW - 96.0f;
-    const auto collapsed = collapsed_.find(g.id);
-    const std::vector<ChannelRow> rows =
-        hub::channel_rows(s, g, collapsed == collapsed_.end() ? std::set<std::string>{} : collapsed->second);
-    const std::vector<int> col = column_focusables(s);
-    const auto pos = column_at_.find(g.id);
+    const Model &m = model(s);
+    const std::vector<ChannelRow> &rows = m.channels;
     const ChannelRow *r = nullptr;
-    if (!col.empty())
-        r = &rows[static_cast<std::size_t>(
-            col[static_cast<std::size_t>(std::clamp(pos == column_at_.end() ? 0 : pos->second, 0, static_cast<int>(col.size()) - 1))])];
+    if (const int at = column_row(m); at >= 0)
+        r = &rows[static_cast<std::size_t>(at)];
     if (r && r->kind == ChannelRow::Kind::member) // a moderatable occupant: show their voice channel
         for (const ChannelRow &v : rows)
             if (v.kind == ChannelRow::Kind::voice && v.id == r->channel_id)
@@ -1193,9 +1279,9 @@ void Hub::draw_channel(const discord::Snapshot &s, const discord::Guild &g, Draw
             {
                 const float cx = x + 90.0f + static_cast<float>(i % 5) * 230.0f;
                 const float cy = 260.0f + static_cast<float>(i / 5) * 230.0f;
-                if (cy > 900.0f)
+                if (i == kStageFaces)
                     break;
-                discord::User face = face_of(s, seat.user_id, {});
+                discord::User face = face_of(m.people, seat.user_id, {});
                 face.voice_room.clear();
                 if (seat.speaking || s.voice.speaking.count(seat.user_id))
                     list.ring(cx, cy, 72.0f, 5.0f, kOnline);
@@ -1240,15 +1326,15 @@ void Hub::draw_channel(const discord::Snapshot &s, const discord::Guild &g, Draw
     const std::size_t first = ms.size() > 9 ? ms.size() - 9 : 0;
     for (std::size_t i = first; i < ms.size(); ++i, y += 88.0f)
     {
-        const discord::Message &m = ms[i];
-        discord::User face = face_of(s, m.author_id, m.author_name);
+        const discord::Message &message = ms[i];
+        discord::User face = face_of(m.people, message.author_id, message.author_name);
         if (face.avatar_url.empty())
-            face.avatar_url = m.author_avatar_url;
+            face.avatar_url = message.author_avatar_url;
         face.voice_room.clear();
         avatar(list, ink_, face, x + 26.0f, y + 6.0f, 24.0f, false);
         const float nw = ui::text(list, ink_.fonts.semibold, face.name, x + 66.0f, y, 22.0f, kText);
-        ui::text(list, ink_.fonts.regular, ago(s.now_ms, m.time_ms), x + 66.0f + nw + 14.0f, y, 18.0f, kFaint);
-        std::string line = discord::plain_text(m);
+        ui::text(list, ink_.fonts.regular, ago(s.now_ms, message.time_ms), x + 66.0f + nw + 14.0f, y, 18.0f, kFaint);
+        std::string line = discord::plain_text(message);
         for (char &ch : line)
             if (ch == '\n')
                 ch = ' ';

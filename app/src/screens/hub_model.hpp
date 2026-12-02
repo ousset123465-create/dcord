@@ -17,6 +17,8 @@
 #include <cctype>
 #include <set>
 #include <string>
+#include <string_view>
+#include <unordered_map>
 #include <vector>
 
 #include "discord/friend_requests.hpp"
@@ -24,9 +26,34 @@
 #include "discord/model.hpp"
 #include "discord/occupant_badges.hpp"
 #include "discord/order.hpp"
+#include "screens/hub_view.hpp"
 
 namespace screens::hub
 {
+
+// Everyone the snapshot knows, by id. find_user walks Snapshot::friends (which holds everyone seen
+// in voice, not only friends): with hundreds of people in a server's voice channels a lookup per
+// row is quadratic. Keeps pointers into the snapshot: built for one and dropped with it.
+class People
+{
+  public:
+    People() = default;
+    explicit People(const discord::Snapshot &s)
+    {
+        by_id_.reserve(s.friends.size() + 1);
+        by_id_.emplace(s.me.id, &s.me);
+        for (const discord::User &u : s.friends)
+            by_id_.emplace(u.id, &u); // the first of an id stays, as find_user answers
+    }
+    const discord::User *find(std::string_view id) const
+    {
+        const auto it = by_id_.find(id);
+        return it == by_id_.end() ? nullptr : it->second;
+    }
+
+  private:
+    std::unordered_map<std::string_view, const discord::User *> by_id_;
+};
 
 // ---- the rail ----
 struct RailItem
@@ -210,18 +237,53 @@ struct ChannelRow
     bool camera = false;    // member: camera on (discord/occupant_badges.hpp), drawn after the name
     bool screen = false;    // member: screen share or Go Live
     bool moderatable = false; // member: the guild's bits give us moderator actions on them
+    bool speaking = false;  // member: heard lately
+    bool muted = false;     // member: muted or deafened (their own, or a moderator's)
+    const discord::User *user = nullptr; // member: their user object, null while unknown
     bool focusable() const
     {
         return kind != Kind::member || moderatable; // occupants are skipped unless there is something to do
     }
 };
 
+// Whether mod::items would offer anything on someone seated in g, without its search for the seat.
+inline bool seat_moderatable(const discord::Snapshot &s, const discord::Guild &g, const std::string &user_id)
+{
+    using namespace discord::mod;
+    const std::uint64_t p = permissions_of(g);
+    return p != 0 && !user_id.empty() &&
+           (has(p, kMute) || has(p, kDeafen) || (has(p, kMove) && g.rooms.size() > 1) ||
+            (has(p, kKick) && user_id != s.me.id));
+}
+
+// discord::occupant_marks for a seat whose user is already looked up (the same rules: the voice
+// state's flags, our call's video list, a friend's Go Live there).
+inline discord::OccupantMarks seat_marks(const discord::Snapshot &s, const std::string &channel_id,
+                                         const discord::VoiceSeat &seat, const discord::User *u)
+{
+    discord::OccupantMarks m;
+    m.camera = discord::seat_flag_video(seat);
+    m.screen = discord::seat_flag_stream(seat);
+    const bool our_call = s.voice.active() && s.voice.channel_id == channel_id;
+    const bool shared = our_call && s.voice.screens.count(seat.user_id) > 0;
+    if (our_call)
+    {
+        m.camera = m.camera || s.voice.cameras.count(seat.user_id) > 0;
+        m.screen = m.screen || shared;
+    }
+    if (u && u->streaming && u->voice_channel_id == channel_id)
+        m.screen = true;
+    if (m.screen && m.camera && shared && !discord::seat_flag_video(seat))
+        m.camera = false;
+    return m;
+}
+
 // One server's channels as Discord lists them: channels without a category first, then each
 // category by position; in each, text before voice, by position. A collapsed category hides its
 // channels except the voice channel we are connected to, as the official client does. Voice
 // channels list everyone in them below (their count is shown even when empty: 0).
 inline std::vector<ChannelRow> channel_rows(const discord::Snapshot &s, const discord::Guild &g,
-                                            const std::set<std::string> &collapsed)
+                                            const std::set<std::string> &collapsed, const People &people)
 {
     struct Item
     {
@@ -298,18 +360,26 @@ inline std::vector<ChannelRow> channel_rows(const discord::Snapshot &s, const di
                 m.kind = ChannelRow::Kind::member;
                 m.id = seat.user_id;
                 m.channel_id = r.id;
-                const discord::User *u = discord::find_user(s, seat.user_id);
+                const discord::User *u = people.find(seat.user_id);
+                m.user = u;
                 m.loading = seat.user_id != s.me.id && (!u || u->loading || u->name.empty());
                 m.name = m.loading ? discord::loading_user(seat.user_id).name : u ? u->name : s.me.name;
                 m.connected = seat.user_id == s.me.id;
-                const discord::OccupantMarks marks = discord::occupant_marks(s, r.id, seat);
+                m.speaking = seat.speaking || s.voice.speaking.count(seat.user_id) > 0;
+                m.muted = seat.muted || seat.deafened;
+                const discord::OccupantMarks marks = seat_marks(s, r.id, seat, u);
                 m.camera = marks.camera;
                 m.screen = marks.screen;
-                m.moderatable = !discord::mod::items(s, g, seat.user_id).empty();
-                out.push_back(m);
+                m.moderatable = seat_moderatable(s, g, seat.user_id);
+                out.push_back(std::move(m));
             }
     }
     return out;
+}
+inline std::vector<ChannelRow> channel_rows(const discord::Snapshot &s, const discord::Guild &g,
+                                            const std::set<std::string> &collapsed)
+{
+    return channel_rows(s, g, collapsed, People(s));
 }
 
 // ---- Home: the DM column and the friends list ----
@@ -329,6 +399,9 @@ struct DmRow
 inline std::vector<DmRow> dm_rows(const discord::Snapshot &s)
 {
     std::vector<DmRow> out;
+    std::set<std::string_view> direct; // one-to-one DMs
+    for (const auto &[user, channel] : s.dm_by_user)
+        direct.insert(channel);
     for (const discord::Conversation &c : s.dms)
     {
         DmRow row;
@@ -336,9 +409,7 @@ inline std::vector<DmRow> dm_rows(const discord::Snapshot &s)
         row.title = c.title;
         row.unread = c.unread;
         row.time_ms = c.time_ms;
-        bool one_to_one = false;
-        for (const auto &[user, channel] : s.dm_by_user)
-            one_to_one |= channel == c.channel_id;
+        const bool one_to_one = direct.count(c.channel_id) > 0;
         row.group = !one_to_one;
         row.user_id = one_to_one ? c.user_id : std::string();
         const auto seats = s.seats.find(c.channel_id);
@@ -460,6 +531,11 @@ inline std::vector<ActiveRow> active_now(const discord::Snapshot &s)
         ActiveRow row;
     };
     std::vector<Ranked> found;
+    // Where each person sits: one pass, not a search of every voice channel for every friend.
+    std::unordered_map<std::string_view, const std::string *> seated;
+    for (const auto &[ch, seats] : s.seats)
+        for (const discord::VoiceSeat &seat : seats)
+            seated[seat.user_id] = &ch;
     for (const discord::User &u : s.friends)
     {
         if (!u.is_friend)
@@ -470,10 +546,8 @@ inline std::vector<ActiveRow> active_now(const discord::Snapshot &s)
         std::string channel = u.voice_channel_id, guild = u.voice_guild_id;
         std::string room = u.voice_room, server = u.voice_guild_name;
         if (channel.empty())
-            for (const auto &[ch, seats] : s.seats)
-                for (const discord::VoiceSeat &seat : seats)
-                    if (seat.user_id == u.id)
-                        channel = ch;
+            if (const auto at = seated.find(u.id); at != seated.end())
+                channel = *at->second;
         if (!channel.empty() && (guild.empty() || room.empty()))
             for (const discord::Guild &g : s.guilds)
                 for (const discord::Room &r : g.rooms)

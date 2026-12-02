@@ -11,6 +11,8 @@
 #include <vector>
 
 #include "app/concept.hpp"
+#include "discord/call_clock.hpp"
+#include "platform/ps5/system.hpp"
 #include "screens/draw.hpp"
 #include "screens/chat.hpp"
 #include "screens/home.hpp"
@@ -651,19 +653,26 @@ class DiscordApp final : public app::Concept
             overlay_prompt_ = overlay_asked_ = true;
             feedback.play(hui::audio::Cue::modal_open);
         }
-        // The server on screen (the Hub's selection, or the server page): the core resolves the
-        // people in its voice channels first, while the user is looking at them.
-        const std::string shown = route_ == Route::server ? server_.guild()
-                                  : route_ == Route::home ? hub_.selected()
-                                                          : focused_guild_;
-        if (shown != focused_guild_ && context_.snapshot.connection == discord::Connection::ready)
+        // The server on screen (the Hub's selection, or the server page) and who of it is in view
+        // without a name: the core asks Discord about them only (hub_view.hpp MemberAsk paces it).
+        if (context_.snapshot.connection == discord::Connection::ready)
         {
-            focused_guild_ = shown;
-            discord::Request r;
-            r.kind = discord::Request::Kind::focus_guild;
-            r.guild_id = shown;
-            requests.push_back(r);
+            const std::string shown = route_ == Route::server ? server_.guild()
+                                      : route_ == Route::home ? hub_.selected()
+                                                              : members_.guild();
+            const std::vector<std::string> unnamed =
+                route_ == Route::home ? hub_.unnamed_in_view(context_.snapshot) : std::vector<std::string>{};
+            if (members_.update(shown, unnamed, discord::steady_now_ms()))
+            {
+                discord::Request r;
+                r.kind = discord::Request::Kind::focus_guild;
+                r.guild_id = members_.guild();
+                r.content = members_.list();
+                requests.push_back(r);
+            }
         }
+        if (const std::string line = hub_.take_timing(); !line.empty())
+            hui::sys::log("[HUI] %s", line.c_str());
         for (const discord::Request &request : requests)
             context_.submit(request);
     }
@@ -751,7 +760,7 @@ class DiscordApp final : public app::Concept
     std::string dismissed_ring_;     // a ring answered or declined: hidden until it ends
     std::string cued_ring_;          // the ring whose chime has played
     bool from_server_ = false; // the open chat came from a server's page
-    std::string focused_guild_; // the server last sent as focus_guild ("" Home)
+    hub::MemberAsk members_;    // the server and people last sent as focus_guild
     bool quitting_ = false;    // the Quit question is up (Circle on Home)
     bool reinstall_quitting_ = false;
     bool overlay_prompt_ = false; // "Load the in-game overlay?" is up
