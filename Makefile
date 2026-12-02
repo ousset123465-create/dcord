@@ -102,7 +102,7 @@ endif
 # decoder stub (video_decode.c without HAVE_FFMPEG), so no other host target links FFmpeg.
 FFMPEG_HOST := .deps/ffmpeg/install/host
 ifneq ($(wildcard $(FFMPEG_HOST)/lib/libavcodec.a),)
-HOST_VDEC_TEST := $(HOST_BUILD)/video-decode-test
+HOST_VDEC_TEST := $(HOST_BUILD)/video-decode-test $(HOST_BUILD)/video-file-test $(HOST_BUILD)/stream-receive-test
 else
 HOST_VDEC_TEST :=
 endif
@@ -219,6 +219,7 @@ $(HOST_BUILD)/%.o: %.c
 
 test: $(HOST_BUILD)/png-decode-test $(HOST_BUILD)/sdp-server-test $(HOST_BUILD)/data-logs-test $(HOST_BUILD)/aacp-control-test $(HOST_BUILD)/selftest $(HOST_BUILD)/browser-storage-test $(HOST_BUILD)/client-read-state-test $(HOST_BUILD)/client-core-connection-test $(HOST_BUILD)/client-num-test $(HOST_BUILD)/hub-model-test $(HOST_BUILD)/hub-nav-test $(HOST_BUILD)/gif-frames-test $(HOST_BUILD)/audio-settings-test $(HOST_BUILD)/call-audio-test $(HOST_BUILD)/call-people-test $(HOST_BUILD)/video-frame-test $(HOST_BUILD)/video-viewer-test \
 		$(HOST_BUILD)/video-policy-test $(HOST_BUILD)/video-focus-test $(HOST_BUILD)/video-badge-test $(HOST_BUILD)/ui-batch-test \
+		$(HOST_BUILD)/video-orient-test $(HOST_BUILD)/stream-watch-test $(HOST_BUILD)/chat-video-dates-test $(HOST_BUILD)/hub-perf-test \
 		$(HOST_BUILD)/pcm-clients-test $(HOST_BUILD)/pcm-engine-test $(HOST_BUILD)/controller-prefs-test $(HOST_BUILD)/audio-route-test \
 		$(HOST_BUILD)/usb-owner-test $(HOST_BUILD)/headset-volume-test $(HOST_BUILD)/overlay-lists-test $(HOST_BUILD)/mic-agc-test $(HOST_BUILD)/bt-profile-test $(HOST_BUILD)/resample-test $(HOST_BUILD)/usb-headset-test $(HOST_BUILD)/call-mix-test $(HOST_BUILD)/uac-desc-test \
 		$(HOST_BUILD)/ds5-usb-test $(HOST_BUILD)/web-test $(HOST_BUILD)/gateway-test $(HOST_BUILD)/core-data-test $(HOST_BUILD)/update-test $(HOST_DAVE_TEST) $(HOST_VDEC_TEST) \
@@ -268,10 +269,19 @@ test: $(HOST_BUILD)/png-decode-test $(HOST_BUILD)/sdp-server-test $(HOST_BUILD)/
 	./$(HOST_BUILD)/video-focus-test
 	./$(HOST_BUILD)/video-badge-test
 	./$(HOST_BUILD)/ui-batch-test
+	./$(HOST_BUILD)/video-orient-test
+	./$(HOST_BUILD)/stream-watch-test
+	./$(HOST_BUILD)/chat-video-dates-test
+	./$(HOST_BUILD)/hub-perf-test app/assets/fonts
 	$(if $(HOST_DAVE_TEST),./$(HOST_BUILD)/dave-test)
 	$(if $(HOST_DAVE_TEST),./$(HOST_BUILD)/dave-video-test $(DAVE_VIDEO_VECTORS))
 	$(if $(HOST_DAVE_TEST),./$(HOST_BUILD)/dave-av-split-test > /dev/null)
 	$(if $(HOST_VDEC_TEST),./$(HOST_BUILD)/video-decode-test $(DAVE_VIDEO_VECTORS))
+	$(if $(HOST_VDEC_TEST),./$(HOST_BUILD)/video-file-test tests/data)
+	$(if $(HOST_VDEC_TEST),./$(HOST_BUILD)/stream-receive-test)
+
+# The Hub on a big server: hub-perf-test (in make test), and the hub-perf and hub-bench targets.
+include tests/hub_perf.mk
 
 # Controller audio: ownership, preference persistence, and physical-input forwarding.
 controller-audio-test:
@@ -483,6 +493,35 @@ $(HOST_BUILD)/video-viewer-test: tests/video_viewer.cpp app/src/discord/video_vi
 $(HOST_BUILD)/video-policy-test: tests/video_policy.c src/video_policy.h
 	@mkdir -p $(@D)
 	$(HOST_CC) $(HOST_SAN_FLAGS) -std=gnu11 -O1 -g -Wall -Wextra -Werror $(HOST_LEGACY_ASAN) -Isrc -o $@ tests/video_policy.c $(HOST_LDFLAGS)
+
+# Which way up a picture is (src/video_orient.h), watching a Go Live (src/stream_watch.h), the chat's
+# date rows and posted-video player (app/src/discord), and the core's player with real decoders.
+$(HOST_BUILD)/video-orient-test: tests/video_orient.c src/video_orient.h src/video_frame.h src/video_rtp.c src/video_rtp.h
+	@mkdir -p $(@D)
+	$(HOST_CC) $(HOST_SAN_FLAGS) -std=gnu11 -O1 -g -Wall -Wextra -Werror $(HOST_LEGACY_ASAN) -Isrc -o $@ tests/video_orient.c src/video_rtp.c $(HOST_LDFLAGS)
+
+$(HOST_BUILD)/stream-watch-test: tests/stream_watch.c src/stream_watch.h src/video_policy.h
+	@mkdir -p $(@D)
+	$(HOST_CC) $(HOST_SAN_FLAGS) -std=gnu11 -O1 -g -Wall -Wextra -Werror $(HOST_LEGACY_ASAN) -Isrc -o $@ tests/stream_watch.c $(HOST_LDFLAGS)
+
+$(HOST_BUILD)/chat-video-dates-test: tests/chat_video_dates.cpp app/src/discord/chat_dates.hpp app/src/discord/video_attachment.hpp app/src/discord/video_viewer.hpp app/src/discord/model.hpp
+	@mkdir -p $(@D)
+	$(CXX) $(HOST_LDFLAGS) $(HOST_CXXFLAGS) -std=c++20 -Wall -Wextra -Werror -g $(HOST_LEGACY_ASAN) -Iapp/src -o $@ $<
+
+$(HOST_BUILD)/video-file-test: tests/video_file.c src/video_file.c src/video_file.h src/video_mp4.h src/video_decode.c src/video_decode.h src/video_frame.h src/video_orient.h
+	@mkdir -p $(@D)
+	$(HOST_CC) $(HOST_SAN_FLAGS) -std=gnu11 -O1 -g -Wall -Wextra -Werror -DHAVE_FFMPEG -Isrc $(HOST_DAVE_INC) -I$(CJSON) -I$(FFMPEG_HOST)/include \
+		-o $@ tests/video_file.c src/video_decode.c $(FFMPEG_HOST)/lib/libavcodec.a $(FFMPEG_HOST)/lib/libavutil.a -lpthread -lm $(HOST_LDFLAGS)
+
+# A watched Go Live through the real engine, RTP in to picture out (the engine's objects, with the
+# decoder built against the host FFmpeg instead of the stub).
+$(HOST_BUILD)/stream-receive-test: tests/stream_receive.c src/video_decode.c src/voice_video.h src/video_rtp.c $(DAVE_TEST_LIB) $(patsubst %.c,$(HOST_BUILD)/%.o,$(HOST_DAVE_SRC))
+	@mkdir -p $(@D)
+	$(HOST_CC) $(HOST_CFLAGS) -Werror -DHAVE_FFMPEG -I$(FFMPEG_HOST)/include -c src/video_decode.c -o $(HOST_BUILD)/stream_receive_vdec.o
+	$(HOST_CC) $(HOST_CFLAGS) -Werror -c tests/stream_receive.c -o $(HOST_BUILD)/stream_receive.o
+	$(CXX) $(HOST_CXXFLAGS) -o $@ $(HOST_BUILD)/stream_receive.o $(HOST_BUILD)/stream_receive_vdec.o \
+		$(filter-out %/src/video_decode.o,$(filter %.o,$^)) $(FFMPEG_HOST)/lib/libavcodec.a $(FFMPEG_HOST)/lib/libavutil.a \
+		$(HOST_DAVE_LINK) -lpthread -lm $(HOST_LDFLAGS)
 
 $(HOST_BUILD)/video-focus-test: tests/video_focus.c src/video_policy.h
 	@mkdir -p $(@D)
