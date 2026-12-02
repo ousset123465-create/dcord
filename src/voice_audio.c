@@ -326,6 +326,14 @@ static DAVEEncryptorHandle encryptor;
 static int mute = 1, deaf = 0, system_mute;
 static int mic_wanted;
 static int64_t app_mic_ms, mic_wanted_ms;
+// The app's mic may keep sending bytes that are all zero: the PS5 hands a process that is not in
+// front digital silence (HYPOTHESIS: ovl21's log has 40 frames of "peak 0" from the app behind a
+// game; this mic's floor in front is a peak of about 30). Bytes alone then kept the relay's mic
+// (SceShellUI, always allowed) out. app_silent: the relay's mic is used although the app's is live.
+#define MIC_SILENT_MS 1500
+#define MIC_SILENT_RETRY_MS 30000
+static int app_silent;
+static int64_t app_heard_ms, relay_heard_ms, app_silent_ms, app_silent_retry_ms;
 static peer peers[MAX_PEERS];
 
 // our stream: counters never reset, so a key is never reused with a nonce
@@ -555,16 +563,58 @@ static void mic_wanted_update(void)
     mic_wanted = wanted;
 }
 
+static int pcm_heard(const uint8_t *b, size_t n)
+{
+    for (size_t i = 0; i < n; i++)
+        if (b[i])
+            return 1;
+    return 0;
+}
+
 static int app_mic_live(void)
 {
+    if (app_silent)
+        return 0;
     int64_t now = now_ms();
     return audio_clients.app.fd >= 0 &&
            ((app_mic_ms && now - app_mic_ms < 500) ||
             (mic_wanted && now - mic_wanted_ms < 1000));
 }
 
+// mu held, once a tick. Looks at the samples only, never at the app's focus. Back to the app when
+// its mic has sound and the relay's has none; otherwise whichever works stays (no switching back
+// and forth), and nothing here opens or closes the app's own mic.
+static void mic_silence_check(void)
+{
+    if (relay_client.fd < 0 || (relay_status_flags & 4) || audio_clients.app.fd < 0) {
+        app_silent = 0;
+        return;
+    }
+    const int64_t now = now_ms(), since = now - MIC_SILENT_MS;
+    if (!mic_wanted || input_owner != ROUTE_APP || mic_wanted_ms > since)
+        return;
+    if (!app_silent) {
+        if (input_fd == audio_clients.app.fd && now - app_mic_ms < 500 && app_heard_ms < since &&
+            now >= app_silent_retry_ms) {
+            app_silent = 1;
+            app_silent_ms = now;
+            LOG("voice mic: the app's mic gives only digital silence, using the relay's");
+        }
+    } else if (now - app_heard_ms < 200 && relay_heard_ms < since && app_silent_ms < since) {
+        app_silent = 0;
+        app_silent_retry_ms = now + MIC_SILENT_RETRY_MS;
+        LOG("voice mic: the app's mic has sound again and the relay's has none, using the app's");
+    }
+}
+
 static void client_discard(pcm_client *socket)
 {
+    if (socket == &audio_clients.app && socket->fd >= 0) { // unselected, but is there a voice in it?
+        uint8_t peek[4096];
+        const ssize_t n = recv(socket->fd, peek, sizeof peek, MSG_PEEK | MSG_DONTWAIT);
+        if (n > 0 && pcm_heard(peek, (size_t)n))
+            app_heard_ms = now_ms();
+    }
     if (pcm_clients_discard(socket) && socket == &audio_clients.app)
         app_mic_ms = now_ms();
 }
@@ -677,6 +727,8 @@ static int relay_frame(void *context, uint8_t type, uint8_t flags, const uint8_t
     } else if (type == 'M') {
         if (n & 1) return 0;
         relay_mic_bytes += n;
+        if (pcm_heard(data, n))
+            relay_heard_ms = now_ms();
         if (!relay_discarding && input_owner == ROUTE_APP && input_fd == relay_client.fd) {
             mic_push(data, n);
             st_mic_bytes += n;
@@ -866,7 +918,7 @@ static void check_pending(void)
         pending_drop();
         return;
     }
-    if (!pending_usb) app_mic_ms = 0;
+    if (!pending_usb) app_mic_ms = app_silent = app_silent_retry_ms = 0; // a new call: the app's mic first
     client_flags();
     external_select();
     pending_fd = -1;
@@ -919,7 +971,11 @@ static void read_mic(void)
         for (int i = 0; i < 8 && socket->fd >= 0; ++i) {
             ssize_t r = recv(socket->fd, buf, sizeof buf, MSG_DONTWAIT);
             if (r > 0) {
-                if (!usb) app_mic_ms = now_ms();
+                if (!usb) {
+                    app_mic_ms = now_ms();
+                    if (pcm_heard(buf, (size_t)r))
+                        app_heard_ms = app_mic_ms;
+                }
                 socket->mic_phase ^= (unsigned)(r & 1);
                 size_t skip = mic_skip ? 1u : 0u;
                 mic_skip = 0;
@@ -2982,6 +3038,7 @@ static void tick(void)
     external_select();
     read_mic();
     relay_read();
+    mic_silence_check();
     external_select();
     relay_tick();
     read_ext_mic();
