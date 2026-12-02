@@ -37,6 +37,8 @@ All notable changes to this project are documented here. The format follows
 
 ### Fixed
 
+- Everyone in a call could go silent and their cameras black when somebody left shortly after
+  you joined, until you rejoined. A watched Go Live recovers from the same trouble too.
 - Opening the app could occasionally freeze the console's home screen until a reboot.
 - Quitting and reopening the app within a few seconds no longer shows Reconnecting.
 - In-app message banners show again on consoles whose clock has drifted from Discord's.

@@ -1,0 +1,50 @@
+Say what is missing instead of throwing a bare bad_optional_access.
+
+Dcord's own, on top of 0001. The two optionals a commit from the server can leave empty in mlspp 1cc50a1
+(src/state.cpp:1631 must_resolve, src/treekem.cpp:294 decap) become a ProtocolError that names the value.
+libdave's ProcessCommit (cpp/src/mls/session.cpp:415 at v1.2.1) catches both the same way: the commit is
+refused, the session keeps its state, and voice.c / stream.c ask to be added again (op 31, reset, op 26).
+Only the text of the log line changes. "voice: DAVE ProcessCommit: bad_optional_access" in the console log
+could not say which of the two it was. Related: https://github.com/discord/libdave/issues/18
+
+diff --git a/src/state.cpp b/src/state.cpp
+index 51e345d..6dccc8e 100644
+--- a/src/state.cpp
++++ b/src/state.cpp
+@@ -1628,7 +1628,14 @@ State::must_resolve(const std::vector<ProposalOrRef>& ids,
+                     std::optional<LeafIndex> sender_index) const
+ {
+   auto must_resolve = [&](const auto& id) {
+-    return opt::get(resolve(id, sender_index));
++    auto maybe_proposal = resolve(id, sender_index);
++    if (!maybe_proposal) {
++      throw ProtocolError("Commit cites a proposal that is not queued (" +
++                          std::to_string(ids.size()) + " cited, " +
++                          std::to_string(_pending_proposals.size()) +
++                          " queued)");
++    }
++    return opt::get(maybe_proposal);
+   };
+   return stdx::transform<CachedProposal>(ids, must_resolve);
+ }
+diff --git a/src/treekem.cpp b/src/treekem.cpp
+index 0ed0495..3ead479 100644
+--- a/src/treekem.cpp
++++ b/src/treekem.cpp
+@@ -291,7 +291,15 @@ TreeKEMPrivateKey::decap(LeafIndex from,
+                          const HPKECiphertext& encrypted_path_secret)
+ {
+   const auto overlap_node = from.ancestor(index);
+-  const auto priv = opt::get(private_key(decrypt_node));
++  const auto maybe_priv = private_key(decrypt_node);
++  if (!maybe_priv) {
++    throw ProtocolError("UpdatePath: no private key for tree node " +
++                        std::to_string(decrypt_node.val) + " (our leaf " +
++                        std::to_string(index.val) + ", committer leaf " +
++                        std::to_string(from.val) + ", " +
++                        std::to_string(pub.size.val) + " leaf slots)");
++  }
++  const auto& priv = opt::get(maybe_priv);
+   const auto path_secret = priv.decrypt(
+     suite, encrypt_label::update_path_node, context, encrypted_path_secret);
+   implant_matching(pub, overlap_node, path_secret);

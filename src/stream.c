@@ -32,6 +32,7 @@
 #include <dave/dave.h>
 #include "broadcast.h"
 #include "capture_proto.h"
+#include "dave_fail.h"
 #include "log.h"
 #include "stream_watch.h"
 #include "tls.h"
@@ -68,6 +69,7 @@ typedef struct {
     int64_t seq_ack, hb_ms, next_hb, hb_sent;
     int hb_acked, healthy, announced;
     int dave_version, pending_version, dave_ready;
+    int readds; // op 31 re-add requests in a row
     DAVESessionHandle dave;
     DAVEEncryptorHandle enc;
     uint8_t ext_sender[512];
@@ -753,6 +755,17 @@ static void dave_start(conn *c, int version)
     }
 }
 
+// mlock held. A new MLS session: Discord's op 24, or ours after a refused commit or welcome.
+static void dave_reset(conn *c, int version)
+{
+    if (c->dave)
+        daveSessionDestroy(c->dave);
+    c->dave = NULL;
+    c->dave_ready = 0;
+    dave_start(c, version);
+    update_media(c);
+}
+
 static int send_key_package(conn *c)
 {
     uint8_t *kp = NULL;
@@ -944,6 +957,7 @@ static void on_binary(conn *c, const uint8_t *msg, size_t len)
         pthread_mutex_lock(&mlock);
         daveSessionProcessProposals(c->dave, b.payload, b.len, ids, n_ids, &out, &out_len);
         pthread_mutex_unlock(&mlock);
+        LOG("stream: DAVE proposals with %zu recognized users, commit %zu bytes", n_ids, out_len);
         if (out && out_len)
             send_bin(c, 28, out, out_len);
         if (out)
@@ -952,11 +966,13 @@ static void on_binary(conn *c, const uint8_t *msg, size_t len)
             dave_ready(c);
     } else if ((b.op == 29 || b.op == 30) && c->dave && b.len >= 2) {
         int64_t tid = b.payload[0] << 8 | b.payload[1];
-        int failed;
+        const char *what = b.op == 29 ? "commit" : "welcome";
+        int failed, ignored = 0;
         pthread_mutex_lock(&mlock);
         if (b.op == 29) {
             DAVECommitResultHandle r = daveSessionProcessCommit(c->dave, b.payload + 2, b.len - 2);
             failed = !r || daveCommitResultIsFailed(r);
+            ignored = !failed && daveCommitResultIsIgnored(r);
             if (r)
                 daveCommitResultDestroy(r);
         } else {
@@ -968,11 +984,27 @@ static void on_binary(conn *c, const uint8_t *msg, size_t len)
                 daveWelcomeResultDestroy(r);
         }
         pthread_mutex_unlock(&mlock);
-        LOG("stream: DAVE %s %s", b.op == 29 ? "commit" : "welcome", failed ? "failed" : "ok");
+        LOG("stream: DAVE %s %s, transition %lld", what, failed ? "failed" : ignored ? "ignored" : "ok", (long long)tid);
+        if (failed)
+            dave_log_refused("stream", what, b.payload + 2, b.len - 2);
+        if (ignored || (failed && b.op == 29 && !c->dave_ready))
+            return; // the others' commit while we wait to be added (voice.c dave_commit_or_welcome)
         if (failed) {
+            // As the call does (voice.c): op 31 alone leaves us in a group we cannot follow. Discord adds us
+            // again with a new key package (op 26) from a reset MLS state.
+            if (++c->readds > 3) { // serve() ends the connection: a watch is asked for again by its viewer
+                snprintf(c->err, sizeof c->err, "The stream's encryption group keeps refusing us.");
+                return;
+            }
+            LOG("stream: asking to be added to the DAVE group again (%d of 3) with a new key package", c->readds);
             send_plain(c, voice_json_transition(31, tid));
+            pthread_mutex_lock(&mlock);
+            dave_reset(c, c->dave_version);
+            pthread_mutex_unlock(&mlock);
+            send_key_package(c);
             return;
         }
+        c->readds = 0;
         if (tid)
             send_plain(c, voice_json_transition(23, tid));
         dave_ready(c);
@@ -1048,13 +1080,9 @@ static int on_text(conn *c, const char *json)
     case 24: // PREPARE_EPOCH; epoch 1 starts a new group
         if (num(d, "epoch") == 1) {
             pthread_mutex_lock(&mlock);
-            if (c->dave)
-                daveSessionDestroy(c->dave);
-            c->dave = NULL;
-            c->dave_ready = 0;
-            dave_start(c, (int)num(d, "protocol_version"));
-            update_media(c);
+            dave_reset(c, (int)num(d, "protocol_version"));
             pthread_mutex_unlock(&mlock);
+            c->readds = 0; // a new group gets its own re-adds
             r = send_key_package(c);
         }
         break;
@@ -1164,6 +1192,8 @@ static int serve(conn *c)
             return -1;
         if (m == WS_BINARY) {
             on_binary(c, c->ws.msg, c->ws.msg_len);
+            if (c->readds > 3)
+                return -2;
             continue;
         }
         int r = on_text(c, (const char *)c->ws.msg);

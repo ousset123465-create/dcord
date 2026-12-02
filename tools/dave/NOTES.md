@@ -21,6 +21,31 @@ the real PS5 library.
 
 The script is the source of truth for URLs, pins and build flags.
 
+## Patches
+
+`build.sh` applies `patches/*.patch` in order to a copy of mlspp (`build/<target>/mlspp-patched`):
+
+- `0001-mlspp-unmerged-leaf-decap.patch`: cisco/mlspp#473, not merged upstream on 2026-12-02. Without it the
+  first UpdatePath after joining a call can fail with `bad_optional_access` (discord/libdave#18).
+- `0002-mlspp-name-the-missing-value.patch`: ours. Two empty optionals get an error text.
+
+A newer libdave does not replace 0001: v1.2.2, v1.3.0 and main (b5463c4) pin the same mlspp commit. Drop it
+when the mlspp pin contains #473; `tests/voice_dave_commit.c` tells whether it does.
+
+The SHA-256 of the patches is installed as `install/<target>/mlspp-patches.sha256`. Linking `build/dcord.elf`
+compares it and stops when the libraries were built without the current patches. After a change here, run
+`make dave` (both targets: the host tests link the host libraries).
+
+## A refused commit in the console log
+
+    voice: DAVE ProcessCommit: <reason>
+    voice: DAVE commit failed, transition 132
+    voice: DAVE refused commit: 1604 bytes, starts 0001000108...
+
+The bytes are the public MLS message (RFC 9420, section 6): version u16, wire format u16 (1 = PublicMessage),
+group id (length, bytes), epoch u64, sender type u8 (1 = member), committer leaf u32, authenticated data
+(length), content type u8 (3 = commit), then the proposal list (length; 34 bytes for each reference).
+
 ## Toolchain and output
 
 The script installs the root `tools/llvm-config` shim into its output `bin/`.

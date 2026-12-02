@@ -14,6 +14,7 @@
 #include <unistd.h>
 
 #include <dave/dave.h>
+#include "dave_fail.h"
 #include "log.h"
 #include "tls.h"
 #include "voice_audio.h"
@@ -1104,7 +1105,12 @@ static void dave_commit_or_welcome(vthread *t, int op, const uint8_t *p, size_t 
     }
     LOG("voice: DAVE %s %s, transition %lld", op == 29 ? "commit" : "welcome",
         failed ? "failed" : ignored ? "ignored" : "ok", (long long)tid);
-    if (ignored) // the others' commit while we wait to be added again: not ours, and not a group of ours
+    if (failed)
+        dave_log_refused("voice", op == 29 ? "commit" : "welcome", p + 2, n - 2);
+    // The others' commit while we wait to be added (again): not ours, and not a group of ours. libdave
+    // ignores it, but calls it failed once an op 27 of theirs came first. Another reset here would throw
+    // away the key package our welcome is being made for.
+    if (ignored || (failed && op == 29 && !t->dave_ready))
         return;
     if (failed) { // ask for a re-add, a few times: a roster we cannot match fails every time
         // The protocol (daveprotocol.com, "Recovery from Invalid Commit or Welcome"): op 31, then reset

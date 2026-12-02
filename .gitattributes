@@ -1,2 +1,4 @@
 # Test fixtures are byte-exact (fido-update.txt is covered by fido-update.sig): never convert line endings.
 tests/data/** -text
+# Applied by patch(1) to LF sources (tools/dave/build.sh).
+*.patch text eol=lf

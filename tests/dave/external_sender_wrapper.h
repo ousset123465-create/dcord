@@ -19,6 +19,11 @@ DAVE_EXPORT void daveExternalSenderProposeAdd(DAVEExternalSenderHandle externalS
                                               size_t keyPackageLength,
                                               uint8_t** proposal,
                                               size_t* proposalLength);
+DAVE_EXPORT void daveExternalSenderProposeRemove(DAVEExternalSenderHandle externalSender,
+                                                 uint32_t epoch,
+                                                 uint32_t leafIndex,
+                                                 uint8_t** proposal,
+                                                 size_t* proposalLength);
 DAVE_EXPORT void daveExternalSenderSplitCommitWelcome(DAVEExternalSenderHandle externalSender,
                                                       uint8_t* commitWelcome,
                                                       size_t commitWelcomeLength,

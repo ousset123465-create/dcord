@@ -67,6 +67,18 @@ void daveExternalSenderProposeAdd(DAVEExternalSenderHandle externalSenderHandle,
     CopyVectorToOutputBuffer(result, proposal, proposalLength);
 }
 
+void daveExternalSenderProposeRemove(DAVEExternalSenderHandle externalSenderHandle,
+                                     uint32_t epoch,
+                                     uint32_t leafIndex,
+                                     uint8_t** proposal,
+                                     size_t* proposalLength)
+{
+    auto externalSender =
+      reinterpret_cast<discord::dave::test::ExternalSender*>(externalSenderHandle);
+    CopyVectorToOutputBuffer(
+      externalSender->ProposeRemove(epoch, leafIndex), proposal, proposalLength);
+}
+
 void daveExternalSenderSplitCommitWelcome(DAVEExternalSenderHandle externalSenderHandle,
                                           uint8_t* commitWelcome,
                                           size_t commitWelcomeLength,

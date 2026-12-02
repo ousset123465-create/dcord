@@ -56,6 +56,19 @@ std::vector<uint8_t> ExternalSender::ProposeAdd(uint32_t epoch,
     return out.bytes();
 }
 
+std::vector<uint8_t> ExternalSender::ProposeRemove(uint32_t epoch, uint32_t leafIndex)
+{
+    auto proposal = ::mlspp::Proposal{::mlspp::Remove{::mlspp::LeafIndex{leafIndex}}};
+    auto message = ::mlspp::external_proposal(
+      ciphersuite_, groupId_, epoch, proposal, signerIndex_, *signaturePrivateKey_);
+
+    bool isRevoke = false;
+    ::mlspp::tls::ostream out;
+    out << isRevoke;
+    out << std::vector<::mlspp::MLSMessage>{message};
+    return out.bytes();
+}
+
 std::pair<std::vector<uint8_t>, std::vector<uint8_t>> ExternalSender::SplitCommitWelcome(
   std::vector<uint8_t> const& commitWelcome)
 {

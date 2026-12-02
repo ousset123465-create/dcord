@@ -80,7 +80,8 @@ ifneq ($(wildcard $(DAVE_HOST)/lib/libdave.a),)
 HOST_DAVE_INC := -I$(DAVE_HOST)/include
 HOST_DAVE_LINK := -Wl,--start-group $(addprefix $(DAVE_HOST)/lib/,$(DAVE_LIBS)) -Wl,--end-group -lstdc++ -lm
 HOST_DAVE_SRC :=
-HOST_DAVE_TEST = $(HOST_BUILD)/dave-test $(HOST_BUILD)/dave-video-test $(HOST_BUILD)/dave-av-split-test
+HOST_DAVE_TEST = $(HOST_BUILD)/dave-test $(HOST_BUILD)/dave-video-test $(HOST_BUILD)/dave-av-split-test \
+	$(HOST_BUILD)/voice-dave-commit-test $(HOST_BUILD)/stream-dave-commit-test
 else
 $(warning libdave for the host is missing in $(DAVE_HOST): building the no-DAVE stub (run `make dave`))
 HOST_DAVE_INC := -Isrc/dave_fallback
@@ -189,9 +190,13 @@ build/ca_bundle.c: $(CA_PEM) tools/embed.py
 	@mkdir -p $(@D)
 	@python3 tools/embed.py $< $@ ca_bundle_pem
 
-build/dcord.elf: $(PS5_OBJ)
+# The DAVE libraries must hold the current tools/dave/patches (a build may reuse an old install):
+# without them the first removal after joining can throw us out of the call's MLS group.
+build/dcord.elf: $(PS5_OBJ) $(wildcard $(DAVE_PS5)/mlspp-patches.sha256)
+	@$(if $(PS5_DAVE_SRC),true,[ "$$(cat tools/dave/patches/*.patch | tr -d '\r' | sha256sum | cut -c1-64)" = "$$(cat $(DAVE_PS5)/mlspp-patches.sha256 2>/dev/null)" ]) \
+		|| { echo "$@: $(DAVE_PS5) was built without the current tools/dave/patches: run make dave first"; exit 1; }
 	@echo "  LD    $@"
-	@PS5_PAYLOAD_SDK=$(abspath $(SDK)) $(PS5_CXX) -nostdlib++ -o $@ $^ $(PS5_DAVE_LINK) $(FFMPEG_LINK) -lc++ -lc++abi -lunwind \
+	@PS5_PAYLOAD_SDK=$(abspath $(SDK)) $(PS5_CXX) -nostdlib++ -o $@ $(filter %.o,$^) $(PS5_DAVE_LINK) $(FFMPEG_LINK) -lc++ -lc++abi -lunwind \
 		-lkernel_sys -lpthread -lSceSystemService -lSceUserService -lSceAudioOut
 
 build/ps5/%.o: %.c
@@ -282,6 +287,8 @@ test: $(HOST_BUILD)/png-decode-test $(HOST_BUILD)/sdp-server-test $(HOST_BUILD)/
 	$(if $(HOST_DAVE_TEST),./$(HOST_BUILD)/dave-test)
 	$(if $(HOST_DAVE_TEST),./$(HOST_BUILD)/dave-video-test $(DAVE_VIDEO_VECTORS))
 	$(if $(HOST_DAVE_TEST),./$(HOST_BUILD)/dave-av-split-test > /dev/null)
+	$(if $(HOST_DAVE_TEST),./$(HOST_BUILD)/voice-dave-commit-test)
+	$(if $(HOST_DAVE_TEST),./$(HOST_BUILD)/stream-dave-commit-test)
 	$(if $(HOST_VDEC_TEST),./$(HOST_BUILD)/video-decode-test $(DAVE_VIDEO_VECTORS))
 	$(if $(HOST_VDEC_TEST),./$(HOST_BUILD)/video-file-test tests/data)
 	$(if $(HOST_VDEC_TEST),./$(HOST_BUILD)/stream-receive-test)
@@ -647,6 +654,7 @@ analyze-console: build/build_config.h build/ca_bundle.c
 # The call behind a game (make focus-audio; make test runs both).
 include tests/focus_audio.mk
 include tests/voice_recovery.mk
+include tests/dave_commit.mk
 
 # The call grid, and the watched stream's quality (make test runs both).
 include tests/video_ui.mk

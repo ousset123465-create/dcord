@@ -1,0 +1,83 @@
+An unmerged leaf decrypts an UpdatePath with its own leaf key.
+
+Upstream: https://github.com/cisco/mlspp/pull/473 (head ac58c8e, by KogasaPls, open and unmerged on
+2026-12-02), the src/ part, on the commit this tree pins (1cc50a1). BSD-2-Clause, as mlspp.
+
+A member added by a commit without an UpdatePath into a leaf under a parent node that has a key is an
+"unmerged leaf" there (RFC 9420): it was never given that node's private key. The next UpdatePath
+encrypts to the node AND to the leaf itself. decap_coords took the first resolution entry above the leaf,
+i.e. the node, and TreeKEMPrivateKey::decap then opened an empty optional (src/treekem.cpp:294 at the pin).
+Regression of mlspp #431 (f977de9, 2024-11-01). libdave v1.2.1, v1.2.2, v1.3.0 and main (b5463c4) all pin
+1cc50a1, so no libdave bump brings this; https://github.com/discord/libdave/issues/18 and /21 report it.
+
+Console evidence (deliverables-23 core.prev.log, lines 17803 and 18070 to 18075): welcome, two adds
+without a path (204 and 205 bytes, ok), then the first removal:
+  voice: DAVE op 29, 1606 bytes
+  voice: DAVE ProcessCommit: bad_optional_access
+  voice: DAVE commit failed, transition 132
+Both failures of that log (the other: 1674 bytes, transition 145) were the first UpdatePath after a welcome.
+
+diff --git a/src/treekem.cpp b/src/treekem.cpp
+index 35899b7..0ed0495 100644
+--- a/src/treekem.cpp
++++ b/src/treekem.cpp
+@@ -713,14 +713,19 @@ TreeKEMPublicKey::slice_path(UpdatePath path,
+       continue;
+     }
+
+-    for (auto j = size_t(0); j < res.size(); j++) {
+-      const auto resi = res.at(j);
+-      if (!toi.is_below(resi)) {
+-        continue;
+-      }
+-
+-      return { path.nodes.at(i).encrypted_path_secret.at(j), resi };
++    // An unmerged leaf holds no private key for the resolution node above it,
++    // so it decrypts with its own leaf, which the resolution also lists.
++    auto res_it = stdx::find(res, toi);
++    if (res_it == res.end()) {
++      res_it =
++        stdx::find_if(res, [&](const auto n) { return toi.is_below(n); });
++    }
++    if (res_it == res.end()) {
++      continue;
+     }
++
++    const auto j = static_cast<size_t>(res_it - res.begin());
++    return { path.nodes.at(i).encrypted_path_secret.at(j), *res_it };
+   }
+
+   throw ProtocolError("Decryption node not found");
+@@ -776,9 +781,15 @@ TreeKEMPublicKey::ancestor_index(LeafIndex to, LeafIndex from) const
+     return n.is_below(ancestor) && n != ancestor && !node_at(n).blank();
+   });
+
++  // An unmerged leaf holds no private key for that node, so it decrypts with
++  // its own leaf.
+   auto resolution_node = NodeIndex(to);
+   if (!candidates.empty()) {
+-    resolution_node = candidates.back();
++    const auto candidate = candidates.back();
++    const auto& unmerged = node_at(candidate).parent_node().unmerged_leaves;
++    if (!stdx::contains(unmerged, to)) {
++      resolution_node = candidate;
++    }
+   }
+
+   return {
+@@ -820,8 +831,13 @@ TreeKEMPublicKey::decap_coords(
+     }
+   }
+
+-  const auto resolution_node_it = stdx::find_if(
+-    resolution, [&](const auto i) { return to_node.is_below(i); });
++  // An unmerged leaf holds no private key for the resolution node above it,
++  // so it decrypts with its own leaf, which the resolution also lists.
++  auto resolution_node_it = stdx::find(resolution, to_node);
++  if (resolution_node_it == resolution.end()) {
++    resolution_node_it = stdx::find_if(
++      resolution, [&](const auto i) { return to_node.is_below(i); });
++  }
+   const auto resolution_node_index =
+     static_cast<size_t>(resolution_node_it - resolution.begin());
+   const auto resolution_node = *resolution_node_it;

@@ -2,6 +2,7 @@
 # Builds OpenSSL 3.6.5 (libcrypto + libssl), nlohmann/json 3.11.3, mlspp
 # (commit 1cc50a1, the commit libdave v1.2.1 pins in cpp/vcpkg-alts) and
 # libdave v1.2.1/cpp as STATIC libraries, for the PS5 payload SDK and for the host.
+# mlspp is built with tools/dave/patches/*.patch (see NOTES.md, "Patches").
 #
 # Run it on arlp-pc (Fedora, clang 21, cmake, ninja, perl) - not on the laptop.
 # Nothing is installed system-wide; everything lands under <output dir>.
@@ -139,6 +140,18 @@ build_openssl() { # ps5|host
     rm -rf "$stage"
 }
 
+# mlspp with our patches, in the build tree (src/ stays pristine). The digest of what went in is
+# installed beside the libraries: the Makefile refuses to link a core against an older install.
+patch_mlspp() { # ps5|host
+    local dir=$OUT/build/$1/mlspp-patched p
+    rm -rf "$dir"; mkdir -p "$(dirname "$dir")"
+    cp -a "$OUT/src/mlspp" "$dir"
+    for p in "$HERE"/patches/*.patch; do
+        tr -d '\r' < "$p" | patch -d "$dir" -p1 --forward --fuzz=0 || { echo "$p does not apply" >&2; exit 1; }
+    done
+}
+patches_digest() { cat "$HERE"/patches/*.patch | tr -d '\r' | sha256sum | cut -c1-64; }
+
 # ---- cmake packages ------------------------------------------------------
 cmake_common=()
 cmake_setup() { # ps5|host
@@ -171,9 +184,12 @@ build_cmake_stack() { # ps5|host
     # header-only json; its install provides nlohmann_jsonConfig.cmake
     cmake_build "$t" "$OUT/src/json" json -DJSON_BuildTests=OFF -DJSON_Install=ON
     # mlspp: same namespace and GREASE setting as libdave's vcpkg overlay
-    cmake_build "$t" "$OUT/src/mlspp" mlspp -DDISABLE_GREASE=ON -DMLS_CXX_NAMESPACE=mlspp -DTESTING=OFF
+    rm -f "$OUT/install/$t/mlspp-patches.sha256"
+    patch_mlspp "$t"
+    cmake_build "$t" "$OUT/build/$t/mlspp-patched" mlspp -DDISABLE_GREASE=ON -DMLS_CXX_NAMESPACE=mlspp -DTESTING=OFF
     # libdave: C++17 static lib + dave.h C API
     cmake_build "$t" "$OUT/src/libdave/cpp" libdave -DTESTING=OFF
+    patches_digest > "$OUT/install/$t/mlspp-patches.sha256"
 }
 
 build_target() { # ps5|host
