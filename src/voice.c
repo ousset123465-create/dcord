@@ -60,6 +60,14 @@ typedef struct {
     char users[MAX_USERS][IDS]; // who is in the call, for DAVE
     int readds;                 // op 31 re-add requests in a row
     int n_users;
+    // Audio SSRCs named by op 5 / op 12. Discord sends them for the people already talking right
+    // at the join, before op 4, and vau_attach starts a clean peer table: attach_audio gives them
+    // again (ovl19 on hardware: "op 12 ... audio 18760" then "ssrc 18760 unmatched" after attach).
+    struct {
+        uint32_t ssrc;
+        char user[IDS];
+    } amap[MAX_USERS];
+    int n_amap;
     int video;                  // this connection negotiated video receive (prefs video_receive)
     // Op 15 follows video_mode and the tiers (video_wants_tick): what was last sent.
     int64_t wants_at;
@@ -801,6 +809,34 @@ static void users_add(vthread *t, const char *id)
         copy(t->users[t->n_users++], IDS, id);
 }
 
+// An audio SSRC for a user (op 5, op 12): the engine now, and remembered for attach_audio.
+static void amap_set(vthread *t, uint32_t ssrc, const char *id)
+{
+    if (!ssrc || !id || !id[0])
+        return;
+    vau_map_ssrc(ssrc, id);
+    int i = 0;
+    while (i < t->n_amap && strcmp(t->amap[i].user, id) != 0)
+        i++;
+    if (i == t->n_amap) {
+        if (t->n_amap == MAX_USERS)
+            return;
+        t->n_amap++;
+    }
+    t->amap[i].ssrc = ssrc;
+    copy(t->amap[i].user, sizeof t->amap[i].user, id);
+}
+
+static void amap_remove(vthread *t, const char *id)
+{
+    for (int i = 0; id && i < t->n_amap; i++)
+        if (strcmp(t->amap[i].user, id) == 0) {
+            t->amap[i] = t->amap[t->n_amap - 1];
+            t->n_amap--;
+            return;
+        }
+}
+
 static void users_remove(vthread *t, const char *id)
 {
     for (int i = 0; i < t->n_users; i++)
@@ -853,6 +889,8 @@ static void attach_audio(vthread *t)
         // table: list them again so their audio can be matched to them.
         for (int i = 0; i < t->n_users; i++)
             vau_expect_user(t->users[i]);
+        for (int i = 0; i < t->n_amap; i++) // and whose audio is which (op 5 / op 12 before op 4)
+            vau_map_ssrc(t->amap[i].ssrc, t->amap[i].user);
         // vau_attach turned video off and forgot its SSRCs: give them again (a resume sends no op 12).
         video_negotiated = t->video;
         if (t->video) {
@@ -1110,11 +1148,12 @@ static int on_text(vthread *t, const char *json)
         break;
     }
     case 5: // SPEAKING: who an ssrc belongs to
-        vau_map_ssrc((uint32_t)num(d, "ssrc"), str(d, "user_id"));
+        amap_set(t, (uint32_t)num(d, "ssrc"), str(d, "user_id"));
         break;
     case 13: // CLIENT_DISCONNECT
         if (str(d, "user_id")) {
             users_remove(t, str(d, "user_id"));
+            amap_remove(t, str(d, "user_id"));
             vau_forget_user(str(d, "user_id"));
             vau_video_forget(str(d, "user_id"));
             pthread_mutex_lock(&lock);
@@ -1133,7 +1172,7 @@ static int on_text(vthread *t, const char *json)
             LOG("voice: op 12   rid %s ssrc %u rtx %u active %d quality %d", u.streams[i].rid, u.streams[i].ssrc,
                 u.streams[i].rtx_ssrc, u.streams[i].active, u.streams[i].quality);
         if (t->video && u.audio_ssrc) // names their audio too: map it as op 5 would (video on only)
-            vau_map_ssrc(u.audio_ssrc, u.user_id);
+            amap_set(t, u.audio_ssrc, u.user_id);
         pthread_mutex_lock(&lock);
         if (cur == t) {
             video_peer *p = vpeer_locked(u.user_id, 1);
