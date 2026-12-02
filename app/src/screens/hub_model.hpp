@@ -19,6 +19,7 @@
 #include <string>
 #include <vector>
 
+#include "discord/friend_requests.hpp"
 #include "discord/model.hpp"
 #include "discord/occupant_badges.hpp"
 #include "discord/order.hpp"
@@ -533,7 +534,8 @@ struct HomeRow
 {
     enum class Kind
     {
-        header,       // a section: Active Now, Online, Idle, ...
+        header,       // a section: Friend requests, Active Now, Online, Idle, ...
+        request,      // a friend request, incoming or ours (Accept / Ignore, or Cancel)
         active,       // someone in Active Now
         active_empty, // Active Now with nobody in it
         person,       // a friend in a status group
@@ -543,15 +545,28 @@ struct HomeRow
     int count = 0;
     const discord::User *user = nullptr;
     ActiveRow active; // kind active
+    discord::FriendRequestRow request = {}; // kind request
     bool focusable() const
     {
-        return kind == Kind::active || kind == Kind::person;
+        return kind == Kind::active || kind == Kind::person || kind == Kind::request;
     }
 };
 
 inline std::vector<HomeRow> home_rows(const discord::Snapshot &s)
 {
     std::vector<HomeRow> out;
+    // Friend requests first, near Active Now, only while there are any (incoming, then ours).
+    const std::vector<discord::FriendRequestRow> requests = discord::friend_request_rows(s);
+    if (!requests.empty())
+    {
+        out.push_back({HomeRow::Kind::header, "Friend requests", static_cast<int>(requests.size()), nullptr, {}});
+        for (const discord::FriendRequestRow &r : requests)
+        {
+            HomeRow row{HomeRow::Kind::request, "", 0, discord::find_user(s, r.user_id), {}};
+            row.request = r;
+            out.push_back(row);
+        }
+    }
     const std::vector<ActiveRow> active = active_now(s);
     out.push_back({HomeRow::Kind::header, "Active Now", static_cast<int>(active.size()), nullptr, {}});
     if (active.empty())

@@ -474,6 +474,8 @@ class DiscordApp final : public app::Concept
         else if (route_ == Route::home)
         {
             hub_.update(context_.snapshot, input, dt, feedback);
+            for (discord::Request &r : hub_.take_requests()) // friend request answers, moderator actions
+                requests.push_back(std::move(r));
             std::optional<HomeOpen> open = hub_.take_open();
             if (open && open->join)
             {

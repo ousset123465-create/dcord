@@ -18,12 +18,15 @@
 #include <optional>
 #include <set>
 #include <string>
+#include <utility>
 #include <vector>
 
 #include "core/tween.hpp"
 #include "screens/draw.hpp"
 #include "screens/home.hpp" // HomeOpen
 #include "screens/hub_model.hpp"
+#include "discord/friend_requests.hpp"
+#include "discord/request.hpp"
 
 namespace screens
 {
@@ -41,6 +44,11 @@ class Hub
         std::optional<HomeOpen> out = std::move(open_);
         open_.reset();
         return out;
+    }
+    // What the last update asked of the client (friend request answers, moderator actions), once.
+    std::vector<discord::Request> take_requests()
+    {
+        return std::exchange(requests_, {});
     }
     // On the rail: Circle there is the app's (Quit?), elsewhere it moves focus left.
     bool on_rail() const
@@ -95,6 +103,11 @@ class Hub
     int friend_at_ = 0;              // focused person in the friends list
     hui::tween::Spring rail_scroll_, column_scroll_, content_scroll_;
     std::optional<HomeOpen> open_;
+    std::vector<discord::Request> requests_;   // see take_requests
+    discord::FriendRequests friend_requests_;  // Home's Friend requests: pending / failed per person
+    std::int64_t clock_ms_ = 0;                // update()'s own clock (dt summed)
+    std::string note_;                         // a short line under the friends list
+    float note_left_ = 0.0f;
 };
 
 } // namespace screens

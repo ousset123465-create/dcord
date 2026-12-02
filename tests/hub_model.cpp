@@ -253,8 +253,12 @@ int main()
     assert(active[1].user->name == "cat" && !active[1].joinable() && active[1].line == "Playing Chess");
     assert(active[2].user->name == "zed" && active[2].line == "Listening to Spotify");
     std::vector<screens::hub::HomeRow> home = screens::hub::home_rows(s);
-    assert(home.size() == 1 + 3 + 4 + 5 && home[0].kind == screens::hub::HomeRow::Kind::header &&
-           home[1].kind == screens::hub::HomeRow::Kind::active && home[4].kind == screens::hub::HomeRow::Kind::header);
+    // Friend requests first (the tree has one to us, from 7), then Active Now and the friends.
+    assert(home.size() == 2 + 1 + 3 + 4 + 5 && home[0].kind == screens::hub::HomeRow::Kind::header &&
+           std::string(home[0].label) == "Friend requests" && home[0].count == 1 &&
+           home[1].kind == screens::hub::HomeRow::Kind::request && home[1].request.user_id == "7" &&
+           home[1].request.incoming && home[1].focusable() && home[2].kind == screens::hub::HomeRow::Kind::header &&
+           home[3].kind == screens::hub::HomeRow::Kind::active && home[6].kind == screens::hub::HomeRow::Kind::header);
     // Song details and Go Live come through from the core's fields.
     json richer = tree();
     richer["presence"]["2"]["activity_details"] = "Song title";
@@ -272,7 +276,7 @@ int main()
     discord::apply_tree(calm, quiet);
     assert(screens::hub::active_now(calm).empty());
     home = screens::hub::home_rows(calm);
-    assert(home[0].count == 0 && home[1].kind == screens::hub::HomeRow::Kind::active_empty && !home[1].focusable());
+    assert(home[2].count == 0 && home[3].kind == screens::hub::HomeRow::Kind::active_empty && !home[3].focusable());
     puts("hub active now: voice first with Join (server, channel), live, playing, listening with details, quiet "
          "state passed");
 

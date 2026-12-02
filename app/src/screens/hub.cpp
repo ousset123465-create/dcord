@@ -328,6 +328,9 @@ void Hub::update(const discord::Snapshot &s, const hui::InputFrame &input, float
     // The selected server may be gone (left, removed): back to Home.
     if (!selected_.empty() && !discord::find_guild(s, selected_))
         selected_.clear();
+    clock_ms_ += static_cast<std::int64_t>(dt * 1000.0f);
+    friend_requests_.sync(s, clock_ms_);
+    note_left_ = std::max(0.0f, note_left_ - dt);
     const std::vector<RailItem> rail = hub::rail_items(s, open_folders_);
     rail_at_ = std::clamp(rail_at_, 0, static_cast<int>(rail.size()) - 1);
     // Keep the rail focus on the selected server (it may have moved: a folder closed, a reorder).
@@ -449,6 +452,45 @@ void Hub::update(const discord::Snapshot &s, const hui::InputFrame &input, float
             step(friend_at_, static_cast<int>(people.size()));
         const std::vector<hub::HomeRow> rows = hub::home_rows(s);
         const hub::HomeRow &row = rows[static_cast<std::size_t>(people[static_cast<std::size_t>(friend_at_)])];
+        if (row.kind == hub::HomeRow::Kind::request)
+        {
+            // Cross: Accept theirs / Cancel ours; Triangle: Ignore theirs (Square is the call's key).
+            const discord::FriendRequestRow &rq = row.request;
+            discord::UiAction a;
+            a.user_id = rq.user_id;
+            discord::FriendAct act = discord::FriendAct::accept;
+            bool asked = false;
+            if (input.is_pressed(Action::confirm))
+            {
+                asked = true;
+                act = rq.incoming ? discord::FriendAct::accept : discord::FriendAct::cancel;
+                a.kind = rq.incoming ? discord::UiAction::Kind::friend_accept : discord::UiAction::Kind::friend_cancel;
+            }
+            else if (input.is_pressed(Action::north) && rq.incoming)
+            {
+                asked = true;
+                act = discord::FriendAct::ignore;
+                a.kind = discord::UiAction::Kind::friend_ignore;
+            }
+            if (asked)
+            {
+                discord::Request r;
+                if (!discord::to_request(a, r))
+                {
+                    note_ = discord::kNeedsPatch;
+                    note_left_ = 4.0f;
+                    feedback.play(hui::audio::Cue::error, 1.0f, 0.0f, 0.5f);
+                }
+                else if (friend_requests_.act(rq.user_id, act, rq.incoming, clock_ms_))
+                {
+                    requests_.push_back(r);
+                    feedback.play(hui::audio::Cue::select);
+                }
+                else
+                    feedback.play(hui::audio::Cue::error, 1.0f, 0.0f, 0.5f); // already on its way
+            }
+            break;
+        }
         const discord::User &u = *row.user;
         if (row.kind == hub::HomeRow::Kind::active)
         {
@@ -915,6 +957,12 @@ void Hub::draw_content(const discord::Snapshot &s, DrawList &list) const
                 std::clamp(friend_at_, 0, static_cast<int>(people.size()) - 1))])];
         if (row && row->kind == hub::HomeRow::Kind::active)
             hints[n++] = {ui::Button::cross, row->active.joinable() ? "Join" : "Show"};
+        else if (row && row->kind == hub::HomeRow::Kind::request)
+        {
+            hints[n++] = {ui::Button::cross, row->request.incoming ? "Accept" : "Cancel"};
+            if (row->request.incoming)
+                hints[n++] = {ui::Button::triangle, "Ignore"};
+        }
         else
         {
             hints[n++] = {ui::Button::cross, "Message"};
@@ -971,6 +1019,49 @@ void Hub::draw_friends(const discord::Snapshot &s, DrawList &list) const
                      fit(ink_.fonts.regular, "Friends in voice, streaming, playing or listening show up here.", 19.0f,
                          w - 90.0f),
                      x + 72.0f, card.cy() + 22.0f, 19.0f, kFaint);
+            continue;
+        }
+        if (r.kind == hub::HomeRow::Kind::request)
+        {
+            const bool focused = zone_ == Zone::content && i == at;
+            const discord::FriendRequestRow &rq = r.request;
+            const Rect rect{x - 12.0f, y + 2.0f, w + 24.0f, l.h - 4.0f};
+            list.rounded_rect(rect, 14.0f, focused ? kRaisedHigh : kRaised);
+            discord::User face = r.user ? *r.user : discord::loading_user(rq.user_id);
+            face.voice_room.clear();
+            avatar(list, ink_, face, x + 34.0f, rect.cy(), 30.0f, false);
+            const float tx = x + 84.0f;
+            float right = x + w - 12.0f;
+            const discord::FriendRequests::State st = friend_requests_.state(rq.user_id);
+            auto pill = [&](const char *word, bool primary) {
+                const float bw = ink_.fonts.semibold.measure(word, 21.0f) + 40.0f;
+                const Rect p{right - bw, rect.cy() - 21.0f, bw, 42.0f};
+                const bool lit = primary && focused;
+                list.rounded_rect(p, 21.0f, lit ? kCoral : kRaisedHigh);
+                ui::text(list, ink_.fonts.semibold, word, p.cx(), p.cy() + 7.5f, 21.0f, lit ? kOnCoral : kText,
+                         gfx::Align::center);
+                right = p.x - 12.0f;
+            };
+            if (st != discord::FriendRequests::State::pending)
+            {
+                if (rq.incoming)
+                {
+                    pill("Ignore", false);
+                    pill("Accept", true);
+                }
+                else
+                    pill("Cancel", true);
+            }
+            std::string line = friend_requests_.status(rq.user_id);
+            if (line.empty())
+                line = std::string(rq.incoming ? "Incoming friend request" : "Outgoing friend request") +
+                       (rq.username.empty() ? std::string() : " · @" + rq.username);
+            ui::text(list, ink_.fonts.semibold, fit(ink_.fonts.semibold, rq.name, 26.0f, right - tx), tx,
+                     rect.cy() - 4.0f, 26.0f, rq.loading ? kFaint : kText);
+            ui::text(list, ink_.fonts.regular, fit(ink_.fonts.regular, line, 20.0f, right - tx), tx, rect.cy() + 24.0f,
+                     20.0f, st == discord::FriendRequests::State::failed ? kDnd : kDim);
+            if (focused)
+                focus_outline(list, rect, 14.0f, 1.0f);
             continue;
         }
         const discord::User &u = *r.user;
@@ -1043,7 +1134,9 @@ void Hub::draw_friends(const discord::Snapshot &s, DrawList &list) const
         empty_note(list, ink_, {x, layout.back().y + layout.back().h + 24.0f - content_scroll_.value, w, 200.0f},
                    "No friends yet", "Friends you add on Discord show up here.");
     list.pop_clip();
-    if (!s.friend_error.empty())
+    if (note_left_ > 0.0f)
+        ui::text(list, ink_.fonts.regular, fit(ink_.fonts.regular, note_, 21.0f, w), x, 980.0f, 21.0f, kDnd);
+    else if (!s.friend_error.empty())
         ui::text(list, ink_.fonts.regular, fit(ink_.fonts.regular, s.friend_error, 21.0f, w), x, 980.0f, 21.0f, kDnd);
 }
 

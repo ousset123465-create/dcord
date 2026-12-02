@@ -2958,6 +2958,28 @@ void Client::handle(const Request &request)
         last_chat_ms_ = 0;
         break;
     }
+    case Request::Kind::friend_remove: { // Ignore theirs / Cancel ours (Home's Friend requests)
+        {
+            std::lock_guard<std::mutex> lock(mutex_);
+            snapshot_.friend_error.clear();
+            publish();
+        }
+        const Reply reply =
+            http(port_, "POST", "/api/friend", json{{"user", request.user_id}, {"remove", true}}.dump());
+        const json r = json::parse(reply.body, nullptr, false);
+        const int status = !r.is_discarded() && r.is_object() ? clamp_num(num(r, "status", 0.0), 0) : 0;
+        if (reply.status != 200 || status < 200 || status > 299)
+        {
+            std::lock_guard<std::mutex> lock(mutex_);
+            const std::string why = !r.is_discarded() && r.contains("body") && r["body"].is_object()
+                                        ? text(r["body"], "message") : std::string();
+            snapshot_.friend_error = why.empty() ? "Discord did not remove the request." : why;
+            publish();
+            hui::sys::log("[CLIENT] /api/friend remove answered %d/%d", reply.status, status);
+        }
+        last_chat_ms_ = 0;
+        break;
+    }
     case Request::Kind::video_tiles: // taken by submit, never queued
         break;
     case Request::Kind::reconnect:
