@@ -102,7 +102,7 @@ endif
 # decoder stub (video_decode.c without HAVE_FFMPEG), so no other host target links FFmpeg.
 FFMPEG_HOST := .deps/ffmpeg/install/host
 ifneq ($(wildcard $(FFMPEG_HOST)/lib/libavcodec.a),)
-HOST_VDEC_TEST := $(HOST_BUILD)/video-decode-test $(HOST_BUILD)/video-file-test $(HOST_BUILD)/stream-receive-test
+HOST_VDEC_TEST := $(HOST_BUILD)/focus-audio-test $(HOST_BUILD)/video-decode-test $(HOST_BUILD)/video-file-test $(HOST_BUILD)/stream-receive-test
 else
 HOST_VDEC_TEST :=
 endif
@@ -218,7 +218,7 @@ $(HOST_BUILD)/%.o: %.c
 	@$(HOST_CC) $(if $(filter .deps/%,$<),-w) $(HOST_CFLAGS) $(if $(filter src/% tests/%,$<),-Werror) -MMD -MP -c $< -o $@
 
 test: $(HOST_BUILD)/png-decode-test $(HOST_BUILD)/sdp-server-test $(HOST_BUILD)/data-logs-test $(HOST_BUILD)/aacp-control-test $(HOST_BUILD)/selftest $(HOST_BUILD)/browser-storage-test $(HOST_BUILD)/client-read-state-test $(HOST_BUILD)/client-core-connection-test $(HOST_BUILD)/client-num-test $(HOST_BUILD)/hub-model-test $(HOST_BUILD)/hub-nav-test $(HOST_BUILD)/gif-frames-test $(HOST_BUILD)/audio-settings-test $(HOST_BUILD)/call-audio-test $(HOST_BUILD)/call-people-test $(HOST_BUILD)/video-frame-test $(HOST_BUILD)/video-viewer-test \
-		$(HOST_BUILD)/video-policy-test $(HOST_BUILD)/video-focus-test $(HOST_BUILD)/video-badge-test $(HOST_BUILD)/ui-batch-test \
+		$(HOST_BUILD)/voice-wants-test $(HOST_BUILD)/call-layout-test $(HOST_BUILD)/video-watch-test $(HOST_BUILD)/video-policy-test $(HOST_BUILD)/video-focus-test $(HOST_BUILD)/video-badge-test $(HOST_BUILD)/ui-batch-test \
 		$(HOST_BUILD)/video-orient-test $(HOST_BUILD)/stream-watch-test $(HOST_BUILD)/chat-video-dates-test $(HOST_BUILD)/hub-perf-test \
 		$(HOST_BUILD)/pcm-clients-test $(HOST_BUILD)/pcm-engine-test $(HOST_BUILD)/controller-prefs-test $(HOST_BUILD)/audio-route-test \
 		$(HOST_BUILD)/usb-owner-test $(HOST_BUILD)/headset-volume-test $(HOST_BUILD)/overlay-lists-test $(HOST_BUILD)/mic-agc-test $(HOST_BUILD)/bt-profile-test $(HOST_BUILD)/resample-test $(HOST_BUILD)/usb-headset-test $(HOST_BUILD)/call-mix-test $(HOST_BUILD)/uac-desc-test \
@@ -267,6 +267,9 @@ test: $(HOST_BUILD)/png-decode-test $(HOST_BUILD)/sdp-server-test $(HOST_BUILD)/
 	./$(HOST_BUILD)/video-viewer-test
 	./$(HOST_BUILD)/video-policy-test
 	./$(HOST_BUILD)/video-focus-test
+	./$(HOST_BUILD)/voice-wants-test
+	./$(HOST_BUILD)/call-layout-test
+	./$(HOST_BUILD)/video-watch-test
 	./$(HOST_BUILD)/video-badge-test
 	./$(HOST_BUILD)/ui-batch-test
 	./$(HOST_BUILD)/video-orient-test
@@ -279,6 +282,7 @@ test: $(HOST_BUILD)/png-decode-test $(HOST_BUILD)/sdp-server-test $(HOST_BUILD)/
 	$(if $(HOST_VDEC_TEST),./$(HOST_BUILD)/video-decode-test $(DAVE_VIDEO_VECTORS))
 	$(if $(HOST_VDEC_TEST),./$(HOST_BUILD)/video-file-test tests/data)
 	$(if $(HOST_VDEC_TEST),./$(HOST_BUILD)/stream-receive-test)
+	$(if $(HOST_VDEC_TEST),./$(HOST_BUILD)/focus-audio-test)
 
 # The Hub on a big server: hub-perf-test (in make test), and the hub-perf and hub-bench targets.
 include tests/hub_perf.mk
@@ -636,6 +640,12 @@ analyze-console: build/build_config.h build/ca_bundle.c
 	done
 	$(MAKE) -C capture analyze-console PS5_PAYLOAD_SDK=$(abspath $(SDK))
 	$(MAKE) -C overlay analyze-console PS5_PAYLOAD_SDK=$(abspath $(SDK))
+
+# The call behind a game (make focus-audio; make test runs both).
+include tests/focus_audio.mk
+
+# The call grid, and the watched stream's quality (make test runs both).
+include tests/video_ui.mk
 
 # Coverage-guided parser checks, isolated from the application/SDK build.
 include fuzz/targets.mk
