@@ -15,6 +15,7 @@
 #include "screens/chat.hpp"
 
 #include "discord/emoji.hpp"
+#include "discord/inline_image.hpp"
 
 #include <algorithm>
 #include <functional>
@@ -129,6 +130,12 @@ const discord::Attachment *voice_note(const discord::Message &m)
 
 constexpr float kNoteMaxSeconds = 120.0f; // a recording stops and sends itself here
 constexpr float kNoteMinSeconds = 0.5f;   // shorter: dropped as a slip of the finger
+
+// A picture drawn inline in the list (not a voice message, not a file card).
+bool inline_picture(const discord::Attachment &a, float width)
+{
+    return a.image && !a.voice && width > discord::inline_image::kMinSide;
+}
 
 bool has_image(const discord::Message &m)
 {
@@ -419,7 +426,9 @@ float Chat::row_height(const discord::Snapshot &s, int index, bool grouped) cons
         const std::size_t lines = std::max<std::size_t>(1, text_lines(s, m, width).size());
         h += line_height(m) * static_cast<float>(lines) + (edit_tag_wraps(s, m, width) ? kLineH : 0.0f);
     }
-    h += static_cast<float>(m.attachments.size()) * (kAttachH + 10.0f);
+    for (const discord::Attachment &a : m.attachments)
+        h += inline_picture(a, width) ? discord::inline_image::fit(discord::inline_image::source_size(a), std::min(discord::inline_image::kMaxW, width)).h + 10.0f
+                                      : kAttachH + 10.0f;
     h += static_cast<float>(m.stickers.size()) * (kStickerSize + 10.0f);
     if (!m.reactions.empty())
         h += (kReactH + 10.0f) * static_cast<float>(reaction_lines(m, width));
@@ -526,8 +535,8 @@ float Chat::bubble_fit(const discord::Snapshot &s, const discord::Message &m, fl
                             ink_.fonts.regular.measure("(edited)", 20.0f));
     if (!m.reply_author.empty())
         w = std::max(w, 16.0f + ink_.fonts.regular.measure(m.reply_author + ": " + m.reply_text, 22.0f));
-    if (!m.attachments.empty())
-        w = std::max(w, 560.0f);
+    for (const discord::Attachment &a : m.attachments)
+        w = std::max(w, inline_picture(a, 1e9f) ? discord::inline_image::fit(discord::inline_image::source_size(a)).w : 560.0f);
     if (!m.stickers.empty())
         w = std::max(w, kStickerSize);
     float x = 0.0f; // the reactions wrap as drawn
@@ -1134,6 +1143,13 @@ bool Chat::update(const discord::Snapshot &s, const hui::InputFrame &input, floa
             feedback.play(hui::audio::Cue::focus, 0.98f);
         }
     }
+    if (input.is_pressed(Action::touch) && focus_ >= 0 && has_image(ms[static_cast<std::size_t>(focus_)]))
+    {
+        mode_ = Mode::image; // the click: the picture full screen, fitted, Circle closes
+        image_at_ = 0;
+        feedback.play(hui::audio::Cue::open);
+        return true;
+    }
     if (input.is_pressed(Action::confirm) && focus_ >= 0)
     {
         mode_ = Mode::actions;
@@ -1338,6 +1354,27 @@ void Chat::draw_message(const discord::Snapshot &s, DrawList &list, const Row &r
 
     for (const discord::Attachment &a : m.attachments)
     {
+        if (inline_picture(a, width))
+        {
+            // The whole picture at a sensible size (discord/inline_image.hpp), its own aspect; the
+            // copy at exactly that size is asked for the first time this row is drawn, and kept in
+            // the app's texture cache. The touchpad (or the menu's View image) opens it full screen.
+            const discord::inline_image::Size drawn =
+                discord::inline_image::fit(discord::inline_image::source_size(a), std::min(discord::inline_image::kMaxW, width));
+            const Rect pic{text_x, y + 6.0f, drawn.w, drawn.h};
+            hui::app::ArtSet::Remote tex{};
+            if (ink_.art.remote)
+                tex = ink_.art.remote(discord::inline_image::url_for(a, drawn));
+            if (tex.texture)
+                list.image(tex.texture, pic, gfx::kFullUv, Color::rgb(0xffffff), 12.0f);
+            else
+            {
+                scene(list, ink_, a.art, pic, 12.0f, std::string()); // stand-in while it loads
+                ui::text(list, ink_.fonts.regular, "Loading…", pic.cx(), pic.cy() + 8.0f, 22.0f, kDim, gfx::Align::center);
+            }
+            y += drawn.h + 10.0f;
+            continue;
+        }
         const Rect card{text_x, y + 6.0f, 560.0f, kAttachH};
         list.rounded_rect(card, 16.0f, kRaisedHigh);
         if (a.voice)
@@ -1706,6 +1743,9 @@ void Chat::draw(const discord::Snapshot &s, DrawList &list) const
     }
     else
     {
+        if (focus_ >= 0 && focus_ < static_cast<int>(messages(s).size()) &&
+            has_image(messages(s)[static_cast<std::size_t>(focus_)]))
+            hints[3] = {ui::Button::touchpad, "Full screen"}; // in Text size's place: there are seven at most
         if (can_send(s))
             hints[count++] = {ui::Button::left_stick, "Emoji"};
         if (can_send(s) && count < 6)
