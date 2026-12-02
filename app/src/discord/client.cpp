@@ -824,6 +824,8 @@ void apply_tree(Snapshot &s, const json &t)
                 guild.banner_url = "https://cdn.discordapp.com/splashes/" + guild.id + "/" + splash + ".png?size=640";
             guild.art = art_for(guild.id, kSceneArt);
             guild.members = clamp_num(num(g, "member_count", 0.0), 0);
+            // The account's guild-wide permission bits (core chat.c guild_permissions), a decimal string.
+            guild.permissions = std::strtoull(text(g, "_base").c_str(), nullptr, 10);
             if (g.contains("emojis") && g["emojis"].is_array())
                 for (const json &e : g["emojis"])
                     if (e.is_object() && !text(e, "id").empty())
@@ -2977,6 +2979,32 @@ void Client::handle(const Request &request)
             publish();
             hui::sys::log("[CLIENT] /api/friend remove answered %d/%d", reply.status, status);
         }
+        last_chat_ms_ = 0;
+        break;
+    }
+    case Request::Kind::mod_member: { // screens/mod_sheet.hpp
+        json body{{"guild", request.guild_id}, {"user", request.user_id}, {"action", request.content}};
+        if (request.content == "mute" || request.content == "deafen")
+            body["on"] = request.on;
+        if (request.content == "move")
+            body["channel"] = request.channel_id;
+        const Reply reply = http(port_, "POST", "/api/mod", body.dump());
+        const json r = json::parse(reply.body, nullptr, false);
+        const int status = !r.is_discarded() && r.is_object() ? clamp_num(num(r, "status", 0.0), 0) : 0;
+        const bool ok = reply.status == 200 && status >= 200 && status <= 299;
+        const std::string why = !r.is_discarded() && r.is_object() && r.contains("body") && r["body"].is_object()
+                                    ? text(r["body"], "message") : std::string();
+        {
+            std::lock_guard<std::mutex> lock(mutex_);
+            ++snapshot_.mod_result.seq;
+            snapshot_.mod_result.ok = ok;
+            snapshot_.mod_result.message = ok ? std::string()
+                                           : !why.empty() ? why
+                                           : reply.status == 404 ? std::string("This core has no moderator actions.")
+                                                                 : std::string("Discord refused it.");
+            publish();
+        }
+        hui::sys::log("[CLIENT] /api/mod %s answered %d/%d", request.content.c_str(), reply.status, status);
         last_chat_ms_ = 0;
         break;
     }

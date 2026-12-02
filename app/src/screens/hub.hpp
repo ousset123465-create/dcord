@@ -25,6 +25,7 @@
 #include "screens/draw.hpp"
 #include "screens/home.hpp" // HomeOpen
 #include "screens/hub_model.hpp"
+#include "screens/mod_sheet.hpp"
 #include "discord/friend_requests.hpp"
 #include "discord/request.hpp"
 
@@ -105,6 +106,7 @@ class Hub
     std::optional<HomeOpen> open_;
     std::vector<discord::Request> requests_;   // see take_requests
     discord::FriendRequests friend_requests_;  // Home's Friend requests: pending / failed per person
+    ModSheet mod_;                             // moderator actions on a voice occupant
     std::int64_t clock_ms_ = 0;                // update()'s own clock (dt summed)
     std::string note_;                         // a short line under the friends list
     float note_left_ = 0.0f;

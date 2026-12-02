@@ -10,6 +10,7 @@
 #include "discord/call_grid.hpp"
 #include "discord/video_badge.hpp"
 #include "screens/draw.hpp"
+#include "screens/mod_sheet.hpp"
 
 namespace screens
 {
@@ -79,6 +80,7 @@ class VoiceRoom
     // The grid's video plan last sent to the client (discord/call_grid.hpp encode_plan) and when.
     std::string plan_sent_;
     std::int64_t plan_at_ = 0;
+    ModSheet mod_; // moderator actions on a participant (server calls, the guild's rights)
 };
 
 // The call's tiles in grid order (who, video, muted / deafened / speaking, badge): exposed for the

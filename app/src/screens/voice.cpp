@@ -300,6 +300,25 @@ void draw_tile(DrawList &list, const Ink &ink, const discord::Snapshot &s, const
         list.pop_opacity();
 }
 
+// Whether the sheet offers Moderator actions for user (a server call, rights from the guild's bits).
+bool sheet_mod(const discord::Snapshot &s, const std::string &channel, const std::string &user)
+{
+    for (const discord::Guild &g : s.guilds)
+        for (const discord::Room &r : g.rooms)
+            if (r.id == channel)
+                return ModSheet::offers(s, g.id, user);
+    return false;
+}
+
+std::string guild_of_room(const discord::Snapshot &s, const std::string &channel)
+{
+    for (const discord::Guild &g : s.guilds)
+        for (const discord::Room &r : g.rooms)
+            if (r.id == channel)
+                return g.id;
+    return {};
+}
+
 } // namespace
 
 std::vector<discord::grid::Tile> call_tiles(const discord::Snapshot &s, const std::string &channel,
@@ -442,6 +461,11 @@ bool VoiceRoom::update(const discord::Snapshot &s, const hui::InputFrame &input,
     };
     if (!watching_.empty())
         watch(watching_);
+    if (mod_.active()) // the moderator sheet over the call takes the input
+    {
+        mod_.update(s, input, badge_clock_ms_, feedback, requests);
+        return true;
+    }
     if (s.overlay_pick.seq != relay_seen_)
     {
         relay_seen_ = s.overlay_pick.seq;
@@ -625,7 +649,8 @@ bool VoiceRoom::update(const discord::Snapshot &s, const hui::InputFrame &input,
     {
         const discord::UserAudio audio = v.audio_of(sheet_user_);
         const PersonActions actions = person_actions(s, sheet_user_);
-        const int rows = sheet_rows(s, sheet_user_);
+        const bool mod_row = sheet_mod(s, shown, sheet_user_);
+        const int rows = sheet_rows(s, sheet_user_) + (mod_row ? 1 : 0);
         sheet_row_ = std::min(sheet_row_, rows - 1); // their camera went off under the cursor
         auto send = [&](int volume, bool muted) {
             discord::Request r;
@@ -690,7 +715,13 @@ bool VoiceRoom::update(const discord::Snapshot &s, const hui::InputFrame &input,
                 sheet_ = false;
                 feedback.play(hui::audio::Cue::open);
             }
-            else if (sheet_row_ == kWatchRow && rows > kWatchRow)
+            else if (mod_row && sheet_row_ == rows - 1) // Moderator actions: the sheet over the call
+            {
+                mod_.open(s, guild_of_room(s, shown), sheet_user_);
+                sheet_ = false;
+                feedback.play(hui::audio::Cue::modal_open);
+            }
+            else if (sheet_row_ == kWatchRow && sheet_rows(s, sheet_user_) > kWatchRow)
             {
                 if (watching_ == sheet_user_) // Stop watching
                 {
@@ -1187,15 +1218,26 @@ void VoiceRoom::draw(const discord::Snapshot &s, DrawList &list) const
             }
         ui::text(list, ink_.fonts.regular, "Mute and volume: only you hear these changes", card.x + 48.0f,
                  card.y + 470.0f, 20.0f, kFaint);
-        const int rows = sheet_rows(s, sheet_user_);
+        const bool mod_row = sheet_mod(s, channel, sheet_user_);
+        const int base_rows = sheet_rows(s, sheet_user_);
+        const int rows = base_rows + (mod_row ? 1 : 0);
         const char *labels[] = {"Mute for me", "Volume", actions.friend_label, "Send message",
                                 watching_ == sheet_user_ ? "Stop watching" : "Watch stream"};
-        const float pitch = rows > kSheetRows ? 80.0f : 94.0f; // five rows still fit the card
+        const float pitch = rows > kSheetRows + 1 ? 68.0f : rows > kSheetRows ? 80.0f : 94.0f; // six rows still fit
         for (int i = 0; i < rows; ++i)
         {
             const Rect r{card.x + 32.0f, card.y + 490.0f + static_cast<float>(i) * pitch, card.w - 64.0f, pitch - 12.0f};
             const bool focused = sheet_row_ == i;
             list.rounded_rect(r, 16.0f, focused ? kRaisedHigh : Color::rgb(0x1d2026));
+            if (mod_row && i == rows - 1) // Moderator actions: opens the moderator sheet
+            {
+                shield(list, r.x + 40.0f, r.cy(), 30.0f, kCoral);
+                ui::text(list, ink_.fonts.semibold, "Moderator actions…", r.x + 76.0f, r.cy() + 9.0f, 27.0f, kText);
+                chevron(list, r.x + r.w - 30.0f, r.cy(), kDim);
+                if (focused)
+                    focus_outline(list, r, 16.0f, 1.0f);
+                continue;
+            }
             const bool dim = (i == 2 && !actions.can_add_friend) || (i == 3 && !actions.can_message) ||
                              (i == kWatchRow && (s.prefs.video_decode <= 0 || s.prefs.video_mode <= 0));
             if (i == kWatchRow) // a camera mark at the row's end
@@ -1238,6 +1280,7 @@ void VoiceRoom::draw(const discord::Snapshot &s, DrawList &list) const
         l.cy = card.y + card.h + 50.0f;
         ui::draw_hints(list, ink_.fonts, hint_glyphs(), sheet_hints, 3, card.x + card.w, true, l);
     }
+    mod_.draw(s, ink_, list);
     if (relay_wait_ || s.overlay_pick.result == "pending")
         ui::text(list, ink_.fonts.regular, "Loading the overlay…", right, 150.0f, 24.0f, kDim, gfx::Align::right);
     else if (relay_notice_ > 0.0f)

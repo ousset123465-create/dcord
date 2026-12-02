@@ -20,6 +20,7 @@
 #include <vector>
 
 #include "discord/friend_requests.hpp"
+#include "discord/mod_actions.hpp"
 #include "discord/model.hpp"
 #include "discord/occupant_badges.hpp"
 #include "discord/order.hpp"
@@ -208,9 +209,10 @@ struct ChannelRow
     bool loading = false;   // member: not known yet (the core is asking): "Loading…", not a name
     bool camera = false;    // member: camera on (discord/occupant_badges.hpp), drawn after the name
     bool screen = false;    // member: screen share or Go Live
+    bool moderatable = false; // member: the guild's bits give us moderator actions on them
     bool focusable() const
     {
-        return kind != Kind::member;
+        return kind != Kind::member || moderatable; // occupants are skipped unless there is something to do
     }
 };
 
@@ -303,6 +305,7 @@ inline std::vector<ChannelRow> channel_rows(const discord::Snapshot &s, const di
                 const discord::OccupantMarks marks = discord::occupant_marks(s, r.id, seat);
                 m.camera = marks.camera;
                 m.screen = marks.screen;
+                m.moderatable = !discord::mod::items(s, g, seat.user_id).empty();
                 out.push_back(m);
             }
     }

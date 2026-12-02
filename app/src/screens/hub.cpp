@@ -331,6 +331,11 @@ void Hub::update(const discord::Snapshot &s, const hui::InputFrame &input, float
     clock_ms_ += static_cast<std::int64_t>(dt * 1000.0f);
     friend_requests_.sync(s, clock_ms_);
     note_left_ = std::max(0.0f, note_left_ - dt);
+    if (mod_.active()) // the moderator sheet over the Hub takes the input
+    {
+        mod_.update(s, input, clock_ms_, feedback, requests_);
+        return;
+    }
     const std::vector<RailItem> rail = hub::rail_items(s, open_folders_);
     rail_at_ = std::clamp(rail_at_, 0, static_cast<int>(rail.size()) - 1);
     // Keep the rail focus on the selected server (it may have moved: a folder closed, a reorder).
@@ -438,6 +443,11 @@ void Hub::update(const discord::Snapshot &s, const hui::InputFrame &input, float
         {
             open_ = HomeOpen{g->id, r.id, {}, true}; // joins (or opens the call we are in)
             feedback.play(hui::audio::Cue::open);
+        }
+        else if (r.kind == ChannelRow::Kind::member && r.moderatable) // focusable only with the guild's rights
+        {
+            mod_.open(s, g->id, r.id);
+            feedback.play(hui::audio::Cue::modal_open);
         }
         break;
     }
@@ -572,6 +582,7 @@ void Hub::draw(const discord::Snapshot &s, DrawList &list) const
     draw_content(s, list);
     draw_column(s, list);
     draw_rail(s, list);
+    mod_.draw(s, ink_, list);
 }
 
 void Hub::draw_rail(const discord::Snapshot &s, DrawList &list) const
@@ -1153,6 +1164,10 @@ void Hub::draw_channel(const discord::Snapshot &s, const discord::Guild &g, Draw
     if (!col.empty())
         r = &rows[static_cast<std::size_t>(
             col[static_cast<std::size_t>(std::clamp(pos == column_at_.end() ? 0 : pos->second, 0, static_cast<int>(col.size()) - 1))])];
+    if (r && r->kind == ChannelRow::Kind::member) // a moderatable occupant: show their voice channel
+        for (const ChannelRow &v : rows)
+            if (v.kind == ChannelRow::Kind::voice && v.id == r->channel_id)
+                r = &v;
     if (!r || r->kind == ChannelRow::Kind::category)
     {
         // The server itself: its banner and a line.

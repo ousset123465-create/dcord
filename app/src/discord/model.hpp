@@ -180,6 +180,9 @@ struct Guild
     int unread = 0;
     std::vector<GuildEmoji> emojis;
     std::vector<Sticker> stickers;
+    // The account's guild-wide permission bits (the tree's "_base": @everyone plus its roles; all
+    // bits for the owner or an Administrator). Moderator actions are offered only from these.
+    std::uint64_t permissions = 0;
 };
 
 struct Conversation // a row in Recent conversations
@@ -689,6 +692,13 @@ struct Snapshot
     std::map<std::string, VideoThumb> thumbs;
     int unread_total = 0;
     int mention_count = 0; // unread mentions
+    // The last moderator action's answer (screens/mod_sheet.hpp): seq grows with each.
+    struct ModResult
+    {
+        std::uint64_t seq = 0;
+        bool ok = false;
+        std::string message; // Discord's words when it refused
+    } mod_result;
 };
 
 const User *find_user(const Snapshot &snapshot, const std::string &id);
