@@ -57,6 +57,11 @@ struct Request
         update_start, // download and unpack the offered version
         update_apply, // swap the files in; the core answers 200 and the app closes itself
         update_restore, // the previous version back: as update_apply
+        // UI batch (discord/ui_actions.hpp builds these):
+        friend_remove, // ignore a request to us or cancel ours: user_id (core: /api/friend {"remove": true})
+        mod_member,    // moderator action: guild_id, user_id, content = mute|deafen|move|kick, on, channel_id (move)
+        profile_set,   // the account's profile: key = global_name|status|custom_status, content = the value
+        video_tiles,   // the call grid's video plan "id:w:h;..." in content (discord/call_grid.hpp); taken by submit
     };
     Kind kind = Kind::open_channel;
     std::string guild_id; // empty for a DM
@@ -76,6 +81,7 @@ struct Request
     std::string sticker_name;
     int sticker_format = 1;
     int value = 0;        // set_pref
+    std::string key;      // profile_set: which field
     std::shared_ptr<const std::vector<std::int16_t>> pcm; // voice_note_send: mono S16 48 kHz
 };
 

@@ -844,7 +844,13 @@ static void api_friend(int c, const char *body)
     const char *user = cJSON_GetStringValue(cJSON_GetObjectItem(in, "user"));
     const char *username = cJSON_GetStringValue(cJSON_GetObjectItem(in, "username"));
     char me[32];
-    if (user && is_id(user)) {
+    if (user && is_id(user) && cJSON_IsTrue(cJSON_GetObjectItem(in, "remove"))) {
+        // {"user", "remove": true}: ignore a request to us, cancel ours (or unfriend). Discord answers
+        // 204; RELATIONSHIP_REMOVE then takes the id out of the tree's lists.
+        char path[96];
+        snprintf(path, sizeof path, "/users/@me/relationships/%s", user);
+        reply_rest(c, rest("DELETE", path, NULL));
+    } else if (user && is_id(user)) {
         if (chat_me_id(me, sizeof me) && strcmp(me, user) == 0) {
             refuse(c, "400 Bad Request", "That is you.");
         } else {
@@ -863,6 +869,79 @@ static void api_friend(int c, const char *body)
     } else {
         refuse(c, "400 Bad Request", "Expected user (an id) or username.");
     }
+    cJSON_Delete(in);
+}
+
+// Moderator actions (app/src/discord/mod_actions.hpp): {"guild", "user", "action": "mute" | "deafen" |
+// "move" | "kick", "on": bool (mute, deafen), "channel": id (move)}. The app offers them only from the
+// guild's own permission bits (the tree's "_base"); Discord still checks rights and role order, and
+// its answer (403 Missing Permissions, 400 not in voice) reaches the app as is.
+static void api_mod(int c, const char *body)
+{
+    cJSON *in = cJSON_Parse(body ? body : "");
+    const char *guild = cJSON_GetStringValue(cJSON_GetObjectItem(in, "guild"));
+    const char *user = cJSON_GetStringValue(cJSON_GetObjectItem(in, "user"));
+    const char *action = cJSON_GetStringValue(cJSON_GetObjectItem(in, "action"));
+    const char *channel = cJSON_GetStringValue(cJSON_GetObjectItem(in, "channel"));
+    const cJSON *on = cJSON_GetObjectItem(in, "on");
+    char path[128], json[64];
+    if (!guild || !is_id(guild) || !user || !is_id(user) || !action) {
+        refuse(c, "400 Bad Request", "Expected guild, user (ids) and action.");
+    } else {
+        snprintf(path, sizeof path, "/guilds/%s/members/%s", guild, user);
+        if (strcmp(action, "kick") == 0) {
+            reply_rest(c, rest("DELETE", path, NULL));
+        } else if ((strcmp(action, "mute") == 0 || strcmp(action, "deafen") == 0) && cJSON_IsBool(on)) {
+            snprintf(json, sizeof json, "{\"%s\":%s}", action[0] == 'm' ? "mute" : "deaf",
+                     cJSON_IsTrue(on) ? "true" : "false");
+            reply_rest(c, rest("PATCH", path, json));
+        } else if (strcmp(action, "move") == 0 && channel && is_id(channel)) {
+            snprintf(json, sizeof json, "{\"channel_id\":\"%s\"}", channel);
+            reply_rest(c, rest("PATCH", path, json));
+        } else {
+            refuse(c, "400 Bad Request", "Expected mute or deafen with on, move with channel, or kick.");
+        }
+    }
+    cJSON_Delete(in);
+}
+
+// The account's own profile, for the app's Settings > Account (app/src/discord/profile_settings.hpp),
+// one key a call: {"global_name": text, "" clears} -> PATCH /users/@me; {"status": online | idle | dnd
+// | invisible} and {"custom_status": text, "" clears} -> PATCH /users/@me/settings (the JSON
+// settings route; the gateway's own presence keeps status "unknown", so this one rules).
+static void api_profile(int c, const char *body)
+{
+    cJSON *in = cJSON_Parse(body ? body : "");
+    const cJSON *name = cJSON_GetObjectItem(in, "global_name");
+    const char *status = cJSON_GetStringValue(cJSON_GetObjectItem(in, "status"));
+    const cJSON *custom = cJSON_GetObjectItem(in, "custom_status");
+    cJSON *out = cJSON_CreateObject();
+    const char *path = NULL;
+    if (cJSON_IsString(name) && strlen(name->valuestring) <= 128) {
+        path = "/users/@me";
+        if (*name->valuestring)
+            cJSON_AddStringToObject(out, "global_name", name->valuestring);
+        else
+            cJSON_AddNullToObject(out, "global_name");
+    } else if (status && (!strcmp(status, "online") || !strcmp(status, "idle") || !strcmp(status, "dnd") ||
+                          !strcmp(status, "invisible"))) {
+        path = "/users/@me/settings";
+        cJSON_AddStringToObject(out, "status", status);
+    } else if (cJSON_IsString(custom) && strlen(custom->valuestring) <= 512) {
+        path = "/users/@me/settings";
+        if (*custom->valuestring)
+            cJSON_AddStringToObject(cJSON_AddObjectToObject(out, "custom_status"), "text", custom->valuestring);
+        else
+            cJSON_AddNullToObject(out, "custom_status");
+    }
+    if (!path) {
+        refuse(c, "400 Bad Request", "Expected global_name, status or custom_status.");
+    } else {
+        char *json = cJSON_PrintUnformatted(out);
+        reply_rest(c, rest("PATCH", path, json ? json : "{}"));
+        free(json);
+    }
+    cJSON_Delete(out);
     cJSON_Delete(in);
 }
 
@@ -1281,6 +1360,12 @@ static void handle(int c, int local)
     } else if (post && strcmp(path, "/api/friend") == 0) {
         if (signed_in(c)) // else it already answered 409
             api_friend(c, body);
+    } else if (post && strcmp(path, "/api/mod") == 0) {
+        if (signed_in(c))
+            api_mod(c, body);
+    } else if (post && strcmp(path, "/api/profile") == 0) {
+        if (signed_in(c))
+            api_profile(c, body);
     } else if (get && strcmp(path, "/api/voice") == 0) {
         reply_json(c, voice_json());
     } else if (get && strcmp(path, "/api/video_frame") == 0) {
