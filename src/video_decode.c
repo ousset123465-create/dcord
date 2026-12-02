@@ -400,7 +400,7 @@ static int hold(vdec *d, vdec_picture *pic)
         return VDEC_ERROR;
     }
     const unsigned w = (unsigned)f->width, h = (unsigned)f->height;
-    if (w > VDEC_MAX_W || h > VDEC_MAX_H || !vdec_nv12_size(w, h)) {
+    if (!VDEC_SIZE_OK(w, h) || !vdec_nv12_size(w, h)) {
         fail(d, "picture too large");
         return VDEC_ERROR;
     }
@@ -484,7 +484,7 @@ int vdec_decode(vdec *d, const uint8_t *au, size_t n, int64_t pts, vdec_picture 
             fail(d, "unreadable SPS");
             return VDEC_ERROR;
         }
-        if (s.width > VDEC_MAX_W || s.height > VDEC_MAX_H || s.chroma_format_idc != 1 || s.bit_depth_luma != 8) {
+        if (!VDEC_SIZE_OK(s.width, s.height) || s.chroma_format_idc != 1 || s.bit_depth_luma != 8) {
             fail(d, "SPS outside limits (size/4:2:0/8-bit)");
             return VDEC_ERROR;
         }

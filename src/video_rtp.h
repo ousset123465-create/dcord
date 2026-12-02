@@ -12,6 +12,8 @@
 #include <stddef.h>
 #include <stdint.h>
 
+#include "video_orient.h"
+
 #define VRTP_PT_H264 101      // what we offer in select protocol (src/stream.c PT_H264)
 #define VRTP_PT_H264_RTX 102
 #define VRTP_SLOTS 512        // reorder window in packets; a power of two
@@ -27,6 +29,8 @@ typedef struct {
     uint16_t seq;
     uint32_t ts, ssrc;
     size_t off, len; // payload, after CSRCs, extension and before padding
+    size_t ext, ext_len; // the one-byte-header extension elements (profile 0xBEDE), ext_len 0 none
+    int8_t orient;       // video_orient.h from that extension, -1 when this packet says nothing
 } vrtp_hdr;
 // Any payload type. Returns 0, or -1 when malformed.
 int vrtp_parse(const uint8_t *p, size_t n, vrtp_hdr *h);
@@ -43,6 +47,7 @@ typedef struct {
     uint16_t first_seq, last_seq;
     int keyframe; // carries an IDR slice (NAL 5); SPS/PPS alone do not count
     unsigned nals;
+    int orient; // the sender's newest orientation (video_orient.h), -1 never said
 } vrtp_frame;
 typedef void (*vrtp_frame_fn)(void *user, const vrtp_frame *f);
 
@@ -61,6 +66,7 @@ typedef struct {
     uint16_t seq;
     uint16_t len;
     uint32_t ts;
+    int8_t orient;
     int64_t at_ms;
     uint8_t payload[VRTP_MAX_PAYLOAD];
 } vrtp_slot;
@@ -81,6 +87,8 @@ typedef struct {
     int au_broken;        // a gap or a malformed packet inside it: never emitted
     int au_key;
     unsigned au_nals;
+    int orient_said;      // the sender gave an orientation at least once
+    unsigned orient;      // the newest one (video_orient.h)
     int in_fu;            // inside an FU-A (S seen, E not yet)
     int need_key;         // after a start or a loss: drop frames until a keyframe
     int want_pli;         // a keyframe request is due

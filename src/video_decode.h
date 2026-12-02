@@ -25,6 +25,7 @@
 #define VDEC_MAX_DECODERS 4    // concurrent decoders (process-wide): the 4 auto thumbnails (video_policy.h VTHUMB_MAX)
 #define VDEC_MAX_W 1920        // larger pictures are refused (memory bound)
 #define VDEC_MAX_H 1088
+#define VDEC_SIZE_OK(w, h) (((w) >= (h) ? (w) : (h)) <= VDEC_MAX_W && ((w) >= (h) ? (h) : (w)) <= VDEC_MAX_H) // portrait too
 #define VDEC_MAX_THREADS 4
 
 // 1 when the build has the FFmpeg H.264 decoder.

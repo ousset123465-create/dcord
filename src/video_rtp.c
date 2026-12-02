@@ -20,10 +20,18 @@ int vrtp_parse(const uint8_t *p, size_t n, vrtp_hdr *h)
     if (n < 12 || (p[0] >> 6) != 2)
         return -1;
     size_t off = 12 + 4 * (size_t)(p[0] & 0x0f);
+    h->ext = h->ext_len = 0;
+    h->orient = -1;
     if (p[0] & 0x10) { // extension: profile, length in 32-bit words, then the words
         if (n < off + 4)
             return -1;
-        off += 4 + 4 * (size_t)(p[off + 2] << 8 | p[off + 3]);
+        const size_t words = (size_t)(p[off + 2] << 8 | p[off + 3]);
+        if (p[off] == 0xbe && p[off + 1] == 0xde && off + 4 + 4 * words <= n) {
+            h->ext = off + 4;
+            h->ext_len = 4 * words;
+            h->orient = (int8_t)vorient_from_rtp_ext(p + h->ext, h->ext_len, NULL, 0);
+        }
+        off += 4 + 4 * words;
     }
     size_t end = n;
     if (p[0] & 0x20) { // padding: the last octet counts it, itself included
@@ -127,7 +135,8 @@ static void au_finish(vrtp_rx *r)
     r->st.frames++;
     r->st.keyframes += r->au_key != 0;
     if (r->on_frame) {
-        vrtp_frame f = {r->au, r->au_len, r->au_ts, r->ssrc, r->au_first, r->au_last, r->au_key, r->au_nals};
+        vrtp_frame f = {r->au, r->au_len, r->au_ts, r->ssrc, r->au_first, r->au_last, r->au_key, r->au_nals,
+                        r->orient_said ? (int)r->orient : -1};
         r->on_frame(r->user, &f);
     }
 }
@@ -148,6 +157,10 @@ static void depacketize(vrtp_rx *r, const vrtp_hdr *h, const uint8_t *p)
         r->in_fu = 0;
     }
     r->au_last = h->seq;
+    if (h->orient >= 0) { // the unit's last packet carries it; it holds until the sender says otherwise
+        r->orient = (unsigned)h->orient;
+        r->orient_said = 1;
+    }
     const size_t n = h->len;
     if (!n || (p[0] & 0x80)) { // empty, or the forbidden bit
         broken(r);
@@ -249,7 +262,7 @@ static void drain(vrtp_rx *r)
         if (!s->used || s->seq != r->next_seq)
             return;
         vrtp_hdr h = {.pt = 0, .marker = s->marker, .seq = s->seq, .ts = s->ts, .ssrc = r->ssrc,
-                      .off = 0, .len = s->len};
+                      .off = 0, .len = s->len, .orient = s->orient};
         s->used = 0;
         r->buffered--;
         r->next_seq++;
@@ -302,6 +315,7 @@ void vrtp_push(vrtp_rx *r, const vrtp_hdr *h, const uint8_t *payload, int64_t no
     s->ts = h->ts;
     s->marker = h->marker != 0;
     s->len = (uint16_t)h->len;
+    s->orient = h->orient;
     s->at_ms = now_ms;
     memcpy(s->payload, payload, h->len);
     r->buffered++;

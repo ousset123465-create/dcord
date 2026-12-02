@@ -63,6 +63,7 @@ int vau_video_user_counters(const char *user_id, vau_video_counters *c);
 // NV12 (video_decode.h vdec_nv12_size: Y w*h, then interleaved CbCr ceil(h/2) rows of
 // 2*ceil(w/2) bytes). pts in the info is the RTP timestamp (90 kHz); seq counts pictures of
 // that decoder from 1; at_ms is the core's monotonic clock at decode.
+// info->keyframe is VFRAME_PIC (video_frame.h): bit 0 an IDR, bits 1-3 the orientation to apply.
 typedef vdec_ring_info vau_video_frame_info;
 // The newest picture of the user's decoder if its seq > after_seq: 1 copied into nv12 (cap
 // bytes); 0 nothing newer or no decoder for the user; -1 cap too small or nv12 NULL (info

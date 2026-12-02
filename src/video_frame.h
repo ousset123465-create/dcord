@@ -26,12 +26,22 @@
 //   8  u16 y_stride             10  u16 uv_stride  12  u8 format (1 NV12)  13  u8 flags
 //  14  u16 reserved (0)         16  u16 src_width  18  u16 src_height
 //  20  u64 seq                  28  i64 at_ms      36  u32 payload bytes
+// Which way up (video_orient.h): the payload is always upright. The core turns the picture while it
+// downscales (at most 640x360 pixels of work), so every reader, the grid tiles and the expanded
+// view alike, gets the right aspect without code of its own; src_width/src_height are upright too.
+// flags say what was done: bits 2-3 the quarter turns clockwise, bit 4 the mirror, bit 5
+// VFRAME_FLAG_UPRIGHT when already applied. A reader that finds an orientation WITHOUT that bit
+// must apply it itself (vframe_orient_todo; a shader or texture coordinates will do).
+// A portrait picture is fitted into the bound turned on its side (360x640 for 640x360): as many
+// pixels, the same payload limit.
 // Payload: Y height rows of y_stride bytes, then ceil(height/2) rows of uv_stride bytes of
 // interleaved CbCr (2 * ceil(width/2) used bytes a row).
 #pragma once
 #include <stddef.h>
 #include <stdint.h>
 #include <string.h>
+
+#include "video_orient.h"
 
 #define VFRAME_MAGIC_0 'D'
 #define VFRAME_MAGIC_1 'V'
@@ -41,6 +51,14 @@
 #define VFRAME_FORMAT_NV12 1
 #define VFRAME_FLAG_KEYFRAME 1u
 #define VFRAME_FLAG_SCALED 2u    // the payload is smaller than the decoded picture
+#define VFRAME_FLAG_ORIENT_SHIFT 2
+#define VFRAME_FLAG_ORIENT (VORIENT_MASK << VFRAME_FLAG_ORIENT_SHIFT)
+#define VFRAME_FLAG_UPRIGHT 32u  // the orientation above is applied to the payload already
+// vframe_build_reply's picture argument and the ring's "keyframe" (vdec_ring_info): bit 0 an IDR,
+// bits 1-3 the orientation still to apply. A plain 0 or 1 is an upright picture, as before.
+#define VFRAME_PIC(key, orient) (((key) ? 1 : 0) | (int)(((unsigned)(orient) & VORIENT_MASK) << 1))
+#define VFRAME_PIC_KEY(pic) ((pic) & 1)
+#define VFRAME_PIC_ORIENT(pic) (((unsigned)(pic) >> 1) & VORIENT_MASK)
 #define VFRAME_MAX_W 1920        // the decoder's own bound (video_decode.h VDEC_MAX_W/H)
 #define VFRAME_MAX_H 1088
 #define VFRAME_SEND_MAX_W 640    // never more is sent to the app, whatever it asks
@@ -157,6 +175,18 @@ static inline int vframe_header_decode(const uint8_t *p, size_t n, size_t max_pa
     return VFRAME_OK;
 }
 
+// The orientation a reader must still apply (video_orient.h): 0 once the core turned the picture.
+static inline unsigned vframe_orient_todo(const vframe_header *h)
+{
+    return (h->flags & VFRAME_FLAG_UPRIGHT) ? 0 : (h->flags & VFRAME_FLAG_ORIENT) >> VFRAME_FLAG_ORIENT_SHIFT;
+}
+// The decoder's bound either way round: 1920x1088 or 1088x1920.
+static inline int vframe_source_ok(unsigned w, unsigned h)
+{
+    const unsigned lo = w < h ? w : h, hi = w < h ? h : w;
+    return lo && hi <= VFRAME_MAX_W && lo <= VFRAME_MAX_H;
+}
+
 // The request's bound, clamped: 0 or nonsense gives the default (the send cap); anything is
 // kept within [VFRAME_MIN_*, VFRAME_SEND_MAX_*].
 static inline void vframe_clamp_bound(unsigned *max_w, unsigned *max_h)
@@ -185,11 +215,28 @@ static inline void vframe_scaled_size(unsigned sw, unsigned sh, unsigned f, unsi
     *dh = sh / f ? sh / f : 1;
 }
 
+// The bound for a decoded sw x sh picture that will be turned by orient: the upright picture must
+// fit max_w x max_h, or that box on its side when the upright picture is portrait. The result is
+// the bound for the picture as decoded, where the factor is taken.
+static inline void vframe_bound_for(unsigned sw, unsigned sh, unsigned orient, unsigned *max_w, unsigned *max_h)
+{
+    unsigned uw, uh, bw = *max_w, bh = *max_h;
+    vorient_size(orient, sw, sh, &uw, &uh);
+    if (uh > uw && bw > bh) { // portrait: the box on its side
+        const unsigned t = bw;
+        bw = bh, bh = t;
+    }
+    *max_w = vorient_swaps(orient) ? bh : bw;
+    *max_h = vorient_swaps(orient) ? bw : bh;
+}
+
 // Box downsample of a tight NV12 picture (video_decode.h layout: strides w and 2*ceil(w/2)) by
 // the integer factor f into a tight NV12 picture of dw x dh = vframe_scaled_size(sw, sh, f).
 // Each output luma is the rounded mean of its f x f source block; each output CbCr pair the
 // rounded mean of the f x f block of source chroma pairs (clamped at the edge). f 1 copies.
-static inline void vframe_downscale_nv12(const uint8_t *src, unsigned sw, unsigned sh, unsigned f, uint8_t *dst)
+// orient (video_orient.h): written turned and mirrored; a quarter turn makes dst dh x dw.
+static inline void vframe_downscale_nv12_oriented(const uint8_t *src, unsigned sw, unsigned sh, unsigned f,
+                                                  unsigned orient, uint8_t *dst)
 {
     unsigned dw, dh;
     if (!f) f = 1;
@@ -198,7 +245,10 @@ static inline void vframe_downscale_nv12(const uint8_t *src, unsigned sw, unsign
     const unsigned dcw = vframe_half(dw), dch = vframe_half(dh);
     const uint8_t *suv = src + (size_t)sw * sh;
     uint8_t *duv = dst + (size_t)dw * dh;
-    if (f == 1) {
+    orient &= VORIENT_MASK;
+    const unsigned ow = vorient_swaps(orient) ? dh : dw, ocw = vorient_swaps(orient) ? dch : dcw;
+    unsigned ux, uy;
+    if (f == 1 && !orient) {
         memcpy(dst, src, (size_t)sw * sh + (size_t)2 * scw * sch);
         return;
     }
@@ -211,7 +261,8 @@ static inline void vframe_downscale_nv12(const uint8_t *src, unsigned sw, unsign
                 for (unsigned i = 0; i < f; i++)
                     sum += row[i];
             }
-            dst[(size_t)y * dw + x] = (uint8_t)((sum + n / 2) / n);
+            vorient_map(orient, dw, dh, x, y, &ux, &uy);
+            dst[(size_t)uy * ow + ux] = (uint8_t)((sum + n / 2) / n);
         }
     for (unsigned y = 0; y < dch; y++)
         for (unsigned x = 0; x < dcw; x++) {
@@ -226,9 +277,14 @@ static inline void vframe_downscale_nv12(const uint8_t *src, unsigned sw, unsign
                     su += c[0], sv += c[1], cnt++;
                 }
             }
-            duv[(size_t)y * 2 * dcw + (size_t)x * 2] = (uint8_t)((su + cnt / 2) / cnt);
-            duv[(size_t)y * 2 * dcw + (size_t)x * 2 + 1] = (uint8_t)((sv + cnt / 2) / cnt);
+            vorient_map(orient, dcw, dch, x, y, &ux, &uy);
+            duv[(size_t)uy * 2 * ocw + (size_t)ux * 2] = (uint8_t)((su + cnt / 2) / cnt);
+            duv[(size_t)uy * 2 * ocw + (size_t)ux * 2 + 1] = (uint8_t)((sv + cnt / 2) / cnt);
         }
+}
+static inline void vframe_downscale_nv12(const uint8_t *src, unsigned sw, unsigned sh, unsigned f, uint8_t *dst)
+{
+    vframe_downscale_nv12_oriented(src, sw, sh, f, 0, dst);
 }
 
 // The whole reply body for one decoded picture: header + payload (downscaled to fit max_w x
@@ -236,27 +292,40 @@ static inline void vframe_downscale_nv12(const uint8_t *src, unsigned sw, unsign
 // bytes written, 0 when the picture is invalid.
 static inline size_t vframe_reply_bound(unsigned sw, unsigned sh, unsigned max_w, unsigned max_h)
 {
+    size_t most = 0;
     vframe_clamp_bound(&max_w, &max_h);
-    unsigned dw, dh;
-    vframe_scaled_size(sw, sh, vframe_scale_factor(sw, sh, max_w, max_h), &dw, &dh);
-    const size_t p = vframe_payload_size(dw, dh, dw, 2 * vframe_half(dw));
-    return p ? VFRAME_HEADER + p : 0;
+    if (!vframe_source_ok(sw, sh))
+        return 0;
+    for (unsigned orient = 0; orient < 2; orient++) { // enough for any orientation the picture turns out to have
+        unsigned bw = max_w, bh = max_h, dw, dh;
+        vframe_bound_for(sw, sh, orient, &bw, &bh);
+        vframe_scaled_size(sw, sh, vframe_scale_factor(sw, sh, bw, bh), &dw, &dh);
+        const size_t p = vframe_payload_size(dw, dh, dw, 2 * vframe_half(dw));
+        if (p > most)
+            most = p;
+    }
+    return most ? VFRAME_HEADER + most : 0;
 }
-static inline size_t vframe_build_reply(const uint8_t *nv12, unsigned sw, unsigned sh, int keyframe, uint64_t seq,
+static inline size_t vframe_build_reply(const uint8_t *nv12, unsigned sw, unsigned sh, int picture, uint64_t seq,
                                         int64_t at_ms, unsigned max_w, unsigned max_h, uint8_t *out, size_t cap)
 {
-    if (!nv12 || !sw || !sh || sw > VFRAME_MAX_W || sh > VFRAME_MAX_H)
+    const unsigned orient = VFRAME_PIC_ORIENT(picture);
+    if (!nv12 || !vframe_source_ok(sw, sh))
         return 0;
     vframe_clamp_bound(&max_w, &max_h);
+    vframe_bound_for(sw, sh, orient, &max_w, &max_h);
     const unsigned f = vframe_scale_factor(sw, sh, max_w, max_h);
     vframe_header h;
     memset(&h, 0, sizeof h);
-    vframe_scaled_size(sw, sh, f, &h.width, &h.height);
+    unsigned dw, dh;
+    vframe_scaled_size(sw, sh, f, &dw, &dh);
+    vorient_size(orient, dw, dh, &h.width, &h.height);
     h.y_stride = h.width;
     h.uv_stride = 2 * vframe_half(h.width);
     h.format = VFRAME_FORMAT_NV12;
-    h.flags = (keyframe ? VFRAME_FLAG_KEYFRAME : 0) | (f > 1 ? VFRAME_FLAG_SCALED : 0);
-    h.src_width = sw, h.src_height = sh;
+    h.flags = (VFRAME_PIC_KEY(picture) ? VFRAME_FLAG_KEYFRAME : 0) | (f > 1 ? VFRAME_FLAG_SCALED : 0) |
+              (orient ? orient << VFRAME_FLAG_ORIENT_SHIFT | VFRAME_FLAG_UPRIGHT : 0);
+    vorient_size(orient, sw, sh, &h.src_width, &h.src_height);
     h.seq = seq, h.at_ms = at_ms;
     const size_t p = vframe_payload_size(h.width, h.height, h.y_stride, h.uv_stride);
     if (!p || cap < VFRAME_HEADER + p)
@@ -264,7 +333,7 @@ static inline size_t vframe_build_reply(const uint8_t *nv12, unsigned sw, unsign
     h.payload = (uint32_t)p;
     if (vframe_header_encode(&h, out) != VFRAME_OK)
         return 0;
-    vframe_downscale_nv12(nv12, sw, sh, f, out + VFRAME_HEADER);
+    vframe_downscale_nv12_oriented(nv12, sw, sh, f, orient, out + VFRAME_HEADER);
     return VFRAME_HEADER + p;
 }
 

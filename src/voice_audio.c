@@ -36,6 +36,7 @@
 #include "voice_video.h"
 #include "video_decode.h"
 #include "video_policy.h"
+#include "video_frame.h"
 #include <stdatomic.h>
 #include "voice.h"
 
@@ -1400,6 +1401,8 @@ typedef struct {
     int skip_to_key;           // backlog: skip until the next keyframe
     int dec_refused;           // the last try for a decoder failed (logged once)
     int first_logged;
+    int ext_logged;     // its RTP header extensions (and so the orientation's id) were logged
+    int orient;         // the orientation applied to its pictures (video_orient.h), -1 not logged yet
 } video_stream;
 
 // ---- DAVE decrypt of a reassembled unit (voice_video.h) --------------------------------
@@ -1939,7 +1942,19 @@ static void video_decode_unit(video_stream *s, const char *who, const vrtp_frame
                 if (!dd->active)
                     video_ddump_finished();
             }
-            vdec_ring_publish(ring, &pic, now_ms());
+            // Which way up: the RTP extension if the sender uses it, else an SEI, else upright.
+            const int sei = f->orient < 0 ? vorient_from_sei(au, n) : -1;
+            const int orient = f->orient >= 0 ? f->orient : sei >= 0 ? sei : s->orient > 0 ? s->orient : 0;
+            if (orient != s->orient) {
+                LOG("video orient: ssrc %u user %s decoded %ux%u, turn %d clockwise%s (from %s)", s->rx.ssrc, who,
+                    pic.width, pic.height, vorient_degrees((unsigned)orient),
+                    (unsigned)orient & VORIENT_MIRROR ? " mirrored" : "",
+                    f->orient >= 0 ? "RTP video-orientation" : sei >= 0 ? "SEI display orientation" : "no flag");
+                s->orient = orient;
+            }
+            vdec_picture up = pic;
+            up.keyframe = VFRAME_PIC(pic.keyframe, orient); // GET /api/video_frame turns it
+            vdec_ring_publish(ring, &up, now_ms());
         }
     }
     vdec_get_stats(s->dec, &s->dstat);
@@ -2064,6 +2079,7 @@ static video_stream *video_stream_for(video_stream *vs, uint32_t ssrc, int64_t n
         return NULL;
     s->used = 1;
     s->used_ms = now;
+    s->orient = -1;
     LOG("video rx: reassembling ssrc %u", ssrc);
     return s;
 }
@@ -2160,6 +2176,14 @@ static void *video_main(void *arg)
                 continue;
             }
             video_stream *s = video_stream_for(vs, media, now);
+            if (s && h.ext_len && s->ext_logged < 2 && (h.orient >= 0 || !s->ext_logged)) {
+                // Once for the first extensions seen, once more for the first orientation.
+                char ext[160];
+                vorient_from_rtp_ext(plain + h.ext, h.ext_len, ext, sizeof ext);
+                LOG("video rx: ssrc %u header extensions id(len)=first byte: %s%s", media, ext,
+                    h.orient >= 0 ? " (video-orientation present)" : "");
+                s->ext_logged = h.orient >= 0 ? 2 : 1;
+            }
             if (s)
                 vrtp_push(&s->rx, &h, plain + h.off, now);
         }
