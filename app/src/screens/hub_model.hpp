@@ -8,8 +8,8 @@
 //   column   on Home: Friends, then every DM latest first; on a server: its channels by
 //            category in Discord's order, text and voice, empty voice channels included, each
 //            voice channel followed by who is in it;
-//   content  on Home: friends grouped Online / Idle / Do Not Disturb / Offline, each with the
-//            line Discord shows under a name.
+//   content  on Home: friends grouped Online / Idle / Do Not Disturb, each with the line Discord
+//            shows under a name; friend requests and offline friends as sections, closed at first.
 
 #pragma once
 
@@ -605,13 +605,15 @@ inline std::vector<ActiveRow> active_now(const discord::Snapshot &s)
     return out;
 }
 
-// Home's content as rows: "Active Now" and its people (or one quiet line when nobody is up to
-// anything), then the friends by status (friend_rows).
+// Home's content as rows: the Friend requests section (one header row while collapsed), "Active
+// Now" and its people (or one quiet line when nobody is up to anything), the friends who are online
+// by status (friend_rows), and the Offline section, collapsed too until it is opened.
 struct HomeRow
 {
     enum class Kind
     {
-        header,       // a section: Friend requests, Active Now, Online, Idle, ...
+        header,       // a section: Active Now, Online, Idle, ...
+        section,      // one that opens and closes with Cross: Friend requests, Offline
         request,      // a friend request, incoming or ours (Accept / Ignore, or Cancel)
         active,       // someone in Active Now
         active_empty, // Active Now with nobody in it
@@ -623,23 +625,39 @@ struct HomeRow
     const discord::User *user = nullptr;
     ActiveRow active; // kind active
     discord::FriendRequestRow request = {}; // kind request
+    Section section = Section::requests;    // kind section
+    bool open = false;                      // kind section
     bool focusable() const
     {
-        return kind == Kind::active || kind == Kind::person || kind == Kind::request;
+        return kind == Kind::active || kind == Kind::person || kind == Kind::request || kind == Kind::section;
     }
 };
 
-inline std::vector<HomeRow> home_rows(const discord::Snapshot &s)
+inline HomeRow section_row(Section section, const char *label, int count, bool open)
+{
+    HomeRow row;
+    row.kind = HomeRow::Kind::section;
+    row.label = label;
+    row.count = count;
+    row.section = section;
+    row.open = open;
+    return row;
+}
+
+inline std::vector<HomeRow> home_rows(const discord::Snapshot &s, const HomeSections &sections = {})
 {
     std::vector<HomeRow> out;
-    // Friend requests first, near Active Now, only while there are any (incoming, then ours).
     const std::vector<discord::FriendRequestRow> requests = discord::friend_request_rows(s);
-    if (!requests.empty())
+    if (const int total = static_cast<int>(requests.size()); total > 0)
     {
-        out.push_back({HomeRow::Kind::header, "Friend requests", static_cast<int>(requests.size()), nullptr, {}});
-        for (const discord::FriendRequestRow &r : requests)
+        out.push_back(section_row(Section::requests, "Friend requests", total, sections.requests_open));
+        const RowRange shown = sections.request_window(total);
+        for (int i = shown.first; i < shown.last; ++i)
         {
-            HomeRow row{HomeRow::Kind::request, "", 0, discord::find_user(s, r.user_id), {}};
+            const discord::FriendRequestRow &r = requests[static_cast<std::size_t>(i)];
+            HomeRow row;
+            row.kind = HomeRow::Kind::request;
+            row.user = discord::find_user(s, r.user_id);
             row.request = r;
             out.push_back(row);
         }
@@ -651,7 +669,16 @@ inline std::vector<HomeRow> home_rows(const discord::Snapshot &s)
     for (const ActiveRow &a : active)
         out.push_back({HomeRow::Kind::active, "", 0, a.user, a});
     for (const FriendRow &f : friend_rows(s))
+    {
+        if (f.header && std::string_view(f.label) == "Offline") // the last group
+        {
+            out.push_back(section_row(Section::offline, f.label, f.count, sections.offline_open));
+            if (!sections.offline_open)
+                break;
+            continue;
+        }
         out.push_back({f.header ? HomeRow::Kind::header : HomeRow::Kind::person, f.label, f.count, f.user, {}});
+    }
     return out;
 }
 

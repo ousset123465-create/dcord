@@ -1,5 +1,5 @@
 // ps5-discord - What of the Hub's lists is worked on each frame, and how much: the rows in view, the
-// pictures started, the timing line. No drawing, so host tests check it
+// pictures started, Home's sections, the timing line. No drawing, so host tests check it
 // (tests/hub_perf.cpp).
 // SPDX-License-Identifier: AGPL-3.0-or-later
 //
@@ -115,6 +115,58 @@ class PictureGate
     std::unordered_set<std::string> passed_;
     int started_ = 0, held_ = 0;
     double spent_ms_ = 0.0;
+};
+
+// ---- Home's sections ----
+enum class Section
+{
+    requests, // Friend requests, above Active Now
+    offline,  // friends who are offline, last
+};
+
+// What is open, kept for the session. The open Friend requests section shows at most kRequestRows
+// at a time, following the focus, so however many wait the friends below stay on screen.
+struct HomeSections
+{
+    static constexpr int kRequestRows = 3;
+    bool requests_open = false;
+    bool offline_open = false;
+    int request_first = 0; // the first request shown while open
+
+    void toggle(Section s)
+    {
+        if (s == Section::requests)
+        {
+            requests_open = !requests_open;
+            request_first = 0;
+        }
+        else
+            offline_open = !offline_open;
+    }
+    // Which of total requests have a row.
+    RowRange request_window(int total) const
+    {
+        if (!requests_open || total <= 0)
+            return {};
+        const int first = std::clamp(request_first, 0, std::max(0, total - kRequestRows));
+        return {first, std::min(total, first + kRequestRows)};
+    }
+    // Up or down from the row-th shown request: true when the window moved instead of the focus.
+    bool scroll_requests(int row, int dy, int total)
+    {
+        const RowRange w = request_window(total);
+        if (dy > 0 && row == w.size() - 1 && w.last < total)
+        {
+            request_first = w.first + 1;
+            return true;
+        }
+        if (dy < 0 && row == 0 && w.first > 0)
+        {
+            request_first = w.first - 1;
+            return true;
+        }
+        return false;
+    }
 };
 
 // ---- the timing line ----

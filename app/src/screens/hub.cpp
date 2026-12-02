@@ -127,7 +127,7 @@ std::vector<ColumnRow> friends_layout(const std::vector<hub::HomeRow> &rows)
     for (std::size_t i = 0; i < rows.size(); ++i)
     {
         const hub::HomeRow &r = rows[i];
-        const bool header = r.kind == hub::HomeRow::Kind::header;
+        const bool header = r.kind == hub::HomeRow::Kind::header || r.kind == hub::HomeRow::Kind::section;
         if (header && i > 0)
             y += 18.0f; // air between sections
         const float h = header ? 56.0f
@@ -338,7 +338,7 @@ void Hub::build(const discord::Snapshot &s) const
     {
         m.dms = hub::dm_rows(s);
         m.column = home_layout(s);
-        m.home = hub::home_rows(s);
+        m.home = hub::home_rows(s, sections_);
         m.content = friends_layout(m.home);
         m.content_focus = focusable_rows(m.content);
     }
@@ -444,6 +444,15 @@ void Hub::update(const discord::Snapshot &s, const hui::InputFrame &input, float
     int &col_at = column_at_[selected_];
     col_at = std::clamp(col_at, 0, std::max(0, static_cast<int>(col.size()) - 1));
     const std::vector<int> &people = m.content_focus;
+    // The Friend requests row came or went above the focus: it stays on the person it was on.
+    if (selected_.empty())
+    {
+        const bool has = !m.home.empty() && m.home.front().kind == hub::HomeRow::Kind::section &&
+                         m.home.front().section == hub::Section::requests;
+        if (has != had_requests_ && zone_ == Zone::content)
+            friend_at_ += has ? 1 : sections_.requests_open ? -2 : -1;
+        had_requests_ = has;
+    }
     friend_at_ = std::clamp(friend_at_, 0, std::max(0, static_cast<int>(people.size()) - 1));
     const int dy = input.nav == Direction::down ? 1 : input.nav == Direction::up ? -1 : 0;
 
@@ -554,9 +563,28 @@ void Hub::update(const discord::Snapshot &s, const hui::InputFrame &input, float
         const std::vector<hub::HomeRow> &rows = m.home;
         if (dy != 0)
         {
+            // The open requests show a few at a time: at the edge of them the window moves first.
+            const hub::HomeRow &at = rows[static_cast<std::size_t>(people[static_cast<std::size_t>(friend_at_)])];
+            if (at.kind == hub::HomeRow::Kind::request &&
+                sections_.scroll_requests(friend_at_ - 1, dy, rows.front().count))
+            {
+                ++ui_;
+                feedback.play(hui::audio::Cue::focus);
+                break;
+            }
             step(friend_at_, static_cast<int>(people.size()));
         }
         const hub::HomeRow &row = rows[static_cast<std::size_t>(people[static_cast<std::size_t>(friend_at_)])];
+        if (row.kind == hub::HomeRow::Kind::section)
+        {
+            if (input.is_pressed(Action::confirm))
+            {
+                sections_.toggle(row.section);
+                ++ui_;
+                feedback.play(hui::audio::Cue::toggle);
+            }
+            break;
+        }
         if (row.kind == hub::HomeRow::Kind::request)
         {
             // Cross: Accept theirs / Cancel ours; Triangle: Ignore theirs (Square is the call's key).
@@ -1056,7 +1084,9 @@ void Hub::draw_content(const discord::Snapshot &s, DrawList &list) const
         const Model &m = model(s);
         if (const int at = content_row(m); at >= 0)
             row = &m.home[static_cast<std::size_t>(at)];
-        if (row && row->kind == hub::HomeRow::Kind::active)
+        if (row && row->kind == hub::HomeRow::Kind::section)
+            hints[n++] = {ui::Button::cross, row->open ? "Close" : "Open"};
+        else if (row && row->kind == hub::HomeRow::Kind::active)
             hints[n++] = {ui::Button::cross, row->active.joinable() ? "Join" : "Show"};
         else if (row && row->kind == hub::HomeRow::Kind::request)
         {
@@ -1093,7 +1123,8 @@ void Hub::draw_friends(const discord::Snapshot &s, DrawList &list) const
     const std::vector<hub::HomeRow> &rows = m.home;
     const int at = content_row(m);
     const bool any_friend = std::any_of(rows.begin(), rows.end(), [](const hub::HomeRow &r) {
-        return r.kind == hub::HomeRow::Kind::person;
+        return r.kind == hub::HomeRow::Kind::person ||
+               (r.kind == hub::HomeRow::Kind::section && r.section == hub::Section::offline);
     });
     list.push_clip({kContentX, kHeaderH, kContentW, kContentBottom - kHeaderH});
     const RowRange view = hub::rows_in_view(m.content, content_scroll_.value, kHeaderH, kContentBottom);
@@ -1103,6 +1134,19 @@ void Hub::draw_friends(const discord::Snapshot &s, DrawList &list) const
         const hub::HomeRow &r = rows[static_cast<std::size_t>(i)];
         const ColumnRow &l = m.content[static_cast<std::size_t>(i)];
         const float y = l.y - content_scroll_.value;
+        if (r.kind == hub::HomeRow::Kind::section) // one row that opens: "Friend requests (3)"
+        {
+            const bool focused = zone_ == Zone::content && i == at;
+            const Rect rect{x - 12.0f, y + 2.0f, w + 24.0f, l.h - 4.0f};
+            if (focused)
+                list.rounded_rect(rect, 14.0f, kRaisedHigh);
+            caret(list, x + 8.0f, rect.cy(), 7.0f, r.open, focused ? kText : kDim);
+            ui::text(list, ink_.fonts.semibold, std::string(r.label) + " (" + std::to_string(r.count) + ")", x + 32.0f,
+                     rect.cy() + 7.5f, 22.0f, focused ? kText : kDim);
+            if (focused)
+                focus_outline(list, rect, 14.0f, 1.0f);
+            continue;
+        }
         if (r.kind == hub::HomeRow::Kind::header)
         {
             ui::text(list, ink_.fonts.semibold, std::string(r.label) + " — " + std::to_string(r.count), x, y + 40.0f,

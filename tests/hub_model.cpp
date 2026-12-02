@@ -253,12 +253,20 @@ int main()
     assert(active[1].user->name == "cat" && !active[1].joinable() && active[1].line == "Playing Chess");
     assert(active[2].user->name == "zed" && active[2].line == "Listening to Spotify");
     std::vector<screens::hub::HomeRow> home = screens::hub::home_rows(s);
-    // Friend requests first (the tree has one to us, from 7), then Active Now and the friends.
-    assert(home.size() == 2 + 1 + 3 + 4 + 5 && home[0].kind == screens::hub::HomeRow::Kind::header &&
-           std::string(home[0].label) == "Friend requests" && home[0].count == 1 &&
-           home[1].kind == screens::hub::HomeRow::Kind::request && home[1].request.user_id == "7" &&
-           home[1].request.incoming && home[1].focusable() && home[2].kind == screens::hub::HomeRow::Kind::header &&
-           home[3].kind == screens::hub::HomeRow::Kind::active && home[6].kind == screens::hub::HomeRow::Kind::header);
+    // Friend requests first, one closed row (the tree has one request to us, from 7), then Active Now
+    // and the friends who are online; dan, offline, is behind the closed Offline row.
+    using Kind = screens::hub::HomeRow::Kind;
+    assert(home.size() == 1 + 1 + 3 + 4 + 4 && home[0].kind == Kind::section &&
+           std::string(home[0].label) == "Friend requests" && home[0].count == 1 && !home[0].open &&
+           home[0].focusable() && home[1].kind == Kind::header && home[2].kind == Kind::active &&
+           home[5].kind == Kind::header && home.back().kind == Kind::section &&
+           std::string(home.back().label) == "Offline" && home.back().count == 1);
+    screens::hub::HomeSections open;
+    open.toggle(screens::hub::Section::requests);
+    open.toggle(screens::hub::Section::offline);
+    home = screens::hub::home_rows(s, open);
+    assert(home.size() == 2 + 1 + 3 + 4 + 5 && home[1].kind == Kind::request && home[1].request.user_id == "7" &&
+           home[1].request.incoming && home[1].focusable() && home.back().kind == Kind::person);
     // Song details and Go Live come through from the core's fields.
     json richer = tree();
     richer["presence"]["2"]["activity_details"] = "Song title";
@@ -276,7 +284,7 @@ int main()
     discord::apply_tree(calm, quiet);
     assert(screens::hub::active_now(calm).empty());
     home = screens::hub::home_rows(calm);
-    assert(home[2].count == 0 && home[3].kind == screens::hub::HomeRow::Kind::active_empty && !home[3].focusable());
+    assert(home[1].count == 0 && home[2].kind == screens::hub::HomeRow::Kind::active_empty && !home[2].focusable());
     puts("hub active now: voice first with Join (server, channel), live, playing, listening with details, quiet "
          "state passed");
 

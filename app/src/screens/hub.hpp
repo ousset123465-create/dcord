@@ -10,7 +10,8 @@
 // Focus moves rail -> column -> content with Right and back with Left (or Circle). Moving on
 // the rail selects the server at once, as a tap would; Cross on a folder opens or closes it.
 // Cross on a text channel or DM opens the chat, on a voice channel joins it, on a category
-// collapses it. In the friends list Cross messages, Triangle joins the voice channel they are in.
+// collapses it. In the friends list Cross messages, Triangle joins the voice channel they are in;
+// on Friend requests or Offline it opens or closes the section.
 //
 // The lists are worked out once per snapshot (model()), not per frame: hub_view.hpp says why.
 
@@ -157,7 +158,9 @@ class Hub
     int rail_at_ = 0;                // focused rail item
     std::set<std::string> open_folders_;
     std::map<std::string, std::set<std::string>> collapsed_; // server -> collapsed category ids
-    int ui_ = 0;                     // counts changes to the two above: the model follows
+    hub::HomeSections sections_;     // Home: Friend requests and Offline, open or closed (this session)
+    bool had_requests_ = false;      // Home has a Friend requests row
+    int ui_ = 0;                     // counts changes to the three above: the model follows
     std::map<std::string, int> column_at_; // per server ("" Home): focused focusable index
     int friend_at_ = 0;              // focused row in Home's content, among the focusable
     hui::tween::Spring rail_scroll_, column_scroll_, content_scroll_;
