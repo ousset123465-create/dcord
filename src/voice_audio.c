@@ -58,6 +58,7 @@ int sceUserServiceGetForegroundUser(int32_t *user);
 #define KEEPALIVE_MS 5000
 #define REQ_CAP 8
 #define TICK_MS 20
+#define RX_AUDIO_BUDGET 64 // audio datagrams rx() opens per tick: 64 speakers at 50 pps (video is outside it)
 
 // ---- pure pieces ---------------------------------------------------------------
 
@@ -250,7 +251,13 @@ typedef struct {
     uint32_t ssrc;
     int64_t heard_ms;
     OpusDecoder *dec;
-    DAVEDecryptorHandle dave;
+    DAVEDecryptorHandle dave; // audio only (rx, identify)
+    // Video has its own decryptor (video_frame). A decryptor keeps one nonce window per key: when
+    // the video thread shared the audio one, a camera's frames moved that window past the
+    // sender's audio nonces and every audio frame of that sender, and of the epoch, was refused
+    // ("open failed" in the 5 s line, ovl19 on hardware). Separate windows cannot do that.
+    DAVEDecryptorHandle vdave;
+    int vkeyed;
     vau_fifo fifo;
 } peer;
 
@@ -347,6 +354,10 @@ static int64_t mic_last_ms; // when mic data last arrived from the app
 // Counters for the 5-second stats line while in a call (where audio stops, at a glance).
 static unsigned st_rx, st_nopeer, st_nokey, st_open_fail, st_decoded, st_mixed, st_out_bytes, st_mic_bytes,
     st_sent, st_seal_fail;
+static unsigned st_budget_hits, st_late_ticks; // rx() left audio for the next tick; the engine ran late
+static uint32_t st_fail_ssrc;                  // the last sender whose audio would not open
+static char st_fail_user[VAU_ID];
+static int st_join_logged;                     // the join line, once per vau_attach
 static int64_t st_at;
 static struct {
     double rms_sum, rms_max;
@@ -443,6 +454,8 @@ static void peer_free(peer *p)
 {
     if (p->dave)
         daveDecryptorDestroy(p->dave);
+    if (p->vdave)
+        daveDecryptorDestroy(p->vdave);
     if (p->dec)
         opus_decoder_destroy(p->dec);
     memset(p, 0, sizeof *p);
@@ -454,18 +467,29 @@ static void peers_clear(void)
         peer_free(&peers[i]);
 }
 
-// Lock held. Gives the decryptor the sender's current ratchet (a copy: ours to destroy).
-static void peer_key(peer *p)
+// Lock held. Gives a decryptor the sender's current ratchet (a copy: ours to destroy).
+static void decryptor_key(const char *user, DAVEDecryptorHandle *dec, int *keyed)
 {
-    if (!p->dave)
-        p->dave = daveDecryptorCreate();
-    DAVEKeyRatchetHandle r = session && dave_version > 0 ? daveSessionGetKeyRatchet(session, p->user) : NULL;
-    if (p->dave && r) {
-        daveDecryptorTransitionToKeyRatchet(p->dave, r);
-        p->keyed = 1;
+    if (!*dec)
+        *dec = daveDecryptorCreate();
+    DAVEKeyRatchetHandle r = session && dave_version > 0 ? daveSessionGetKeyRatchet(session, user) : NULL;
+    if (*dec && r) {
+        daveDecryptorTransitionToKeyRatchet(*dec, r);
+        *keyed = 1;
     }
     if (r)
         daveKeyRatchetDestroy(r);
+}
+
+static void peer_key(peer *p)
+{
+    decryptor_key(p->user, &p->dave, &p->keyed);
+}
+
+// Lock held. The video decryptor (video_frame only): never the audio one, see peer.vdave.
+static void peer_vkey(peer *p)
+{
+    decryptor_key(p->user, &p->vdave, &p->vkeyed);
 }
 
 // Lock held. The epoch moved: our encryptor and every decryptor take the new ratchets.
@@ -481,11 +505,16 @@ static void refresh_keys(void)
             daveKeyRatchetDestroy(r);
         }
     }
-    for (int i = 0; i < MAX_PEERS; i++)
+    for (int i = 0; i < MAX_PEERS; i++) {
         if (peers[i].used && peers[i].dave) {
             peers[i].keyed = 0;
             peer_key(&peers[i]);
         }
+        if (peers[i].used && peers[i].vdave) {
+            peers[i].vkeyed = 0;
+            peer_vkey(&peers[i]);
+        }
+    }
 }
 
 static peer *peer_by_ssrc(uint32_t ssrc)
@@ -1175,12 +1204,31 @@ static void stats(int64_t now)
 {
     if (now - st_at < 5000)
         return;
-    if (st_at)
+    if (st_at) {
         LOG("voice audio: 5 s rx %u (no peer %u, no key %u, open failed %u) decoded %u mixed %u to app %u B, "
             "mic %u B, sent %u (seal failed %u)", st_rx, st_nopeer, st_nokey, st_open_fail, st_decoded, st_mixed,
             st_out_bytes, st_mic_bytes, st_sent, st_seal_fail);
+        if (st_open_fail) // whose audio is refused: the stats line alone could not tell
+            LOG("voice audio: 5 s open failed: last ssrc %u user %s, DAVE v%d", st_fail_ssrc,
+                st_fail_user[0] ? st_fail_user : "?", dave_version);
+        if (st_budget_hits || st_late_ticks)
+            LOG("voice audio: 5 s mixer budget hit %u times (%d audio packets per %d ms tick), %u late ticks",
+                st_budget_hits, RX_AUDIO_BUDGET, TICK_MS, st_late_ticks);
+    }
+    if (attached && !st_join_logged && st_at) { // once per connection, at the first 5 s mark after joining
+        int users = 0, mapped = 0;
+        for (int i = 0; i < MAX_PEERS; i++) {
+            users += peers[i].used;
+            mapped += peers[i].used && peers[i].ssrc;
+        }
+        LOG("voice audio: joined with %d other users (%d with a known ssrc), DAVE v%d; mixer budget %d audio "
+            "packets per %d ms tick (%d speakers at 50 pps), %d decoders, %d frames (%d ms) per speaker",
+            users, mapped, dave_version, RX_AUDIO_BUDGET, TICK_MS, RX_AUDIO_BUDGET * TICK_MS / 20, MAX_PEERS,
+            VAU_FIFO, VAU_FIFO * 20);
+        st_join_logged = 1;
+    }
     st_rx = st_nopeer = st_nokey = st_open_fail = st_decoded = st_mixed = st_out_bytes = st_mic_bytes = st_sent = 0;
-    st_seal_fail = 0;
+    st_seal_fail = st_budget_hits = st_late_ticks = 0;
     if (attached && st_mic.frames)
         LOG("voice mic: 5 s raw RMS mean %.1f max %.1f peak %u, clipped %u, gate %u/%u, threshold %.1f gain %d agc %+.1f dB source %s",
             st_mic.rms_sum / st_mic.frames, st_mic.rms_max, st_mic.peak, st_mic.clipped,
@@ -1973,14 +2021,14 @@ static void video_frame(void *user, const vrtp_frame *f)
             vau_video_rx_fail(&s->dv, "no user for this ssrc");
         } else {
             peer *p = peer_by_user(who);
-            if (p && !p->keyed)
-                peer_key(p);
+            if (p && !p->vkeyed)
+                peer_vkey(p);
             if (!p)
                 vau_video_rx_fail(&s->dv, "no peer");
-            else if (!p->keyed || !p->dave)
+            else if (!p->vkeyed || !p->vdave)
                 vau_video_rx_fail(&s->dv, "no key");
-            else // the sender's audio decryptor: one ratchet and one nonce counter per sender
-                verdict = vau_video_open_unit(&s->dv, p->dave, f->data, f->len, f->keyframe, &video_plain,
+            else // the sender's VIDEO decryptor: sharing the audio one starved that sender's audio
+                verdict = vau_video_open_unit(&s->dv, p->vdave, f->data, f->len, f->keyframe, &video_plain,
                                               &video_plain_cap, &out, &out_len);
         }
     }
@@ -2379,8 +2427,8 @@ static void rx(void)
 {
     uint8_t pkt[VAU_MAX_PKT], opus[VAU_MAX_PKT];
     int16_t pcm[2 * VAU_FRAME];
-    int video = 0;
-    for (int i = 0; i < 64 && udp >= 0; i++) {
+    int video = 0, i;
+    for (i = 0; i < RX_AUDIO_BUDGET && udp >= 0; i++) {
         ssize_t n = recv(udp, pkt, sizeof pkt, 0);
         if (n < 0) {
             udp_error("receive");
@@ -2414,6 +2462,8 @@ static void rx(void)
             m = vau_open_packet(dave_version > 0 ? p->dave : NULL, key, pkt, (size_t)n, opus, sizeof opus, NULL);
             if (!m) {
                 st_open_fail++;
+                st_fail_ssrc = ssrc;
+                snprintf(st_fail_user, sizeof st_fail_user, "%s", p->user);
                 continue;
             }
         }
@@ -2425,6 +2475,8 @@ static void rx(void)
         st_decoded++;
         p->heard_ms = now_ms();
     }
+    if (i >= RX_AUDIO_BUDGET)
+        st_budget_hits++; // more waits: the next tick (20 ms) takes it, the socket keeps it meanwhile
 }
 
 // Mix every speaker's next frame at the call volume (prefs call_volume) and the Discord volume
@@ -2651,9 +2703,11 @@ static void *engine_main(void *arg)
             usleep((useconds_t)left * 1000);
         else if (left < -100) // far behind (suspended): start again from now
             next = now_ms();
+        const int late = left < -TICK_MS; // a whole tick behind: counted under mu below
         system_mute_poll(); // IPC stays outside the audio mutex.
         const unsigned call = voice_call_id(); // Read voice intent outside mu (voice teardown takes mu).
         pthread_mutex_lock(&mu);
+        st_late_ticks += (unsigned)late;
         tick();
         relay_notice_tick(call, now_ms());
         pthread_mutex_unlock(&mu);
@@ -2743,6 +2797,7 @@ void vau_attach(int fd, const uint8_t k[32], uint32_t ssrc, const char *self, in
     mic_wanted_update();
     memset(&st_mic, 0, sizeof st_mic);
     st_at = now_ms();
+    st_join_logged = 0;
     dave_dirty = 1;
     mic_state_reset();
     rtp_next_ms = 0;

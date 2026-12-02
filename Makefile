@@ -80,7 +80,7 @@ ifneq ($(wildcard $(DAVE_HOST)/lib/libdave.a),)
 HOST_DAVE_INC := -I$(DAVE_HOST)/include
 HOST_DAVE_LINK := -Wl,--start-group $(addprefix $(DAVE_HOST)/lib/,$(DAVE_LIBS)) -Wl,--end-group -lstdc++ -lm
 HOST_DAVE_SRC :=
-HOST_DAVE_TEST = $(HOST_BUILD)/dave-test $(HOST_BUILD)/dave-video-test
+HOST_DAVE_TEST = $(HOST_BUILD)/dave-test $(HOST_BUILD)/dave-video-test $(HOST_BUILD)/dave-av-split-test
 else
 $(warning libdave for the host is missing in $(DAVE_HOST): building the no-DAVE stub (run `make dave`))
 HOST_DAVE_INC := -Isrc/dave_fallback
@@ -269,6 +269,7 @@ test: $(HOST_BUILD)/png-decode-test $(HOST_BUILD)/sdp-server-test $(HOST_BUILD)/
 	./$(HOST_BUILD)/video-badge-test
 	$(if $(HOST_DAVE_TEST),./$(HOST_BUILD)/dave-test)
 	$(if $(HOST_DAVE_TEST),./$(HOST_BUILD)/dave-video-test $(DAVE_VIDEO_VECTORS))
+	$(if $(HOST_DAVE_TEST),./$(HOST_BUILD)/dave-av-split-test > /dev/null)
 	$(if $(HOST_VDEC_TEST),./$(HOST_BUILD)/video-decode-test $(DAVE_VIDEO_VECTORS))
 
 # Controller audio: ownership, preference persistence, and physical-input forwarding.
@@ -408,6 +409,15 @@ $(HOST_BUILD)/dave-video-test: tests/dave_video.c tests/dave/external_sender.cpp
 	$(CXX) $(HOST_CXXFLAGS) -std=c++17 -Wall -I$(DAVE_HOST)/include -I$(DAVE_HOST)/include/mlspp -Itests/dave -c tests/dave/external_sender.cpp -o $(HOST_BUILD)/dave_video_external_sender.o
 	$(CXX) $(HOST_CXXFLAGS) -std=c++17 -Wall -I$(DAVE_HOST)/include -I$(DAVE_HOST)/include/mlspp -Itests/dave -c tests/dave/external_sender_wrapper.cpp -o $(HOST_BUILD)/dave_video_external_sender_wrapper.o
 	$(CXX) $(HOST_CXXFLAGS) -o $@ $(HOST_BUILD)/dave_video.o $(HOST_BUILD)/dave_video_external_sender.o $(HOST_BUILD)/dave_video_external_sender_wrapper.o $(DAVE_TEST_LIB) $(HOST_DAVE_LINK) -lpthread $(HOST_LDFLAGS)
+
+# The 12-speaker audio-vs-video host check (tests/dave_av_split.c), real libdave; host only.
+$(HOST_BUILD)/dave-av-split-test: tests/dave_av_split.c tests/dave/external_sender.cpp tests/dave/external_sender_wrapper.cpp \
+		$(DAVE_TEST_LIB)
+	@mkdir -p $(@D)
+	$(HOST_CC) $(HOST_CFLAGS) -Werror -Itests -c tests/dave_av_split.c -o $(HOST_BUILD)/dave_av_split.o
+	$(CXX) $(HOST_CXXFLAGS) -std=c++17 -Wall -I$(DAVE_HOST)/include -I$(DAVE_HOST)/include/mlspp -Itests/dave -c tests/dave/external_sender.cpp -o $(HOST_BUILD)/dave_av_split_external_sender.o
+	$(CXX) $(HOST_CXXFLAGS) -std=c++17 -Wall -I$(DAVE_HOST)/include -I$(DAVE_HOST)/include/mlspp -Itests/dave -c tests/dave/external_sender_wrapper.cpp -o $(HOST_BUILD)/dave_av_split_external_sender_wrapper.o
+	$(CXX) $(HOST_CXXFLAGS) -o $@ $(HOST_BUILD)/dave_av_split.o $(HOST_BUILD)/dave_av_split_external_sender.o $(HOST_BUILD)/dave_av_split_external_sender_wrapper.o $(DAVE_TEST_LIB) $(HOST_DAVE_LINK) -lpthread $(HOST_LDFLAGS)
 
 $(HOST_BUILD)/client-read-state-test: tests/client_read_state.cpp app/src/discord/read_state.hpp
 	@mkdir -p $(@D)
