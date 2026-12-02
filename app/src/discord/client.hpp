@@ -25,6 +25,7 @@
 #include "discord/call_clock.hpp"
 #include "discord/member_resolve.hpp"
 #include "discord/video_viewer.hpp"
+#include "discord/call_grid.hpp"
 #include "../../../src/video_policy.h"
 
 namespace discord
@@ -150,6 +151,11 @@ class Client
     };
     std::map<std::string, Shown> shown_; // guarded by video_mutex_
     vfocus_app focus_app_{};             // guarded by video_mutex_: the core's focus heartbeat, the viewer to restore
+    // The call grid's plan (Request::Kind::video_tiles): which cameras get tiles, in its order, and
+    // each one's max_w / max_h. Ignored kTilePlanMs after the last one (the grid resends each second).
+    static constexpr std::int64_t kTilePlanMs = 3000;
+    std::vector<grid::Want> tile_plan_; // guarded by video_mutex_
+    std::int64_t tile_plan_ms_ = 0;      // guarded by video_mutex_
     bool started_ = false;
     int images_started_ = 0;
     std::atomic<bool> stop_{false};

@@ -7,6 +7,7 @@
 #include <vector>
 
 #include "discord/request.hpp"
+#include "discord/call_grid.hpp"
 #include "discord/video_badge.hpp"
 #include "screens/draw.hpp"
 
@@ -75,7 +76,15 @@ class VoiceRoom
     // CAM / LIVE / SCREEN on each face (discord/video_badge.hpp), updated in update(), drawn in draw().
     discord::VideoBadges badges_;
     std::int64_t badge_clock_ms_ = 0; // update()'s own clock (dt summed)
+    // The grid's video plan last sent to the client (discord/call_grid.hpp encode_plan) and when.
+    std::string plan_sent_;
+    std::int64_t plan_at_ = 0;
 };
+
+// The call's tiles in grid order (who, video, muted / deafened / speaking, badge): exposed for the
+// host test and the grid's video plan.
+std::vector<discord::grid::Tile> call_tiles(const discord::Snapshot &snapshot, const std::string &channel_id,
+                                            const discord::VideoBadges &badges);
 
 // A participant's profile card, as the call view shows it (exposed for the host test): who they
 // are and what they are doing, from what the snapshot knows. Basics only: no roles.

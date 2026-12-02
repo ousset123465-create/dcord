@@ -20,6 +20,8 @@
 #include "screens/style.hpp"
 #include "discord/call_devices.hpp"
 #include "discord/call_clock.hpp"
+#include "discord/call_grid.hpp"
+#include "discord/ui_actions.hpp"
 #include "discord/video_viewer.hpp"
 #include "screens/hub_model.hpp"
 #include "ui/glyphs.hpp"
@@ -44,11 +46,7 @@ namespace ui = hui::ui;
 using hui::Action;
 using hui::Direction;
 
-constexpr float kCellW = (1920.0f - 2.0f * kMargin) / 6.0f;
 constexpr int kCols = 6;
-constexpr float kRowY = 316.0f; // first row's centre
-constexpr float kRowGap = 262.0f; // room for a face, its name and its state
-constexpr float kFaceR = 76.0f;
 constexpr std::size_t kMaxCells = 12; // up to 11 faces, then a "+N" chip
 constexpr float kCtrlY = 860.0f;
 constexpr float kCtrlR = 62.0f;
@@ -58,7 +56,12 @@ constexpr float kCtrlX[] = {480.0f, 720.0f, 960.0f, 1200.0f, 1440.0f};
 constexpr float kBandY = 214.0f, kBandH = 450.0f;
 constexpr float kStripY = 726.0f, kStripR = 40.0f, kStripGap = 124.0f;
 
-// Columns of the faces' grid: one row while the viewer is up.
+// The participant grid's area (discord/call_grid.hpp lays the tiles out in it): under the title
+// and Go Live lines, above the controls; every count fits it without scrolling.
+constexpr discord::grid::Box kGridArea{kMargin, 214.0f, 1920.0f - 2.0f * kMargin, 560.0f};
+constexpr float kTileRadius = 18.0f;
+
+// Columns of the faces' strip while the viewer is up (one row).
 int face_cols(bool watching)
 {
     return watching ? static_cast<int>(kMaxCells) : kCols;
@@ -182,34 +185,6 @@ void monitor(DrawList &list, float cx, float cy, float s, Color c)
     list.line(cx - s * 0.25f, cy + s * 0.44f, cx + s * 0.25f, cy + s * 0.44f, s * 0.07f, c);
 }
 
-void draw_face(DrawList &list, const Ink &ink, const Face &f, float cx, float cy)
-{
-    if (f.ringing)
-        list.push_opacity(0.5f);
-    const bool speaking = f.user.speaking && !f.ringing;
-    if (speaking) // the speaking ring: audio will drive it; the hook is the User's flag
-        list.ring(cx, cy, kFaceR + 7.0f, 5.0f, kCoral);
-    discord::User face = f.user;
-    face.voice_room.clear(); // the room's own ring says who is talking, not the green "in voice"
-    avatar(list, ink, face, cx, cy, kFaceR, false);
-    if (f.muted)
-        badge(list, cx + kFaceR * 0.72f, cy + kFaceR * 0.72f, 22.0f,
-              [](DrawList &l, float x, float y, float s) { mic_off(l, x, y, s, kDim); });
-    if (f.deaf)
-        badge(list, cx - kFaceR * 0.72f, cy + kFaceR * 0.72f, 22.0f,
-              [](DrawList &l, float x, float y, float s) { headphones(l, x, y, s, kDim, true); });
-    ui::text(list, ink.fonts.semibold, fit(ink.fonts.semibold, f.user.name, 28.0f, kCellW - 30.0f), cx,
-             cy + kFaceR + 46.0f, 28.0f, f.user.loading ? kFaint : kText, gfx::Align::center);
-    const char *status = f.ringing ? "Ringing…"
-                         : speaking ? "Speaking"
-                         : f.deaf   ? "Deafened"
-                         : f.muted  ? "Muted"
-                                    : "In voice";
-    ui::text(list, ink.fonts.regular, status, cx, cy + kFaceR + 78.0f, 23.0f, kDim, gfx::Align::center);
-    if (f.ringing)
-        list.pop_opacity();
-}
-
 // A face in the compact strip under the viewer: the picture, the speaking ring, the mute badge
 // and the name; this console's own mute shows as a coral dot.
 void draw_strip_face(DrawList &list, const Ink &ink, const Face &f, bool muted_for_me, float cx, float cy)
@@ -233,7 +208,108 @@ void draw_strip_face(DrawList &list, const Ink &ink, const Face &f, bool muted_f
         list.pop_opacity();
 }
 
+discord::grid::Seat grid_seat(const Face &f)
+{
+    return {f.user.id, f.muted, f.deaf, f.user.speaking, f.ringing};
+}
+
+// One participant's square tile, as desktop draws it: their video over the whole tile (cover,
+// rounded) when a frame is there, else their avatar and name centred on a dark tile; a green
+// outline while they speak; the CAM / LIVE / SCREEN pill top left; muted / deafened marks and this
+// console's own mute or volume bottom right; the name bottom left over video.
+void draw_tile(DrawList &list, const Ink &ink, const discord::Snapshot &s, const Face &f, const discord::grid::Tile &t,
+               const discord::grid::Box &c)
+{
+    const Rect r{c.x, c.y, c.w, c.h};
+    if (t.ringing)
+        list.push_opacity(0.5f);
+    list.rounded_rect(r, kTileRadius, Color::rgb(0x1a1c21));
+    const float side = c.w;
+    if (t.shows_video())
+    {
+        const auto th = s.thumbs.find(t.user_id);
+        const discord::grid::Box uv = discord::grid::cover_uv(th->second.width, th->second.height, c.w, c.h);
+        list.image(th->second.texture, r, {uv.x, uv.y, uv.w, uv.h}, Color::rgb(0xffffff), kTileRadius);
+        // The name on a dark pill, bottom left.
+        const float size = std::clamp(side * 0.08f, 18.0f, 26.0f);
+        const std::string name = fit(ink.fonts.semibold, f.user.name, size, c.w - 120.0f);
+        const float nw = ink.fonts.semibold.measure(name, size) + 28.0f;
+        const Rect tag{c.x + 12.0f, c.y + c.h - size * 1.9f - 10.0f, nw, size * 1.9f};
+        list.rounded_rect(tag, tag.h * 0.5f, Color::rgb(0x0d0e12, 0.72f));
+        ui::text(list, ink.fonts.semibold, name, tag.x + 14.0f, tag.cy() + size * 0.36f, size, kText);
+    }
+    else
+    {
+        // Avatar and name centred.
+        const float radius = std::clamp(side * 0.24f, 26.0f, 110.0f);
+        const float name_size = std::clamp(side * 0.075f, 18.0f, 32.0f);
+        const float cy = c.cy() - name_size * 0.8f;
+        discord::User face = f.user;
+        face.voice_room.clear();
+        avatar(list, ink, face, c.cx(), cy, radius, false);
+        ui::text(list, ink.fonts.semibold, fit(ink.fonts.semibold, f.user.name, name_size, c.w - 24.0f), c.cx(),
+                 cy + radius + name_size * 1.5f, name_size, f.user.loading ? kFaint : kText, gfx::Align::center);
+        if (t.ringing)
+            ui::text(list, ink.fonts.regular, "Ringing…", c.cx(), cy + radius + name_size * 2.7f, name_size * 0.8f, kDim,
+                     gfx::Align::center);
+        else if (t.video_on && side >= 160.0f) // a camera is on but no frame yet (or video is Off)
+            ui::text(list, ink.fonts.regular, "Camera on", c.cx(), cy + radius + name_size * 2.7f, name_size * 0.8f,
+                     kFaint, gfx::Align::center);
+    }
+    if (t.speaking) // desktop's green outline
+        list.bordered_rect(r, kTileRadius, Color::rgb(0, 0.0f), 4.0f, kOnline);
+    // CAM / LIVE / SCREEN, top left.
+    if (t.badge != discord::VideoBadge::none)
+    {
+        const char *word = discord::video_badge_text(t.badge);
+        const float bw = t.badge == discord::VideoBadge::screen ? 104.0f : 70.0f;
+        const Rect pill{c.x + 12.0f, c.y + 12.0f, bw, 32.0f};
+        list.rounded_rect(pill, 8.0f, t.badge == discord::VideoBadge::cam ? kRaisedHigh : kDnd);
+        ui::text(list, ink.fonts.semibold, word, pill.cx(), pill.cy() + 7.0f, 19.0f, kText, gfx::Align::center);
+    }
+    // State marks, bottom right, right to left: deafened, muted, then this console's own mute / volume.
+    const float mr = std::clamp(side * 0.06f, 13.0f, 20.0f);
+    float mx = c.x + c.w - mr - 14.0f;
+    const float my = c.y + c.h - mr - 14.0f;
+    if (t.deafened)
+    {
+        badge(list, mx, my, mr, [](DrawList &l, float x, float y, float sz) { headphones(l, x, y, sz, kDnd, true); });
+        mx -= mr * 2.0f + 14.0f;
+    }
+    if (t.muted)
+    {
+        badge(list, mx, my, mr, [](DrawList &l, float x, float y, float sz) { mic_off(l, x, y, sz, kDnd); });
+        mx -= mr * 2.0f + 14.0f;
+    }
+    if (t.muted_for_me)
+    {
+        list.circle(mx, my, mr + 5.0f, kGround);
+        list.circle(mx, my, mr, kCoral);
+        speaker(list, mx, my, mr * 1.1f, kOnCoral);
+        list.line(mx - mr * 0.6f, my - mr * 0.6f, mx + mr * 0.6f, my + mr * 0.6f, 3.0f, kOnCoral);
+    }
+    else if (t.volume != 100)
+    {
+        const std::string pct = std::to_string(t.volume) + "%";
+        const float pw = ink.fonts.semibold.measure(pct, 19.0f) + 20.0f;
+        const Rect tag{mx + mr - pw, my - 15.0f, pw, 30.0f};
+        list.rounded_rect(tag, 15.0f, kRaisedHigh);
+        ui::text(list, ink.fonts.semibold, pct, tag.cx(), tag.cy() + 7.0f, 19.0f, kText, gfx::Align::center);
+    }
+    if (t.ringing)
+        list.pop_opacity();
+}
+
 } // namespace
+
+std::vector<discord::grid::Tile> call_tiles(const discord::Snapshot &s, const std::string &channel,
+                                            const discord::VideoBadges &badges)
+{
+    std::vector<discord::grid::Tile> out;
+    for (const Face &f : faces_in(s, channel))
+        out.push_back(discord::grid::tile_for(s, grid_seat(f), badges));
+    return out;
+}
 
 PersonActions person_actions(const discord::Snapshot &s, const std::string &user_id)
 {
@@ -522,7 +598,29 @@ bool VoiceRoom::update(const discord::Snapshot &s, const hui::InputFrame &input,
     // kMaxCells - 1 when the "+N" chip shows). Cross opens a person's sheet.
     const std::string shown = v.active() ? v.channel_id : channel_;
     const std::vector<Face> people = faces_in(s, shown);
-    const int reachable = static_cast<int>(people.size() > kMaxCells ? kMaxCells - 1 : people.size());
+    const bool strip = !watching_.empty(); // the viewer is up: one row of faces under it
+    const discord::grid::Layout grid = discord::grid::layout(static_cast<int>(people.size()), kGridArea);
+    const int reachable = strip ? static_cast<int>(people.size() > kMaxCells ? kMaxCells - 1 : people.size())
+                                : grid.shown; // the "+N" tile is not a person
+    // The grid's video plan for the client (discord/call_grid.hpp plan): the drawn tiles with a
+    // camera, at most four, each at the tier its size needs. Sent when it changes and once a
+    // second; "" hands tile choice back to the client (viewer up, not connected, screen left).
+    {
+        std::string plan;
+        if (!strip && v.state == discord::VoiceState::connected && v.channel_id == shown)
+            plan = discord::grid::encode_plan(discord::grid::plan(grid, call_tiles(s, shown, badges_), person_));
+        if (plan != plan_sent_ || (!plan.empty() && badge_clock_ms_ - plan_at_ >= 1000))
+        {
+            discord::UiAction a;
+            a.kind = discord::UiAction::Kind::video_tiles;
+            a.text = plan;
+            discord::Request r;
+            if (discord::to_request(a, r)) // an unpatched client picks tiles by itself (first four cameras)
+                requests.push_back(r);
+            plan_sent_ = plan;
+            plan_at_ = badge_clock_ms_;
+        }
+    }
     if (sheet_)
     {
         const discord::UserAudio audio = v.audio_of(sheet_user_);
@@ -617,12 +715,12 @@ bool VoiceRoom::update(const discord::Snapshot &s, const hui::InputFrame &input,
         }
         return true;
     }
-    const int cols = face_cols(!watching_.empty());
+    const int cols = strip ? face_cols(true) : std::max(1, grid.cols);
     if (person_ >= 0)
     {
         person_ = std::min(person_, reachable - 1);
-        if (person_ < 0 || input.is_pressed(Action::back) ||
-            (input.nav == Direction::down && person_ + cols >= reachable))
+        const bool off_bottom = strip ? person_ + cols >= reachable : discord::grid::move(grid, person_, 0, 1) < 0;
+        if (person_ < 0 || input.is_pressed(Action::back) || (input.nav == Direction::down && off_bottom))
         {
             person_ = -1; // back to the controls
             feedback.play(hui::audio::Cue::focus, 0.96f);
@@ -637,6 +735,16 @@ bool VoiceRoom::update(const discord::Snapshot &s, const hui::InputFrame &input,
             next = person_ - cols;
         else if (input.nav == Direction::down)
             next = std::min(person_ + cols, reachable - 1);
+        if (!strip && input.nav != Direction::none) // the grid: reading order across, columns up and down
+        {
+            const int dx = input.nav == Direction::left ? -1 : input.nav == Direction::right ? 1 : 0;
+            const int dy = input.nav == Direction::up ? -1 : input.nav == Direction::down ? 1 : 0;
+            next = discord::grid::move(grid, person_, dx, dy);
+            if (next >= reachable) // onto the "+N" tile: stay on a person
+                next = dy > 0 ? reachable - 1 : person_;
+            if (next == person_ && dx != 0)
+                next = person_ + dx; // at an end: the error cue below
+        }
         if (next != person_)
         {
             if (next >= 0 && next < reachable)
@@ -668,8 +776,8 @@ bool VoiceRoom::update(const discord::Snapshot &s, const hui::InputFrame &input,
     }
     if (input.nav == Direction::up && reachable > 0)
     {
-        // Into the faces: the last row, nearest the controls.
-        person_ = (reachable - 1) / cols * cols;
+        // Into the faces: the first tile (reading order), as desktop's Tab order starts.
+        person_ = 0;
         feedback.play(hui::audio::Cue::focus, 1.04f);
         return true;
     }
@@ -905,59 +1013,25 @@ void VoiceRoom::draw(const discord::Snapshot &s, DrawList &list) const
         ui::text(list, ink_.fonts.semibold, "+" + std::to_string(people.size() - shown), cx, kStripY + 9.0f, 26.0f,
                  kText, gfx::Align::center);
     }
-    for (std::size_t i = 0; !watching && i < shown; ++i)
+    // The grid (discord/call_grid.hpp): a square tile per person, sized by how many are in the call.
+    if (!watching)
     {
-        const float cx = kMargin + kFaceR + static_cast<float>(i % kCols) * kCellW;
-        const float cy = kRowY + static_cast<float>(i / kCols) * kRowGap;
-        draw_face(list, ink_, people[i], cx, cy);
-        // A live tile over the avatar (src/video_policy.h thumbnails), then the CAM/LIVE/SCREEN badge.
-        const auto thumb = s.thumbs.find(people[i].user.id);
-        if (thumb != s.thumbs.end() && thumb->second.texture)
+        const discord::grid::Layout grid = discord::grid::layout(static_cast<int>(people.size()), kGridArea);
+        const std::vector<discord::grid::Tile> tiles = call_tiles(s, channel, badges_);
+        for (int i = 0; i < grid.shown; ++i)
         {
-            const Rect tile{cx - kFaceR * 1.25f, cy - kFaceR * 0.70f, kFaceR * 2.5f, kFaceR * 1.40f};
-            list.rounded_rect({tile.x - 4.0f, tile.y - 4.0f, tile.w + 8.0f, tile.h + 8.0f}, 16.0f,
-                              people[i].user.speaking ? kCoral : kGround);
-            list.image(thumb->second.texture, tile, gfx::kFullUv, Color::rgb(0xffffff, 1.0f), 12.0f);
+            const discord::grid::Box &c = grid.cells[static_cast<std::size_t>(i)];
+            draw_tile(list, ink_, s, people[static_cast<std::size_t>(i)], tiles[static_cast<std::size_t>(i)], c);
+            if (person_ == i)
+                focus_outline(list, {c.x - 6.0f, c.y - 6.0f, c.w + 12.0f, c.h + 12.0f}, kTileRadius + 6.0f, 1.0f);
         }
-        const discord::VideoBadge badge = badges_.shown(people[i].user.id);
-        if (badge != discord::VideoBadge::none)
+        if (grid.overflow > 0)
         {
-            const char *word = discord::video_badge_text(badge);
-            const float bw = badge == discord::VideoBadge::screen ? 104.0f : 70.0f;
-            const Rect pill{cx - bw * 0.5f, cy - kFaceR - 22.0f, bw, 32.0f};
-            list.rounded_rect(pill, 8.0f, badge == discord::VideoBadge::cam ? kRaisedHigh : kCoral);
-            ui::text(list, ink_.fonts.semibold, word, pill.cx(), pill.cy() + 7.0f, 19.0f, kText, gfx::Align::center);
+            const discord::grid::Box &c = grid.cells.back();
+            list.rounded_rect({c.x, c.y, c.w, c.h}, kTileRadius, kRaised);
+            ui::text(list, ink_.fonts.semibold, "+" + std::to_string(grid.overflow), c.cx(), c.cy() + 14.0f, 40.0f,
+                     kText, gfx::Align::center);
         }
-        // This console's own playback of them: muted for me, or their volume when not 100 %.
-        const discord::UserAudio audio = v.audio_of(people[i].user.id);
-        if (audio.muted)
-        {
-            list.circle(cx - kFaceR * 0.72f, cy - kFaceR * 0.72f, 25.0f, kGround);
-            list.circle(cx - kFaceR * 0.72f, cy - kFaceR * 0.72f, 20.0f, kCoral);
-            speaker(list, cx - kFaceR * 0.72f, cy - kFaceR * 0.72f, 22.0f, kOnCoral);
-            list.line(cx - kFaceR * 0.72f - 12.0f, cy - kFaceR * 0.72f - 12.0f, cx - kFaceR * 0.72f + 12.0f,
-                      cy - kFaceR * 0.72f + 12.0f, 3.0f, kOnCoral);
-        }
-        else if (audio.volume != 100)
-        {
-            const std::string pct = std::to_string(audio.volume) + "%";
-            const float pw = ink_.fonts.semibold.measure(pct, 19.0f) + 20.0f;
-            const Rect tag{cx - kFaceR * 0.72f - pw * 0.5f, cy - kFaceR * 0.72f - 15.0f, pw, 30.0f};
-            list.rounded_rect(tag, 15.0f, kRaisedHigh);
-            ui::text(list, ink_.fonts.semibold, pct, tag.cx(), tag.cy() + 7.0f, 19.0f, kText, gfx::Align::center);
-        }
-        if (person_ == static_cast<int>(i))
-            focus_outline(list, {cx - kFaceR - 10.0f, cy - kFaceR - 10.0f, 2 * kFaceR + 20.0f, 2 * kFaceR + 20.0f},
-                          kFaceR + 10.0f, 1.0f);
-    }
-    if (chip && !watching)
-    {
-        const std::size_t i = shown;
-        const float cx = kMargin + kFaceR + static_cast<float>(i % kCols) * kCellW;
-        const float cy = kRowY + static_cast<float>(i / kCols) * kRowGap;
-        list.circle(cx, cy, kFaceR, kRaised);
-        ui::text(list, ink_.fonts.semibold, "+" + std::to_string(people.size() - shown), cx, cy + 14.0f, 40.0f, kText,
-                 gfx::Align::center);
     }
 
     // Controls. Mute and Deafen need a connection; Share is drawn faint.

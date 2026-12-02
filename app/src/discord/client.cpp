@@ -1182,6 +1182,14 @@ void Client::submit(const Request &incoming)
         watch_video(incoming.user_id);
         return;
     }
+    if (incoming.kind == Request::Kind::video_tiles) // the call grid's plan, each second: no queue
+    {
+        std::lock_guard<std::mutex> lock(video_mutex_);
+        tile_plan_ = grid::decode_plan(incoming.content);
+        tile_plan_ms_ = steady_ms();
+        video_cv_.notify_all();
+        return;
+    }
     std::lock_guard<std::mutex> lock(mutex_);
     Request request = incoming;
     // Show a sent message at once; the gateway's echo (same nonce) replaces it.
@@ -1578,6 +1586,7 @@ void Client::run_video()
         if (!front)
             mode = VMODE_OFF; // tiles drop, nothing fetched
         bool thumb = false;
+        unsigned thumb_w = vq_tier_table[0].w, thumb_h = vq_tier_table[0].h; // T0 unless the grid's plan says
         vthumb_ticket tt{};
         VideoViewer::Ticket ticket;
         std::string user;
@@ -1590,8 +1599,19 @@ void Client::run_video()
             viewer_.tick(now);
             if (!front && viewer_.state() != VideoViewer::State::idle)
                 viewer_.stop();
+            // The call grid's plan, while fresh: only its cameras, in its order (at most four); no plan
+            // (an older screen, the grid not on screen): every camera, first four, as before.
+            const bool planned = !tile_plan_.empty() && now - tile_plan_ms_ <= kTilePlanMs;
+            std::vector<std::string> wanted = cams;
+            if (planned)
+            {
+                wanted.clear();
+                for (const grid::Want &w : tile_plan_)
+                    if (std::find(cams.begin(), cams.end(), w.user_id) != cams.end())
+                        wanted.push_back(w.user_id);
+            }
             std::vector<const char *> ids;
-            for (const std::string &c : cams)
+            for (const std::string &c : wanted)
                 ids.push_back(c.c_str());
             vthumbs_sync(&thumbs_, mode, ids.data(), static_cast<int>(ids.size()), viewer_.user().c_str(), now);
             for (auto it = thumb_frames_.begin(); it != thumb_frames_.end();) // tiles that went: frames go
@@ -1613,6 +1633,9 @@ void Client::run_video()
                 tt = vthumbs_begin(&thumbs_, slot);
                 user = thumbs_.t[slot].user;
                 thumb = true;
+                for (const grid::Want &w : tile_plan_) // a large tile asks for more (the core's ladder caps it)
+                    if (planned && w.user_id == user)
+                        thumb_w = w.max_w, thumb_h = w.max_h;
             }
             else
             {
@@ -1631,9 +1654,11 @@ void Client::run_video()
         if (thumb)
         {
             const Reply reply = http(port_, "GET",
-                                     "/api/video_frame?view=thumb&user=" + user + "&after=" + std::to_string(tt.after) +
-                                         "&max_w=" + std::to_string(vq_tier_table[0].w) +
-                                         "&max_h=" + std::to_string(vq_tier_table[0].h) + counters,
+                                     std::string("/api/video_frame?view=") +
+                                         (thumb_h >= vq_tier_table[2].h ? "full" : "thumb") + // a big tile is a full view
+                                         "&user=" + user + "&after=" + std::to_string(tt.after) +
+                                         "&max_w=" + std::to_string(thumb_w) + "&max_h=" + std::to_string(thumb_h) +
+                                         counters,
                                      {}, VFRAME_HEADER + VFRAME_MAX_PAYLOAD + 4096, 2000);
             int result = VTHUMB_FAILED;
             vframe_header h{};
@@ -2924,6 +2949,8 @@ void Client::handle(const Request &request)
         last_chat_ms_ = 0;
         break;
     }
+    case Request::Kind::video_tiles: // taken by submit, never queued
+        break;
     case Request::Kind::reconnect:
         hui::sys::log("[CLIENT] /api/reconnect answered %d", http(port_, "POST", "/api/reconnect").status);
         break;
