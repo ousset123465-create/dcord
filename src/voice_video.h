@@ -58,6 +58,14 @@ typedef struct {
 void vau_stream_note(const char *user, const char *state, const char *error);
 void vau_stream_get(vau_stream_info *out);
 
+// A posted video being played (src/video_file.c): frames for its user ids come from there.
+typedef struct {
+    // As vau_video_latest_frame; -2 when the id is not the player's.
+    int (*latest)(const char *user_id, uint64_t after_seq, uint8_t *nv12, size_t cap, vdec_ring_info *info);
+    int (*decoding)(const char *user_id); // 1 while it has or will have frames
+} vau_video_source;
+void vau_video_set_source(const vau_video_source *s); // a static object, or NULL
+
 // Seals a plain RTCP packet with the call's key and shared counter and sends it. 0 on success.
 int vau_video_send_rtcp(const uint8_t *plain, size_t len);
 

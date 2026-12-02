@@ -236,12 +236,17 @@ void vn_free(vn_file *f)
 }
 
 // ---- decode ----
+int (*vn_other_decode)(const uint8_t *file, size_t len, int16_t **pcm, size_t *n);
+
 int vn_decode(const uint8_t *ogg, size_t len, int16_t **pcm_out, size_t *n_out)
 {
     if (!ogg || !pcm_out || !n_out)
         return -1;
     *pcm_out = NULL;
     *n_out = 0;
+    const int other = vn_other_decode ? vn_other_decode(ogg, len, pcm_out, n_out) : 1;
+    if (other != 1)
+        return other;
     crc_init();
     OpusDecoder *dec = NULL;
     int channels = 0, packets = 0, ok = 1;

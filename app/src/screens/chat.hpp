@@ -9,6 +9,7 @@
 
 #include "core/tween.hpp"
 #include "discord/request.hpp"
+#include "discord/video_attachment.hpp"
 #include "screens/draw.hpp"
 #include "screens/emoji_picker.hpp"
 #include "screens/keyboard.hpp"
@@ -61,6 +62,7 @@ class Chat
         channels, // the server's channel list is open (Options)
         profile,  // the DM person's card is open (Options in a DM)
         image,    // the focused message's pictures, full screen
+        video,    // the focused message's video, full screen
         emoji,    // the emoji picker: to react, or into the keyboard's text
     };
 
@@ -92,6 +94,10 @@ class Chat
     void draw_composer(const discord::Snapshot &snapshot, DrawList &list) const;
     void draw_actions(const discord::Snapshot &snapshot, DrawList &list, const Rect &anchor) const;
     void draw_image(const discord::Snapshot &snapshot, DrawList &list) const;
+    void draw_video(const discord::Snapshot &snapshot, DrawList &list) const;
+    void open_video(const discord::Message &m, hui::ui::Feedback &feedback, std::vector<discord::Request> &requests);
+    void stop_video(std::vector<discord::Request> &requests);
+    float attachment_height(const discord::Attachment &a, float width) const;
 
     const Ink &ink_;
     Keyboard keys_; // the app's own keyboard, when the system one is not there
@@ -124,6 +130,8 @@ class Chat
     float size_note_ = 0.0f;      // seconds the text-size note stays up
     std::string older_asked_for_; // the oldest id an older page was requested above
     int action_ = 0;  // focused entry in the action menu (actions, then reactions)
+    discord::video::Player video_;       // the posted video shown full screen (Mode::video)
+    discord::Attachment video_file_;
     int image_at_ = 0; // the picture shown full screen, among the message's
     std::string reply_to_; // message id the composer answers
     hui::tween::Spring scroll_; // pixels the list is pushed down (history above revealed)

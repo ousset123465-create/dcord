@@ -1333,6 +1333,7 @@ static struct {
 static uint8_t vst_key_vq[32];
 static unsigned vst_gen;
 static void (*_Atomic stream_view_hook)(const char *);
+static const vau_video_source *_Atomic video_source;
 
 // vq_mu guards the queue, the map, the key copy and the generation. Order: mu, then vq_mu;
 // the video thread never takes mu while holding vq_mu.
@@ -2484,6 +2485,9 @@ int vau_video_user_counters(const char *user_id, vau_video_counters *c)
         c->decoding |= vslots[i].used && strcmp(vslots[i].user, user_id) == 0;
     pthread_mutex_unlock(&vq_mu);
     c->decode_us_avg = timed ? (unsigned)(total_us / timed) : 0;
+    const vau_video_source *src = atomic_load(&video_source);
+    if (src && user_id && src->decoding(user_id))
+        any = c->decoding = 1;
     return any;
 }
 
@@ -2492,6 +2496,10 @@ int vau_video_latest_frame(const char *user_id, uint64_t after_seq, uint8_t *nv1
 {
     int slot = -1;
     uint32_t ssrc = 0;
+    const vau_video_source *src = atomic_load(&video_source);
+    const int from_file = src && user_id ? src->latest(user_id, after_seq, nv12, cap, info) : -2;
+    if (from_file != -2)
+        return from_file;
     pthread_mutex_lock(&vq_mu);
     for (int i = 0; user_id && i < VDEC_SLOTS && slot < 0; i++)
         if (vslots[i].used && strcmp(vslots[i].user, user_id) == 0)
@@ -2664,6 +2672,7 @@ void vau_stream_packet(const uint8_t *pkt, size_t n)
 }
 
 void vau_stream_on_view(void (*fn)(const char *)) { atomic_store(&stream_view_hook, fn); }
+void vau_video_set_source(const vau_video_source *s) { atomic_store(&video_source, s); }
 
 void vau_stream_note(const char *user, const char *state, const char *error)
 {

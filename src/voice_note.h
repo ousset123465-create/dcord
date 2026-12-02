@@ -30,6 +30,10 @@ void vn_free(vn_file *f);
 // not Ogg Opus or does not decode.
 int vn_decode(const uint8_t *ogg, size_t len, int16_t **pcm, size_t *n);
 
+// Tried first by vn_decode when set (video_file.c: a posted video's sound): 1 not its kind of file,
+// else vn_decode's own result.
+extern int (*vn_other_decode)(const uint8_t *file, size_t len, int16_t **pcm, size_t *n);
+
 // The waveform as Discord draws it: count (1..VN_WAVEFORM) peak loudness values 0..255 over the
 // whole clip. Exposed for the test.
 void vn_waveform(const int16_t *pcm, size_t n, uint8_t *out, int count);

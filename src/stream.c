@@ -36,6 +36,7 @@
 #include "stream_watch.h"
 #include "tls.h"
 #include "video_policy.h"
+#include "video_file.h"
 #include "voice.h"
 #include "voice_proto.h"
 #include "voice_video.h"
@@ -94,6 +95,10 @@ typedef struct {
     unsigned rtx_sent, rtx_missed;
     char err[200];
 } conn;
+
+// Posted videos are compiled into this file, so the core needs no Makefile change (as voice_audio.c
+// does with video_rtp.c); nothing here but vfile_init is used.
+#include "video_file.c"
 
 static pthread_mutex_t lock = PTHREAD_MUTEX_INITIALIZER;  // the gateway side below
 static pthread_mutex_t mlock = PTHREAD_MUTEX_INITIALIZER; // conn's shared part, DAVE
@@ -525,6 +530,7 @@ void stream_init(void)
 {
     bc_set_sink(&sink);
     vau_stream_on_view(watch_viewed);
+    vfile_init(); // posted videos (video_file.h)
 }
 
 // ---- the stream connection ------------------------------------------------------

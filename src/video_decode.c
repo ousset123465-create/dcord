@@ -572,7 +572,99 @@ void vdec_resync(vdec *d, const char *why)
         avcodec_flush_buffers(d->ctx);
 }
 
+int vdec_aac_decode(const uint8_t *asc, size_t asc_len, vdec_packet_fn next, void *user, unsigned max_seconds,
+                    float **out, size_t *samples, unsigned *rate)
+{
+    *out = NULL;
+    *samples = 0;
+    *rate = 0;
+    const AVCodec *codec = avcodec_find_decoder(AV_CODEC_ID_AAC);
+    AVCodecContext *c = codec ? avcodec_alloc_context3(codec) : NULL;
+    AVPacket *pkt = av_packet_alloc();
+    AVFrame *f = av_frame_alloc();
+    float *pcm = NULL;
+    size_t n = 0, cap = 0, in_cap = 0;
+    uint8_t *in = NULL;
+    const uint8_t *p;
+    size_t len;
+    if (av_log_get_level() == AV_LOG_INFO)
+        av_log_set_level(AV_LOG_FATAL);
+    if (!c || !pkt || !f || asc_len > 1024 || !(c->extradata = av_mallocz(asc_len + AV_INPUT_BUFFER_PADDING_SIZE)))
+        goto done;
+    memcpy(c->extradata, asc, asc_len);
+    c->extradata_size = (int)asc_len;
+    if (avcodec_open2(c, codec, NULL) < 0)
+        goto done;
+    while (next(user, &p, &len)) {
+        if (!len || len > (1u << 20))
+            continue;
+        if (len + AV_INPUT_BUFFER_PADDING_SIZE > in_cap) { // the decoder reads past the end: padded copy
+            uint8_t *b = realloc(in, len + AV_INPUT_BUFFER_PADDING_SIZE);
+            if (!b)
+                break;
+            in = b;
+            in_cap = len + AV_INPUT_BUFFER_PADDING_SIZE;
+        }
+        memcpy(in, p, len);
+        memset(in + len, 0, AV_INPUT_BUFFER_PADDING_SIZE);
+        pkt->data = in;
+        pkt->size = (int)len;
+        const int sent = avcodec_send_packet(c, pkt);
+        pkt->data = NULL;
+        pkt->size = 0;
+        if (sent < 0)
+            continue; // one bad packet: the rest may be fine
+        while (avcodec_receive_frame(c, f) == 0) {
+            const int ch = f->ch_layout.nb_channels;
+            if (f->format != AV_SAMPLE_FMT_FLTP || ch < 1 || f->sample_rate < 1 || (*rate && *rate != (unsigned)f->sample_rate))
+                continue;
+            *rate = (unsigned)f->sample_rate;
+            const size_t add = (size_t)f->nb_samples;
+            if (n + add > (size_t)max_seconds * *rate)
+                goto done;
+            if (n + add > cap) {
+                cap = cap ? cap * 2 : (size_t)*rate * 8;
+                while (cap < n + add)
+                    cap *= 2;
+                float *b = realloc(pcm, cap * sizeof *b);
+                if (!b)
+                    goto done;
+                pcm = b;
+            }
+            for (size_t i = 0; i < add; i++) {
+                float v = 0.0f;
+                for (int k = 0; k < ch; k++)
+                    v += ((const float *)(const void *)f->extended_data[k])[i];
+                pcm[n + i] = v / (float)ch;
+            }
+            n += add;
+        }
+    }
+done:
+    avcodec_free_context(&c);
+    av_packet_free(&pkt);
+    av_frame_free(&f);
+    free(in);
+    if (!n) {
+        free(pcm);
+        return -1;
+    }
+    *out = pcm;
+    *samples = n;
+    return 0;
+}
+
 #else // no FFmpeg: nothing decodes, nothing is allocated
+
+int vdec_aac_decode(const uint8_t *asc, size_t asc_len, vdec_packet_fn next, void *user, unsigned max_seconds,
+                    float **out, size_t *samples, unsigned *rate)
+{
+    (void)asc, (void)asc_len, (void)next, (void)user, (void)max_seconds;
+    *out = NULL;
+    *samples = 0;
+    *rate = 0;
+    return -1;
+}
 
 int vdec_available(void)
 {

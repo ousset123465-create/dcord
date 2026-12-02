@@ -100,6 +100,14 @@ void vdec_resync(vdec *d, const char *why);
 int vdec_waiting_key(const vdec *d);
 void vdec_get_stats(const vdec *d, vdec_stats *s);
 
+// ---- AAC, whole clips (src/video_file.c) ---------------------------------------------------
+// Decodes the packets next gives (1 with *p and *n, 0 at the end) with this AudioSpecificConfig into
+// mono float samples (the mean of the channels) at *rate. *out is malloc'd. Stops at max_seconds.
+// 0, or -1 when nothing decoded (or there is no FFmpeg).
+typedef int (*vdec_packet_fn)(void *user, const uint8_t **p, size_t *n);
+int vdec_aac_decode(const uint8_t *asc, size_t asc_len, vdec_packet_fn next, void *user, unsigned max_seconds,
+                    float **out, size_t *samples, unsigned *rate);
+
 // ---- latest-wins frame ring (pure) ---------------------------------------------------------
 // One producer (the video thread) and any readers. The producer takes a slot that is neither
 // the newest nor being read, writes it outside the lock and publishes it; readers copy the

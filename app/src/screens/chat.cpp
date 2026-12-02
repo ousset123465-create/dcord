@@ -90,6 +90,7 @@ void apply_text_level(int level)
     kReplyLine = sizes[g_text_level][3];
 }
 constexpr float kAttachH = 128.0f;
+constexpr float kVideoW = 480.0f, kVideoH = 270.0f; // a posted video: its still, with a play button
 constexpr float kStickerSize = 160.0f;
 constexpr float kReactH = 40.0f;
 constexpr float kPadTop = 10.0f;
@@ -106,6 +107,7 @@ constexpr float kReactEmoji = 28.0f;
 enum class Act
 {
     play, // a voice message: play it, or stop it
+    video, // a posted video, full screen
     view, // the message's pictures, full screen
     reply,
     react,
@@ -126,6 +128,24 @@ const discord::Attachment *voice_note(const discord::Message &m)
         if (a.voice)
             return &a;
     return nullptr;
+}
+
+const discord::Attachment *posted_video(const discord::Message &m)
+{
+    for (const discord::Attachment &a : m.attachments)
+        if (discord::video::is_video(a))
+            return &a;
+    return nullptr;
+}
+
+void play_triangle(DrawList &list, float x, float y, float scale, Color color)
+{
+    for (int k = 0; k < 13; ++k) // bars, as the voice message's
+    {
+        const float t = static_cast<float>(k) / 12.0f;
+        list.line(x + (-9.0f + t * 22.0f) * scale, y - 14.0f * (1.0f - t) * scale, x + (-9.0f + t * 22.0f) * scale,
+                  y + 14.0f * (1.0f - t) * scale, 2.2f * scale, color);
+    }
 }
 
 constexpr float kNoteMaxSeconds = 120.0f; // a recording stops and sends itself here
@@ -159,6 +179,8 @@ std::vector<Action_> actions_for(const discord::Message &m, bool mine)
     }
     if (voice_note(m))
         a.push_back({Act::play, ui::Button::none, "Play voice message"});
+    if (posted_video(m))
+        a.push_back({Act::video, ui::Button::none, "Play video"});
     if (has_image(m))
         a.push_back({Act::view, ui::Button::none, "View image"});
     a.push_back({Act::reply, ui::Button::cross, "Reply"});
@@ -397,6 +419,7 @@ void Chat::open(const discord::Snapshot &s, const std::string &guild_id, const s
                 for (const discord::Sticker &st : m.stickers)
                     ink_.art.forget(discord::sticker_url(st));
     }
+    stop_video(requests); // left by another way than Circle
     guild_id_ = guild_id;
     channel_id_ = channel_id;
     mode_ = Mode::browse;
@@ -410,6 +433,49 @@ void Chat::open(const discord::Snapshot &s, const std::string &guild_id, const s
     r.channel_id = channel_id;
     requests.push_back(r);
     (void)s;
+}
+
+// ---- a posted video (discord/video_attachment.hpp, src/video_file.h) ----
+
+void Chat::open_video(const discord::Message &m, hui::ui::Feedback &feedback, std::vector<discord::Request> &requests)
+{
+    const discord::Attachment *a = posted_video(m);
+    if (!a)
+        return;
+    stop_video(requests);
+    video_file_ = *a;
+    mode_ = Mode::video; // also when refused: it says why
+    if (video_.open(*a))
+    {
+        discord::Request r;
+        r.kind = discord::Request::Kind::voice_note_play; // the core downloads it and answers with its sound
+        r.content = a->url;
+        requests.push_back(r);
+    }
+    feedback.play(video_.active() ? hui::audio::Cue::open : hui::audio::Cue::error);
+}
+
+void Chat::stop_video(std::vector<discord::Request> &requests)
+{
+    if (video_.active())
+    {
+        discord::Request r;
+        r.kind = discord::Request::Kind::voice_note_play;
+        r.content = video_.url();
+        r.on = true; // stop
+        requests.push_back(r);
+        discord::Request w;
+        w.kind = discord::Request::Kind::video_watch; // nobody: the frames stop at once
+        requests.push_back(w);
+    }
+    video_.close();
+}
+
+float Chat::attachment_height(const discord::Attachment &a, float width) const
+{
+    if (inline_picture(a, width))
+        return discord::inline_image::fit(discord::inline_image::source_size(a), std::min(discord::inline_image::kMaxW, width)).h;
+    return discord::video::is_video(a) ? kVideoH + 34.0f : kAttachH; // the still and the name under it
 }
 
 float Chat::row_height(const discord::Snapshot &s, int index, bool grouped) const
@@ -427,8 +493,7 @@ float Chat::row_height(const discord::Snapshot &s, int index, bool grouped) cons
         h += line_height(m) * static_cast<float>(lines) + (edit_tag_wraps(s, m, width) ? kLineH : 0.0f);
     }
     for (const discord::Attachment &a : m.attachments)
-        h += inline_picture(a, width) ? discord::inline_image::fit(discord::inline_image::source_size(a), std::min(discord::inline_image::kMaxW, width)).h + 10.0f
-                                      : kAttachH + 10.0f;
+        h += attachment_height(a, width) + 10.0f;
     h += static_cast<float>(m.stickers.size()) * (kStickerSize + 10.0f);
     if (!m.reactions.empty())
         h += (kReactH + 10.0f) * static_cast<float>(reaction_lines(m, width));
@@ -671,6 +736,30 @@ bool Chat::update(const discord::Snapshot &s, const hui::InputFrame &input, floa
         }
         return true;
     }
+    if (mode_ == Mode::video)
+    {
+        video_.update(dt, s.note_playing);
+        if (*video_.feed())
+        {
+            discord::Request r;
+            r.kind = discord::Request::Kind::video_watch; // every frame, as a watched stream
+            r.user_id = video_.feed();
+            requests.push_back(r);
+        }
+        if (input.is_pressed(Action::back))
+        {
+            stop_video(requests);
+            mode_ = Mode::browse;
+            feedback.play(hui::audio::Cue::back);
+        }
+        else if (input.is_pressed(Action::confirm) && !video_.active()) // again
+        {
+            discord::Message again;
+            again.attachments.push_back(video_file_);
+            open_video(again, feedback, requests);
+        }
+        return true;
+    }
     if (mode_ == Mode::actions && (focus_ < 0 || focus_ >= count)) // its message went (deleted elsewhere)
     {
         mode_ = Mode::browse;
@@ -740,6 +829,8 @@ bool Chat::update(const discord::Snapshot &s, const hui::InputFrame &input, floa
             mode_ = Mode::browse;
             feedback.play(hui::audio::Cue::select);
         }
+        else if (chosen(Act::video))
+            open_video(fm, feedback, requests);
         else if (chosen(Act::view))
         {
             mode_ = Mode::image;
@@ -1150,6 +1241,11 @@ bool Chat::update(const discord::Snapshot &s, const hui::InputFrame &input, floa
         feedback.play(hui::audio::Cue::open);
         return true;
     }
+    if (input.is_pressed(Action::touch) && focus_ >= 0 && posted_video(ms[static_cast<std::size_t>(focus_)]))
+    {
+        open_video(ms[static_cast<std::size_t>(focus_)], feedback, requests);
+        return true;
+    }
     if (input.is_pressed(Action::confirm) && focus_ >= 0)
     {
         mode_ = Mode::actions;
@@ -1373,6 +1469,28 @@ void Chat::draw_message(const discord::Snapshot &s, DrawList &list, const Row &r
                 ui::text(list, ink_.fonts.regular, "Loading…", pic.cx(), pic.cy() + 8.0f, 22.0f, kDim, gfx::Align::center);
             }
             y += drawn.h + 10.0f;
+            continue;
+        }
+        if (discord::video::is_video(a))
+        {
+            // Its still (the media proxy's), a play button, its name and size. The touchpad or the
+            // menu's Play video opens it.
+            const Rect pic{text_x, y + 6.0f, std::min(kVideoW, width), kVideoH};
+            const std::string poster = discord::video::poster_url(a);
+            const hui::app::ArtSet::Remote tex =
+                ink_.art.remote && !poster.empty() ? ink_.art.remote(poster) : hui::app::ArtSet::Remote{};
+            list.rounded_rect(pic, 12.0f, Color::rgb(0x000000));
+            if (tex.texture && tex.w > 0 && tex.h > 0) // whole, a portrait one with bars
+            {
+                const float scale = std::min(pic.w / static_cast<float>(tex.w), pic.h / static_cast<float>(tex.h));
+                const float w = static_cast<float>(tex.w) * scale, h = static_cast<float>(tex.h) * scale;
+                list.image(tex.texture, {pic.cx() - w * 0.5f, pic.cy() - h * 0.5f, w, h}, gfx::kFullUv, Color::rgb(0xffffff), 12.0f);
+            }
+            list.circle(pic.cx(), pic.cy(), 42.0f, kCoral);
+            play_triangle(list, pic.cx(), pic.cy(), 1.3f, kOnCoral);
+            ui::text(list, ink_.fonts.regular, fit(ink_.fonts.regular, a.name + "  ·  " + a.size_text, 21.0f, pic.w), text_x,
+                     pic.y + pic.h + 24.0f, 21.0f, kDim);
+            y += attachment_height(a, width) + 10.0f;
             continue;
         }
         const Rect card{text_x, y + 6.0f, 560.0f, kAttachH};
@@ -1630,6 +1748,63 @@ void Chat::draw_actions(const discord::Snapshot &s, DrawList &list, const Rect &
 
 // A picture full screen, fitted whole: the larger copy once it has loaded, the
 // message's preview stretched meanwhile. Who sent it, its name and size beneath.
+void Chat::draw_video(const discord::Snapshot &s, DrawList &list) const
+{
+    using VState = discord::video::Player::State;
+    list.rounded_rect({0, 0, 1920, 1080}, 0.0f, Color::rgb(0x08090c, 0.98f));
+    const Rect area{80.0f, 60.0f, 1760.0f, 860.0f};
+    const discord::Snapshot::VideoView &v = s.video;
+    const bool ours = v.user_id == discord::video::kFeed && v.texture && v.width > 0 && v.height > 0;
+    std::uint32_t texture = ours && video_.state() == VState::playing ? v.texture : 0;
+    float w = ours ? static_cast<float>(v.width) : 0.0f, h = ours ? static_cast<float>(v.height) : 0.0f;
+    if (!texture) // before the first picture and after the last one: the still
+    {
+        const std::string poster = discord::video::poster_url(video_file_);
+        if (ink_.art.remote && !poster.empty())
+        {
+            const hui::app::ArtSet::Remote pic = ink_.art.remote(poster);
+            texture = pic.texture;
+            w = static_cast<float>(pic.w);
+            h = static_cast<float>(pic.h);
+        }
+    }
+    if (texture && w > 0.0f && h > 0.0f) // upright already: the core turned it
+    {
+        const float scale = std::min(area.w / w, area.h / h);
+        list.image(texture, {area.cx() - w * scale * 0.5f, area.cy() - h * scale * 0.5f, w * scale, h * scale}, gfx::kFullUv,
+                   Color::rgb(0xffffff, video_.state() == VState::playing ? 1.0f : 0.4f), 12.0f);
+    }
+    std::string words;
+    switch (video_.state())
+    {
+    case VState::loading: words = "Downloading the video…"; break;
+    case VState::playing:
+        if (!ours)
+            words = s.prefs.video_mode <= 0 ? "Video feeds are Off in Settings: sound only"
+                    : video_.seconds() > 3.0f ? "No picture: this video isn't H.264. Sound only"
+                                              : "";
+        break;
+    case VState::ended: words = "Video ended"; break;
+    case VState::failed: words = video_.error(); break;
+    case VState::idle: break;
+    }
+    if (!words.empty())
+        ui::text(list, ink_.fonts.semibold, fit(ink_.fonts.semibold, words, 32.0f, 1600.0f), area.cx(), area.cy() + 10.0f, 32.0f,
+                 kText, gfx::Align::center);
+    ui::text(list, ink_.fonts.regular, fit(ink_.fonts.regular, video_file_.name + "  ·  " + video_file_.size_text, 24.0f, 1100.0f),
+             kMargin, kHintsBaseline + 8.0f, 24.0f, kDim);
+    ui::Hint hints[2] = {{ui::Button::circle, "Close"}, {}};
+    int count = 1;
+    if (!video_.active())
+        hints[count++] = {ui::Button::cross, "Play again"};
+    ui::HintLayout layout;
+    layout.size = 34.0f;
+    layout.text_size = 23.0f;
+    layout.cy = kHintsBaseline;
+    layout.item_gap = 38.0f;
+    ui::draw_hints(list, ink_.fonts, hint_glyphs(), hints, count, kRight, true, layout);
+}
+
 void Chat::draw_image(const discord::Snapshot &s, DrawList &list) const
 {
     const std::vector<discord::Message> &ms = messages(s);
@@ -1746,6 +1921,9 @@ void Chat::draw(const discord::Snapshot &s, DrawList &list) const
         if (focus_ >= 0 && focus_ < static_cast<int>(messages(s).size()) &&
             has_image(messages(s)[static_cast<std::size_t>(focus_)]))
             hints[3] = {ui::Button::touchpad, "Full screen"}; // in Text size's place: there are seven at most
+        else if (focus_ >= 0 && focus_ < static_cast<int>(messages(s).size()) &&
+                 posted_video(messages(s)[static_cast<std::size_t>(focus_)]))
+            hints[3] = {ui::Button::touchpad, "Play video"};
         if (can_send(s))
             hints[count++] = {ui::Button::left_stick, "Emoji"};
         if (can_send(s) && count < 6)
@@ -1773,6 +1951,8 @@ void Chat::draw(const discord::Snapshot &s, DrawList &list) const
     }
     if (mode_ == Mode::image)
         draw_image(s, list);
+    if (mode_ == Mode::video)
+        draw_video(s, list);
     // Recording a voice message, or how the last one went.
     if (recording_ || !s.note_status.empty())
     {
