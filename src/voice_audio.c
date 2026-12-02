@@ -361,6 +361,7 @@ static uint32_t st_fail_ssrc;                  // the last sender whose audio wo
 static char st_fail_user[VAU_ID];
 static int st_join_logged;                     // the join line, once per vau_attach
 static int64_t st_at;
+static _Atomic int video_focus_ok; // video_policy.h vfocus, 0 until the app's first focused beat; stats() only names it
 static struct {
     double rms_sum, rms_max;
     unsigned frames, open, peak, clipped;
@@ -1208,8 +1209,9 @@ static void stats(int64_t now)
         return;
     if (st_at) {
         LOG("voice audio: 5 s rx %u (no peer %u, no key %u, open failed %u) decoded %u mixed %u to app %u B, "
-            "mic %u B, sent %u (seal failed %u)", st_rx, st_nopeer, st_nokey, st_open_fail, st_decoded, st_mixed,
-            st_out_bytes, st_mic_bytes, st_sent, st_seal_fail);
+            "mic %u B, sent %u (seal failed %u)%s", st_rx, st_nopeer, st_nokey, st_open_fail, st_decoded, st_mixed,
+            st_out_bytes, st_mic_bytes, st_sent, st_seal_fail,
+            atomic_load(&video_focus_ok) ? "" : ", app not on screen"); // the log only: audio ignores focus
         if (st_open_fail) // whose audio is refused: the stats line alone could not tell
             LOG("voice audio: 5 s open failed: last ssrc %u user %s, DAVE v%d", st_fail_ssrc,
                 st_fail_user[0] ? st_fail_user : "?", dave_version);
@@ -1344,11 +1346,10 @@ static unsigned vq_head, vq_count, vq_gen;
 static uint8_t vq_key[32];
 static uint32_t vq_self_ssrc;
 static vmap_entry vmap[VMAP_MAX];
-static unsigned st_vq_in, st_vq_full;
+static unsigned st_vq_in, st_vq_full, st_vq_off; // _off: came although video is off (op 15 should stop them)
 static int video_on; // mu: this connection negotiated video receive
 static _Atomic int video_mode_now = VMODE_DEFAULT; // video_policy.h; vau_video_set_mode (the voice thread)
 // App focus (video_policy.h vfocus): video runs only while the app says it is on screen.
-static _Atomic int video_focus_ok;     // 0 until the app's first focused beat
 static _Atomic int video_focus_bypass; // host tests (DCORD_VIDEO_DECODE_TEST / DCORD_VIDEO_FOCUS_BYPASS)
 static _Atomic int video_focus_event;  // the last transition, logged by the video thread
 static vfocus_core video_focus;        // vq_mu
@@ -1389,6 +1390,7 @@ static int video_take(const uint8_t *pkt, size_t n)
     int is_rtx = 0;
     int video = pt == VRTP_PT_H264 || pt == VRTP_PT_H264_RTX || vmap_find(ssrc, &is_rtx);
     if (video && video_off_now()) {
+        st_vq_off++;
         pthread_mutex_unlock(&vq_mu);
         return 1; // video_mode Off or the app not on screen: off the audio path, dropped, no work
     }
@@ -1633,7 +1635,7 @@ void vau_video_focus_beat(int focused)
     pthread_mutex_unlock(&vq_mu);
     if (ev != VFOCUS_EV_NONE) {
         atomic_store(&video_focus_event, ev); // the video thread closes or reopens, and logs it
-        atomic_fetch_add(&video_quality_gen, 1); // op 15 follows (any 0 / back to T0)
+        atomic_fetch_add(&video_quality_gen, 1); // op 15 follows (video SSRCs at 0 / back to T0)
     }
 }
 
@@ -2305,9 +2307,9 @@ static void *video_main(void *arg)
                 snprintf(e->decode_error, sizeof e->decode_error, "%s", ds->last_error);
             }
         }
-        unsigned in = st_vq_in, full = st_vq_full;
+        unsigned in = st_vq_in, full = st_vq_full, off = st_vq_off;
         if (now - st_at >= 5000)
-            st_vq_in = st_vq_full = 0;
+            st_vq_in = st_vq_full = st_vq_off = 0;
         pthread_mutex_unlock(&vq_mu);
         video_focus_tick(vs, VRX_MAX, now);
         static int64_t ladder_at;
@@ -2316,6 +2318,8 @@ static void *video_main(void *arg)
             video_ladder_tick(vs, VRX_MAX, now);
         }
         if (now - st_at >= 5000) {
+            if (off)
+                LOG("video rx: 5 s %u video packets dropped unread, video is off", off);
             if (in || full || st_open_fail || st_pli)
                 LOG("video rx: 5 s queued %u (queue full %u, open failed %u, bad %u, other pt %u, rtx unmapped %u), "
                     "PLI sent %u (failed %u)", in, full, st_open_fail, st_bad, st_other_pt, st_unmapped_rtx, st_pli,
@@ -2613,9 +2617,11 @@ void vau_stream_map(const voice_video_user *u)
 
 void vau_stream_packet(const uint8_t *pkt, size_t n)
 {
-    if (n < 12 || n > VQ_PKT || (pkt[0] >> 6) != 2 || (pkt[1] >= 200 && pkt[1] <= 206) || video_off_now())
+    if (n < 12 || n > VQ_PKT || (pkt[0] >> 6) != 2 || (pkt[1] >= 200 && pkt[1] <= 206))
         return;
     const unsigned pt = pkt[1] & 0x7f;
+    if (pt != VAU_RTP_PT && video_off_now())
+        return; // only the picture: no sound is ever dropped for the app's focus
     if (pt == VAU_RTP_PT) { // the shared game's or app's sound
         uint8_t opus[VAU_MAX_PKT];
         int16_t pcm[2 * VAU_FRAME];

@@ -266,7 +266,7 @@ static inline int vq_pick_layer(const int *quality, const int *active, int n, in
 // VFOCUS_BEAT_MS and at once on a change (any GET /api/video_frame also counts as a focused
 // beat). The core allows video only while the last beat said focused and is younger than
 // VFOCUS_TIMEOUT_MS; before any beat (no app yet) it is off. Not allowed = rx drops video, every
-// decoder closes, op 15 asks for nothing. Audio is never touched by any of this.
+// decoder closes, op 15 asks for no VIDEO (vwants below). Audio is never touched by any of this.
 #define VFOCUS_BEAT_MS 2000
 #define VFOCUS_TIMEOUT_MS 5000
 enum { VFOCUS_UNSEEN = 0, VFOCUS_FOCUSED, VFOCUS_BACKGROUND, VFOCUS_LOST };
@@ -341,6 +341,27 @@ static inline const char *vfocus_app_resume(vfocus_app *a, const char *const *ca
             snprintf(out, sizeof out, "%s", a->resume_user);
     a->resume_user[0] = 0;
     return out[0] ? out : NULL;
+}
+
+// ---- 5. op 15 MEDIA_SINK_WANTS: what "any" may be ------------------------------------------------
+// "any" is the wish for every SSRC the message does not name, and the speakers' AUDIO SSRCs are
+// never named: "any":0 tells the voice server to stop everybody's voice too. ovl19..ovl21 sent
+// {"any":0} when the app left the screen; on the console the audio went from ~900 packets per 5 s
+// to none until the app came back. So "any" is never 0: video is stopped by naming its SSRCs.
+static inline int vwants_any(void) { return vq_tier_table[0].quality; }
+
+// Video off: one more video SSRC at 0. audio: that user's audio SSRC, never listed. Returns n.
+#define VWANTS_OFF_MAX 128 // 25 cameras of 4 layers and more; past it video leaks at T0, audio is safe
+static inline int vwants_off_add(uint32_t *ssrcs, int *quality, int n, int cap, uint32_t ssrc, uint32_t audio)
+{
+    if (!ssrc || ssrc == audio || n >= cap)
+        return n;
+    for (int i = 0; i < n; i++)
+        if (ssrcs[i] == ssrc)
+            return n;
+    ssrcs[n] = ssrc;
+    quality[n] = 0;
+    return n + 1;
 }
 
 // The core's decoder slot choice (voice_audio.c video_decoder_acquire): one decoder per user,

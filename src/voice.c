@@ -1194,6 +1194,7 @@ static int on_text(vthread *t, const char *json)
                 vau_video_map(&u);
         }
         pthread_mutex_unlock(&lock);
+        t->wants_sent = 0; // op 15 again: video off must name the new SSRC, video on may have stopped it before
         break;
     }
     case 14: { // SESSION_UPDATE: may change the codecs mid-call
@@ -1223,7 +1224,8 @@ static int on_text(vthread *t, const char *json)
 }
 
 // Op 15 MEDIA_SINK_WANTS follows video_mode and each decoded user's tier (video_policy.h), re-sent
-// when either changes (checked every 250 ms). Off: {"any":0}, every stream stopped. Otherwise each
+// when either changes (checked every 250 ms). Off (also: the app is not on screen): every
+// known video SSRC at 0; "any" stays above 0, it covers everyone's AUDIO (vwants_any). Otherwise each
 // user with a camera is asked at their tier's quality (users not decoded yet: T0 while a decoder
 // slot is free, 0 beyond VDEC_CAMERAS: the bandwidth cap), anyone not listed at T0.
 static int video_wants_tick(vthread *t, int64_t now)
@@ -1241,9 +1243,9 @@ static int video_wants_tick(vthread *t, int64_t now)
     const unsigned gen = vau_video_quality_gen();
     if (t->wants_sent && mode == t->wants_mode && gen == t->wants_gen)
         return 0;
-    enum { WANTS_MAX = 16 };
-    uint32_t ssrcs[WANTS_MAX];
-    int quality[WANTS_MAX], n = 0;
+    enum { WANTS_MAX = 16 }; // video on; off names every layer of everyone
+    uint32_t ssrcs[VWANTS_OFF_MAX];
+    int quality[VWANTS_OFF_MAX], n = 0;
     char line[400];
     int at = snprintf(line, sizeof line, "video wants: mode %s", vmode_name(mode));
     if (mode != VMODE_OFF) {
@@ -1278,8 +1280,20 @@ static int video_wants_tick(vthread *t, int64_t now)
             n++;
         }
         pthread_mutex_unlock(&lock);
+    } else {
+        pthread_mutex_lock(&lock);
+        for (int i = 0; i < n_vpeers; i++) {
+            const voice_video_user *u = &vpeers[i].u;
+            if (!vpeers[i].has_op12)
+                continue;
+            n = vwants_off_add(ssrcs, quality, n, VWANTS_OFF_MAX, u->video_ssrc, u->audio_ssrc);
+            for (int k = 0; k < u->n_streams; k++)
+                n = vwants_off_add(ssrcs, quality, n, VWANTS_OFF_MAX, u->streams[k].ssrc, u->audio_ssrc);
+        }
+        pthread_mutex_unlock(&lock);
+        snprintf(line, sizeof line, "video wants: mode Off; %d video ssrc%s stopped, audio stays on", n, n == 1 ? "" : "s");
     }
-    const int any = mode == VMODE_OFF ? 0 : vq_tier_table[0].quality;
+    const int any = vwants_any();
     LOG("%s; any %d", line, any);
     if (send_json(t, voice_json_sink_wants(any, ssrcs, quality, n)) != 0)
         return -1;
