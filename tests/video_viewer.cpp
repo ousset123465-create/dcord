@@ -225,6 +225,26 @@ static void watch_action()
     nav(hui::Direction::none);
     nav(hui::Direction::none);
     assert(watches(requests, "3") == 2);
+    // R1 walks the quality; L1 fills the screen, where Auto may go to 1080p; Circle shrinks it first.
+    auto asked = [&] {
+        for (auto r = requests.rbegin(); r != requests.rend(); ++r)
+            if (r->kind == discord::Request::Kind::video_watch)
+                return r->value;
+        return -1;
+    };
+    assert(room.watch_quality() == VWATCH_AUTO && asked() == VWATCH_720); // beside the faces
+    press(hui::Action::page_prev);
+    nav(hui::Direction::none);
+    assert(room.watch_full() && asked() == VWATCH_AUTO);
+    press(hui::Action::page_next);
+    assert(room.watch_quality() == VWATCH_720);
+    press(hui::Action::page_next);
+    nav(hui::Direction::none);
+    assert(room.watch_quality() == VWATCH_1080 && asked() == VWATCH_1080);
+    press(hui::Action::back);
+    assert(!room.watch_full() && room.watching() == "3");
+    press(hui::Action::page_next);
+    assert(room.watch_quality() == VWATCH_AUTO);
     // One row of faces under the viewer: Right walks all three, no second row.
     nav(hui::Direction::left);
     nav(hui::Direction::right);

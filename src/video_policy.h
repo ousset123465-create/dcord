@@ -29,7 +29,9 @@
 // ---- 1. video_mode ---------------------------------------------------------------------------
 enum { VMODE_OFF = 0, VMODE_THUMBS = 1, VMODE_FULL = 2 };
 #define VMODE_DEFAULT VMODE_THUMBS
-enum { VROLE_THUMB = 0, VROLE_FULL = 1 }; // a small tile, or the Watch stream view
+enum { VROLE_THUMB = 0, VROLE_FULL = 1 }; // a small tile, or a large one
+#define VROLE_WATCH 2 // the one stream open in the viewer: the sender's highest layer in any mode
+                      // but Off (its transport size is src/video_watch.h's, up to 1080p)
 
 typedef struct {
     int receive;        // negotiate video with the voice server (legacy video_receive)
@@ -84,7 +86,7 @@ static const vq_tier vq_tier_table[VQ_TIERS] = {
     {160, 90, 5, 25},   // T0 thumbnail (NV12: chroma already half resolution)
     {320, 180, 10, 50}, // T1
     {480, 270, 15, 75}, // T2
-    {640, 360, 15, 100} // T3: the HTTP transport's ceiling (video_frame.h VFRAME_SEND_MAX_*)
+    {640, 360, 15, 100} // T3: a tile's most (video_frame.h VFRAME_TILE_MAX_*)
 };
 static inline int vq_clamp_tier(int t) { return t < 0 ? 0 : t >= VQ_TIERS ? VQ_TIERS - 1 : t; }
 static inline unsigned vq_interval_ms(int tier) { return 1000u / vq_tier_table[vq_clamp_tier(tier)].fps; }
@@ -95,7 +97,7 @@ static inline int vmode_role_cap(int mode, int role)
     const vmode_flags f = vmode_derive(mode, 0);
     if (f.max_tier < 0)
         return -1;
-    return role == VROLE_THUMB ? 0 : f.max_tier;
+    return role == VROLE_THUMB ? 0 : role == VROLE_WATCH ? VQ_TIERS - 1 : f.max_tier;
 }
 // Start low so the first picture is quick: T0 for tiles, T1 for a watched stream.
 static inline int vmode_start_tier(int mode, int role)
@@ -103,7 +105,7 @@ static inline int vmode_start_tier(int mode, int role)
     const int cap = vmode_role_cap(mode, role);
     if (cap < 0)
         return -1;
-    const int want = role == VROLE_THUMB ? 0 : 1;
+    const int want = role == VROLE_THUMB ? 0 : role == VROLE_WATCH ? VQ_TIERS - 1 : 1;
     return want > cap ? cap : want;
 }
 

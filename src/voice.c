@@ -646,7 +646,7 @@ char *voice_state_json(void)
         if (vau_video_get_quality(p->u.user_id, &q)) {
             cJSON_AddNumberToObject(v, "quality_tier", q.tier);
             cJSON_AddNumberToObject(v, "quality_changes", q.changes);
-            cJSON_AddStringToObject(v, "quality_role", q.role == VROLE_FULL ? "full" : "thumb");
+            cJSON_AddStringToObject(v, "quality_role", q.role == VROLE_WATCH ? "watch" : q.role == VROLE_FULL ? "full" : "thumb");
             cJSON_AddNumberToObject(v, "quality_w", q.max_w);
             cJSON_AddNumberToObject(v, "quality_h", q.max_h);
             cJSON_AddNumberToObject(v, "quality_fps", q.interval_ms ? 1000 / q.interval_ms : 0);

@@ -110,8 +110,8 @@ static void scale_maths(void)
         assert(dw <= c[i].mw && dh <= c[i].mh);
     }
     unsigned mw = 4000, mh = 0;
-    vframe_clamp_bound(&mw, &mh); // over the cap and absent: the send cap
-    assert(mw == VFRAME_SEND_MAX_W && mh == VFRAME_SEND_MAX_H);
+    vframe_clamp_bound(&mw, &mh); // over the cap: the send cap (the viewer's); absent: a tile's
+    assert(mw == VFRAME_SEND_MAX_W && mh == VFRAME_TILE_MAX_H);
     mw = 2, mh = 3;
     vframe_clamp_bound(&mw, &mh);
     assert(mw == VFRAME_MIN_W && mh == VFRAME_MIN_H);
@@ -227,7 +227,7 @@ static void end_to_end(void)
     for (size_t k = 0; k < 4; k++) {
         const unsigned sw = src[k][0], sh = src[k][1];
         uint8_t *pic = synth(sw, sh);
-        const size_t cap = vframe_reply_bound(sw, sh, 0, 0); // the app's default ask: the cap
+        const size_t cap = vframe_reply_bound(sw, sh, 0, 0); // no bound named: a tile's
         uint8_t *reply = malloc(cap);
         const size_t n = vframe_build_reply(pic, sw, sh, 1, 42 + k, 1234, 0, 0, reply, cap);
         assert(n == cap);
@@ -236,10 +236,10 @@ static void end_to_end(void)
         assert(vframe_header_decode(reply, n, VFRAME_MAX_PAYLOAD, &h) == VFRAME_OK);
         assert(h.seq == 42 + k && h.at_ms == 1234 && (h.flags & VFRAME_FLAG_KEYFRAME));
         assert(h.src_width == sw && h.src_height == sh);
-        assert(h.width <= VFRAME_SEND_MAX_W && h.height <= VFRAME_SEND_MAX_H);
+        assert(h.width <= VFRAME_TILE_MAX_W && h.height <= VFRAME_TILE_MAX_H);
         assert(!!(h.flags & VFRAME_FLAG_SCALED) == (h.width != sw));
         // The payload is exactly the downscale of the picture.
-        const unsigned f = vframe_scale_factor(sw, sh, VFRAME_SEND_MAX_W, VFRAME_SEND_MAX_H);
+        const unsigned f = vframe_scale_factor(sw, sh, VFRAME_TILE_MAX_W, VFRAME_TILE_MAX_H);
         uint8_t *want = malloc(nv12_size(h.width, h.height));
         vframe_downscale_nv12(pic, sw, sh, f, want);
         assert(memcmp(want, reply + VFRAME_HEADER, h.payload) == 0);

@@ -41,6 +41,7 @@
 #include "voice_note.h"
 #include "voice_video.h"
 #include "video_frame.h"
+#include "video_watch.h"
 #include "video_policy.h"
 
 #ifdef __PROSPERO__
@@ -445,9 +446,15 @@ static int vframe_pace_take(const char *user, int64_t now, int interval_ms)
     return ok;
 }
 
+// The one stream open in the viewer (video_watch.h): what it is sent at, above the tiles' ladder.
+static vwatch watch_now; // vframe_pace_mu
+#ifndef VROLE_WATCH // video_policy.h without the viewer's own role: as any full view
+#define VROLE_WATCH VROLE_FULL
+#endif
+
 static void api_video_frame(int c, const char *query)
 {
-    char user[24], after[24] = "0", mw[8] = "0", mh[8] = "0";
+    char user[24], after[24] = "0", mw[8] = "0", mh[8] = "0", choice[8] = "0";
     if (query_get(query, "user", user, sizeof user) != 0 || !is_id(user)) {
         reply(c, "400 Bad Request", "text/plain", "user", 4);
         return;
@@ -455,6 +462,8 @@ static void api_video_frame(int c, const char *query)
     query_get(query, "after", after, sizeof after);
     query_get(query, "max_w", mw, sizeof mw);
     query_get(query, "max_h", mh, sizeof mh);
+    query_get(query, "q", choice, sizeof choice); // the viewer's 720 / 1080; absent: Auto
+    unsigned max_w = (unsigned)strtoul(mw, NULL, 10), max_h = (unsigned)strtoul(mh, NULL, 10);
     if (prefs_get("video_decode") <= 0) { // derived from video_mode (prefs.c): Off sends no frames
         reply(c, "409 Conflict", "text/plain", "decode off", 10);
         return;
@@ -465,12 +474,24 @@ static void api_video_frame(int c, const char *query)
     query_get(query, "view", view, sizeof view);
     query_get(query, "consumed", used, sizeof used);
     query_get(query, "stale", stale, sizeof stale);
-    const int role = strcmp(view, "thumb") == 0 ? VROLE_THUMB : VROLE_FULL;
+    const int viewer = strcmp(view, "thumb") != 0 && (max_w > VFRAME_TILE_MAX_W || max_h > VFRAME_TILE_MAX_H);
+    const int role = strcmp(view, "thumb") == 0 ? VROLE_THUMB : viewer ? VROLE_WATCH : VROLE_FULL;
     vau_video_note_view(user, role, (unsigned)strtoul(used, NULL, 10), (unsigned)strtoul(stale, NULL, 10));
     // The tier sizes and paces what is sent: never more than the ladder reached.
-    unsigned tier_w = VFRAME_SEND_MAX_W, tier_h = VFRAME_SEND_MAX_H, tier_iv = VFRAME_MIN_INTERVAL_MS;
+    unsigned tier_w = VFRAME_TILE_MAX_W, tier_h = VFRAME_TILE_MAX_H, tier_iv = VFRAME_MIN_INTERVAL_MS;
     vau_video_quality q;
-    if (vau_video_get_quality(user, &q))
+    const int laddered = vau_video_get_quality(user, &q);
+    if (viewer) { // the watched stream: up to the source, at the 15 fps cap
+        pthread_mutex_lock(&vframe_pace_mu);
+        const int moved = vwatch_ask(&watch_now, user, atoi(choice), (unsigned)strtoul(used, NULL, 10),
+                                     (unsigned)strtoul(stale, NULL, 10), laddered ? q.tier : -1, web_mono_ms());
+        const int step = watch_now.step;
+        const char *why = watch_now.reason;
+        pthread_mutex_unlock(&vframe_pace_mu);
+        tier_w = vwatch_steps[step].w, tier_h = vwatch_steps[step].h;
+        if (moved)
+            LOG("video watch: user %s %s to %ux%u because %s", user, moved > 0 ? "up" : "down", tier_w, tier_h, why);
+    } else if (laddered)
         tier_w = q.max_w, tier_h = q.max_h, tier_iv = q.interval_ms;
     else if (role == VROLE_THUMB) // no decoder yet: a tile never asks for more than T0
         vq_transport(0, &tier_w, &tier_h, &tier_iv);
@@ -509,7 +530,6 @@ static void api_video_frame(int c, const char *query)
         reply(c, "204 No Content", "application/octet-stream", "", 0);
         return;
     }
-    unsigned max_w = (unsigned)strtoul(mw, NULL, 10), max_h = (unsigned)strtoul(mh, NULL, 10);
     if (!max_w || max_w > tier_w)
         max_w = tier_w;
     if (!max_h || max_h > tier_h)
@@ -520,9 +540,14 @@ static void api_video_frame(int c, const char *query)
                                               max_w, max_h, out, cap)
                          : 0;
     free(nv12);
-    if (n)
+    if (n) {
         reply(c, "200 OK", "application/octet-stream", out, n);
-    else
+        if (viewer) {
+            pthread_mutex_lock(&vframe_pace_mu);
+            vwatch_sent(&watch_now, user, web_mono_ms());
+            pthread_mutex_unlock(&vframe_pace_mu);
+        }
+    } else
         reply(c, "500 Internal Server Error", "text/plain", "frame", 5);
     free(out);
 }

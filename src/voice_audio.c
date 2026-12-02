@@ -1656,7 +1656,7 @@ typedef struct {
     // The quality ladder (video_policy.h): written by the video thread under vq_mu, read by
     // vau_video_get_quality (GET /api/voice, GET /api/video_frame, op 15) under vq_mu.
     int ladder_on;
-    int role; // VROLE_THUMB / VROLE_FULL when the ladder last looked
+    int role; // VROLE_THUMB / _FULL / _WATCH when the ladder last looked
     vq_ladder ladder;
 } vdec_slot;
 static vdec_slot vslots[VDEC_SLOTS];
@@ -1667,7 +1667,8 @@ static _Atomic unsigned video_quality_gen;         // op 15 must follow
 #define VVIEW_FULL_MS 1500 // a Watch-stream request this recent makes the user's role FULL
 static struct {
     char user[VAU_ID];
-    int64_t full_ms;               // last FULL request, 0 none
+    int64_t full_ms;               // last FULL or WATCH request, 0 none
+    int64_t watch_ms;              // last WATCH request (the viewer), 0 none
     unsigned consumed, stale;      // the app's cumulative counters for that user
 } vviews[VVIEW_MAX];               // vq_mu
 
@@ -1752,13 +1753,15 @@ void vau_video_note_view(const char *user_id, int role, unsigned consumed, unsig
         memset(&vviews[slot], 0, sizeof vviews[slot]);
         snprintf(vviews[slot].user, sizeof vviews[slot].user, "%s", user_id);
     }
-    if (role == VROLE_FULL)
+    if (role != VROLE_THUMB)
         vviews[slot].full_ms = now_ms();
+    if (role == VROLE_WATCH)
+        vviews[slot].watch_ms = now_ms();
     vviews[slot].consumed = consumed;
     vviews[slot].stale = stale;
     pthread_mutex_unlock(&vq_mu);
     void (*hook)(const char *) = atomic_load(&stream_view_hook);
-    if (hook && role == VROLE_FULL && sw_screen_user(user_id))
+    if (hook && role != VROLE_THUMB && sw_screen_user(user_id))
         hook(sw_screen_user(user_id)); // the viewer is up: this is the subscription (stream_watch.h)
 }
 
@@ -1802,7 +1805,10 @@ static void video_ladder_tick(video_stream *vs, int nvs, int64_t now)
         vdec_slot *v = &vslots[s->slot];
         pthread_mutex_lock(&vq_mu);
         const int w = vview_find(v->user);
-        const int role = w >= 0 && vviews[w].full_ms && now - vviews[w].full_ms <= VVIEW_FULL_MS ? VROLE_FULL : VROLE_THUMB;
+        const int role = w < 0 ? VROLE_THUMB
+                         : vviews[w].watch_ms && now - vviews[w].watch_ms <= VVIEW_FULL_MS ? VROLE_WATCH
+                         : vviews[w].full_ms && now - vviews[w].full_ms <= VVIEW_FULL_MS   ? VROLE_FULL
+                                                                                           : VROLE_THUMB;
         const unsigned consumed = w >= 0 ? vviews[w].consumed : 0, stale = w >= 0 ? vviews[w].stale : 0;
         int layers = 0;
         for (int k = 0; k < VMAP_MAX; k++)
@@ -1818,16 +1824,16 @@ static void video_ladder_tick(video_stream *vs, int nvs, int64_t now)
         if (!on) {
             vq_ladder_start(&l, vmode_start_tier(mode, role), cap);
             LOG("video quality: ssrc %u user %s starts at T%d (%s, cap T%d, %d layer%s)", s->rx.ssrc, v->user, l.tier,
-                role == VROLE_FULL ? "watched" : "thumbnail", cap, layers, layers == 1 ? "" : "s");
+                role == VROLE_WATCH ? "watched" : role == VROLE_FULL ? "large tile" : "thumbnail", cap, layers, layers == 1 ? "" : "s");
             moved = 1;
         } else if (role != was_role) { // a tile became the watched stream, or back
             vq_ladder_set_cap(&l, cap);
             const int start = vmode_start_tier(mode, role);
-            if (role == VROLE_FULL && l.tier < start)
+            if (role != VROLE_THUMB && l.tier < start)
                 l.tier = start, l.changes++;
             l.good_since = -1;
             LOG("video quality: ssrc %u user %s T%d->T%d because role %s (cap T%d)", s->rx.ssrc, v->user, from, l.tier,
-                role == VROLE_FULL ? "watched" : "thumbnail", cap);
+                role == VROLE_WATCH ? "watched" : role == VROLE_FULL ? "large tile" : "thumbnail", cap);
             moved = 1;
         } else if (vq_ladder_set_cap(&l, cap) < 0) {
             LOG("video quality: ssrc %u T%d->T%d because video_mode %s caps it", s->rx.ssrc, from, l.tier,

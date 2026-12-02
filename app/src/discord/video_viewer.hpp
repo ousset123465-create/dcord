@@ -16,8 +16,11 @@
 //     "nothing newer" kRetryMs, after "no stream" or a failure longer.
 #pragma once
 
+#include <algorithm>
 #include <cstdint>
 #include <string>
+
+#include "../../../src/video_watch.h"
 
 namespace discord
 {
@@ -157,6 +160,17 @@ class VideoViewer
         return false;
     }
 
+    // The viewer's quality (VWATCH_*, src/video_watch.h); the next request carries it.
+    void set_quality(int q) { quality_ = vwatch_choice(q); }
+    int quality() const { return quality_; }
+    // The request's size part: the most this choice allows, and the choice (absent: Auto).
+    std::string size_query() const
+    {
+        const vwatch_size &most = vwatch_steps[vwatch_cap(quality_)];
+        return "&max_w=" + std::to_string(most.w) + "&max_h=" + std::to_string(most.h) +
+               (quality_ == VWATCH_AUTO ? std::string() : "&q=" + std::to_string(quality_));
+    }
+
     State state() const { return state_; }
     const std::string &user() const { return user_; }
     bool in_flight() const { return in_flight_; }
@@ -174,7 +188,40 @@ class VideoViewer
     bool in_flight_ = false;
     std::int64_t next_at_ = 0, kept_ = 0, last_frame_ = 0;
     unsigned frames_ = 0, stale_ = 0;
+    int quality_ = VWATCH_AUTO;
 };
+
+// ---- the quality selector (R1 in the viewer) ----
+inline constexpr int kWatchQualities[] = {VWATCH_AUTO, VWATCH_720, VWATCH_1080};
+inline const char *watch_quality_text(int q)
+{
+    return q == VWATCH_720 ? "720p" : q == VWATCH_1080 ? "1080p" : "Auto";
+}
+inline int next_watch_quality(int q) // Auto -> 720p -> 1080p -> Auto
+{
+    return q == VWATCH_AUTO ? VWATCH_720 : q == VWATCH_720 ? VWATCH_1080 : VWATCH_AUTO;
+}
+// What is asked for: the pick itself, but Auto beside the faces asks for 720p at most: the picture
+// is under 800 px wide there, so 1080p would be copied and converted for nothing.
+inline int watch_ask(int picked, bool full_screen)
+{
+    return picked == VWATCH_AUTO && !full_screen ? VWATCH_720 : vwatch_choice(picked);
+}
+// The line under the picture: what is shown, and why it is not more. src: what the sender's layer
+// decodes to. Below the pick, the source is the limit: one layer (or a low one) is all that is sent.
+inline std::string watch_quality_note(int picked, int w, int h, unsigned src_w, unsigned src_h)
+{
+    if (w <= 0 || h <= 0 || !src_w || !src_h)
+        return {};
+    const std::string shown = std::to_string(w) + "×" + std::to_string(h);
+    const unsigned src_short = std::min(src_w, src_h), sent_short = static_cast<unsigned>(std::min(w, h));
+    const unsigned want = picked == VWATCH_720 ? 720u : 1080u;
+    if (sent_short < src_short) // scaled on the way: the choice, the small view, or the downgrade
+        return shown + " from " + std::to_string(src_w) + "×" + std::to_string(src_h);
+    if (src_short < want && picked != VWATCH_AUTO)
+        return shown + " · the sender offers no more";
+    return shown;
+}
 
 // What Watch stream asks the core for: someone's Go Live is their id with a 0 in front (it comes
 // from its own voice server, src/stream_watch.h), their camera is the id itself.

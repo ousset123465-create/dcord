@@ -9,7 +9,7 @@
 // not; a frame is one GET reply. The audio link (127.0.0.1:9042) is a raw key-then-PCM stream
 // with no framing, so video does not ride it.
 //
-//   GET /api/video_frame?user=<id>&after=<seq>[&max_w=640&max_h=360]
+//   GET /api/video_frame?user=<id>&after=<seq>[&max_w=640&max_h=360][&q=720|1080]
 //     200  application/octet-stream: VFRAME_HEADER bytes (below), then the NV12 payload
 //     204  nothing newer than after (or paced: at most one frame per VFRAME_MIN_INTERVAL_MS)
 //     404  no decoder for that user (no camera, not decoded, or the stream ended)
@@ -17,9 +17,13 @@
 //
 // Size: the core never sends the decoded picture as is. It box-downsamples by the smallest
 // integer factor f that fits max_w x max_h (default 640x360, never above VFRAME_SEND_MAX_*):
-// 1280x720 -> f 2 -> 640x360, 1920x1080 -> f 3 -> 640x360, 320x180 -> f 1 (unchanged).
-// NV12 already carries chroma at half resolution, so the payload is w*h*1.5 bytes:
-// 640x360 = 345,600 + 40 header = 345,640 bytes a frame (5.2 MB/s at the 15 fps cap).
+// 1280x720 -> f 2 -> 640x360, 1920x1080 -> f 3 -> 640x360, 320x180 -> f 1 (unchanged). For the
+// viewer's larger bounds there is one more step, two thirds: 1920x1080 -> 1280x720 (f 2 would
+// give 960x540).
+// NV12 is YUV 4:2:0 (as I420, the chroma only interleaved), so the payload is w*h*1.5 bytes:
+// 640x360 = 345,600 + 40 header = 345,640 bytes a frame (5.2 MB/s at the 15 fps cap). Only the one
+// stream open in the viewer may be larger (video_watch.h): 1280x720 = 1,382,400 (20.7 MB/s),
+// 1920x1080 = 3,110,400 (46.7 MB/s) at 15 fps. Tiles stay at VFRAME_TILE_MAX_* or less.
 //
 // Header, little-endian, VFRAME_HEADER = 40 bytes:
 //   0  u32 magic "DVF1"          4  u16 width       6  u16 height
@@ -27,7 +31,7 @@
 //  14  u16 reserved (0)         16  u16 src_width  18  u16 src_height
 //  20  u64 seq                  28  i64 at_ms      36  u32 payload bytes
 // Which way up (video_orient.h): the payload is always upright. The core turns the picture while it
-// downscales (at most 640x360 pixels of work), so every reader, the grid tiles and the expanded
+// downscales, so every reader, the grid tiles and the expanded
 // view alike, gets the right aspect without code of its own; src_width/src_height are upright too.
 // flags say what was done: bits 2-3 the quarter turns clockwise, bit 4 the mirror, bit 5
 // VFRAME_FLAG_UPRIGHT when already applied. A reader that finds an orientation WITHOUT that bit
@@ -61,12 +65,14 @@
 #define VFRAME_PIC_ORIENT(pic) (((unsigned)(pic) >> 1) & VORIENT_MASK)
 #define VFRAME_MAX_W 1920        // the decoder's own bound (video_decode.h VDEC_MAX_W/H)
 #define VFRAME_MAX_H 1088
-#define VFRAME_SEND_MAX_W 640    // never more is sent to the app, whatever it asks
-#define VFRAME_SEND_MAX_H 360
+#define VFRAME_SEND_MAX_W 1920   // never more is sent to the app, whatever it asks (the viewer)
+#define VFRAME_SEND_MAX_H 1088   // 1080p streams are 1088 rows when their crop is not applied
+#define VFRAME_TILE_MAX_W 640    // a request that names no bound, and the most a tile gets
+#define VFRAME_TILE_MAX_H 360
 #define VFRAME_MIN_W 16          // the smallest max_w/max_h a request may ask for
 #define VFRAME_MIN_H 16
 #define VFRAME_MIN_INTERVAL_MS 67 // 15 fps to the app at most (1000/15 = 66.7), whatever the source rate
-// The largest payload a reader must accept: the send cap, plus slack for odd sizes.
+// The largest payload a reader must accept: the send cap, plus slack for odd sizes (4.2 MB).
 #define VFRAME_MAX_PAYLOAD ((size_t)VFRAME_SEND_MAX_W * VFRAME_SEND_MAX_H * 2)
 
 typedef struct {
@@ -91,11 +97,17 @@ enum {
 };
 
 static inline unsigned vframe_half(unsigned v) { return (v + 1) / 2; }
+// The decoder's bound either way round: 1920x1088 or 1088x1920 (a payload may be a full portrait).
+static inline int vframe_source_ok(unsigned w, unsigned h)
+{
+    const unsigned lo = w < h ? w : h, hi = w < h ? h : w;
+    return lo && hi <= VFRAME_MAX_W && lo <= VFRAME_MAX_H;
+}
 
 // Bytes of an NV12 payload with these strides; 0 when the geometry is invalid.
 static inline size_t vframe_payload_size(unsigned w, unsigned h, unsigned y_stride, unsigned uv_stride)
 {
-    if (!w || !h || w > VFRAME_MAX_W || h > VFRAME_MAX_H)
+    if (!vframe_source_ok(w, h))
         return 0;
     if (y_stride < w || uv_stride < 2 * vframe_half(w) || y_stride > 65535 || uv_stride > 65535)
         return 0;
@@ -115,7 +127,7 @@ static inline int vframe_header_encode(const vframe_header *h, uint8_t out[VFRAM
 {
     if (h->format != VFRAME_FORMAT_NV12)
         return VFRAME_E_FORMAT;
-    if (!h->width || !h->height || h->width > VFRAME_MAX_W || h->height > VFRAME_MAX_H)
+    if (!vframe_source_ok(h->width, h->height))
         return VFRAME_E_SIZE;
     const size_t want = vframe_payload_size(h->width, h->height, h->y_stride, h->uv_stride);
     if (!want)
@@ -160,7 +172,7 @@ static inline int vframe_header_decode(const uint8_t *p, size_t n, size_t max_pa
     r.payload = vframe_get32(p + 36);
     if (r.format != VFRAME_FORMAT_NV12)
         return VFRAME_E_FORMAT;
-    if (!r.width || !r.height || r.width > VFRAME_MAX_W || r.height > VFRAME_MAX_H)
+    if (!vframe_source_ok(r.width, r.height))
         return VFRAME_E_SIZE;
     const size_t want = vframe_payload_size(r.width, r.height, r.y_stride, r.uv_stride);
     if (!want)
@@ -180,19 +192,15 @@ static inline unsigned vframe_orient_todo(const vframe_header *h)
 {
     return (h->flags & VFRAME_FLAG_UPRIGHT) ? 0 : (h->flags & VFRAME_FLAG_ORIENT) >> VFRAME_FLAG_ORIENT_SHIFT;
 }
-// The decoder's bound either way round: 1920x1088 or 1088x1920.
-static inline int vframe_source_ok(unsigned w, unsigned h)
-{
-    const unsigned lo = w < h ? w : h, hi = w < h ? h : w;
-    return lo && hi <= VFRAME_MAX_W && lo <= VFRAME_MAX_H;
-}
 
-// The request's bound, clamped: 0 or nonsense gives the default (the send cap); anything is
-// kept within [VFRAME_MIN_*, VFRAME_SEND_MAX_*].
+// The request's bound, clamped: 0 (absent) gives the default, a tile's; anything else is kept
+// within [VFRAME_MIN_*, VFRAME_SEND_MAX_*].
 static inline void vframe_clamp_bound(unsigned *max_w, unsigned *max_h)
 {
-    if (!*max_w || *max_w > VFRAME_SEND_MAX_W) *max_w = VFRAME_SEND_MAX_W;
-    if (!*max_h || *max_h > VFRAME_SEND_MAX_H) *max_h = VFRAME_SEND_MAX_H;
+    if (!*max_w) *max_w = VFRAME_TILE_MAX_W;
+    if (!*max_h) *max_h = VFRAME_TILE_MAX_H;
+    if (*max_w > VFRAME_SEND_MAX_W) *max_w = VFRAME_SEND_MAX_W;
+    if (*max_h > VFRAME_SEND_MAX_H) *max_h = VFRAME_SEND_MAX_H;
     if (*max_w < VFRAME_MIN_W) *max_w = VFRAME_MIN_W;
     if (*max_h < VFRAME_MIN_H) *max_h = VFRAME_MIN_H;
 }
@@ -282,6 +290,55 @@ static inline void vframe_downscale_nv12_oriented(const uint8_t *src, unsigned s
             duv[(size_t)uy * 2 * ocw + (size_t)ux * 2 + 1] = (uint8_t)((sv + cnt / 2) / cnt);
         }
 }
+// Two thirds each way: every 3x3 source block becomes 2x2. An output pixel covers 1.5 source
+// pixels, the whole one weighted 2 and the shared one 1. Only for the viewer's bounds (over a
+// tile's), where factor 2 would throw away a 1080p source's 720p.
+static inline int vframe_two_thirds(unsigned sw, unsigned sh, unsigned max_w, unsigned max_h)
+{
+    return (max_w > VFRAME_TILE_MAX_W || max_h > VFRAME_TILE_MAX_W) &&
+           vframe_scale_factor(sw, sh, max_w, max_h) == 2 && sw >= 3 && sh >= 3 && sw * 2 / 3 <= max_w &&
+           sh * 2 / 3 <= max_h;
+}
+static inline void vframe_two_thirds_plane_(const uint8_t *src, unsigned sw, unsigned sh, unsigned comps, unsigned dw,
+                                            unsigned dh, unsigned orient, uint8_t *dst)
+{
+    const unsigned ow = vorient_swaps(orient) ? dh : dw;
+    for (unsigned y = 0; y < dh; y++) {
+        // The whole row (weight 2) and the shared one (weight 1), clamped at the edge.
+        unsigned ya = y / 2 * 3 + (y & 1 ? 2 : 0), yb = y / 2 * 3 + 1;
+        if (ya >= sh) ya = sh - 1;
+        if (yb >= sh) yb = sh - 1;
+        const uint8_t *ra = src + (size_t)ya * sw * comps, *rb = src + (size_t)yb * sw * comps;
+        for (unsigned x = 0; x < dw; x++) {
+            unsigned xa = x / 2 * 3 + (x & 1 ? 2 : 0), xb = x / 2 * 3 + 1, ux = x, uy = y;
+            if (xa >= sw) xa = sw - 1;
+            if (xb >= sw) xb = sw - 1;
+            if (orient)
+                vorient_map(orient, dw, dh, x, y, &ux, &uy);
+            uint8_t *d = dst + ((size_t)uy * ow + ux) * comps;
+            for (unsigned k = 0; k < comps; k++)
+                d[k] = (uint8_t)((4u * ra[xa * comps + k] + 2u * ra[xb * comps + k] + 2u * rb[xa * comps + k] +
+                                  rb[xb * comps + k] + 4) / 9);
+        }
+    }
+}
+static inline void vframe_downscale_nv12_two_thirds(const uint8_t *src, unsigned sw, unsigned sh, unsigned orient,
+                                                    uint8_t *dst)
+{
+    const unsigned dw = sw * 2 / 3, dh = sh * 2 / 3;
+    orient &= VORIENT_MASK;
+    vframe_two_thirds_plane_(src, sw, sh, 1, dw, dh, orient, dst);
+    vframe_two_thirds_plane_(src + (size_t)sw * sh, vframe_half(sw), vframe_half(sh), 2, vframe_half(dw), vframe_half(dh),
+                             orient, dst + (size_t)dw * dh);
+}
+// What a decoded sw x sh picture is sent as, before it is turned, for a bound from vframe_bound_for.
+static inline void vframe_sent_size(unsigned sw, unsigned sh, unsigned max_w, unsigned max_h, unsigned *dw, unsigned *dh)
+{
+    if (vframe_two_thirds(sw, sh, max_w, max_h))
+        *dw = sw * 2 / 3, *dh = sh * 2 / 3;
+    else
+        vframe_scaled_size(sw, sh, vframe_scale_factor(sw, sh, max_w, max_h), dw, dh);
+}
 static inline void vframe_downscale_nv12(const uint8_t *src, unsigned sw, unsigned sh, unsigned f, uint8_t *dst)
 {
     vframe_downscale_nv12_oriented(src, sw, sh, f, 0, dst);
@@ -299,7 +356,7 @@ static inline size_t vframe_reply_bound(unsigned sw, unsigned sh, unsigned max_w
     for (unsigned orient = 0; orient < 2; orient++) { // enough for any orientation the picture turns out to have
         unsigned bw = max_w, bh = max_h, dw, dh;
         vframe_bound_for(sw, sh, orient, &bw, &bh);
-        vframe_scaled_size(sw, sh, vframe_scale_factor(sw, sh, bw, bh), &dw, &dh);
+        vframe_sent_size(sw, sh, bw, bh, &dw, &dh);
         const size_t p = vframe_payload_size(dw, dh, dw, 2 * vframe_half(dw));
         if (p > most)
             most = p;
@@ -318,7 +375,7 @@ static inline size_t vframe_build_reply(const uint8_t *nv12, unsigned sw, unsign
     vframe_header h;
     memset(&h, 0, sizeof h);
     unsigned dw, dh;
-    vframe_scaled_size(sw, sh, f, &dw, &dh);
+    vframe_sent_size(sw, sh, max_w, max_h, &dw, &dh);
     vorient_size(orient, dw, dh, &h.width, &h.height);
     h.y_stride = h.width;
     h.uv_stride = 2 * vframe_half(h.width);
@@ -333,7 +390,10 @@ static inline size_t vframe_build_reply(const uint8_t *nv12, unsigned sw, unsign
     h.payload = (uint32_t)p;
     if (vframe_header_encode(&h, out) != VFRAME_OK)
         return 0;
-    vframe_downscale_nv12_oriented(nv12, sw, sh, f, orient, out + VFRAME_HEADER);
+    if (vframe_two_thirds(sw, sh, max_w, max_h))
+        vframe_downscale_nv12_two_thirds(nv12, sw, sh, orient, out + VFRAME_HEADER);
+    else
+        vframe_downscale_nv12_oriented(nv12, sw, sh, f, orient, out + VFRAME_HEADER);
     return VFRAME_HEADER + p;
 }
 

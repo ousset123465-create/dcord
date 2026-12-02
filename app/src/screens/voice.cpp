@@ -340,6 +340,38 @@ void draw_tile(DrawList &list, const Ink &ink, const discord::Snapshot &s, const
         list.pop_opacity();
 }
 
+// The viewer's words over a missing picture, and the quality selector with its line under it.
+void draw_watch_state(DrawList &list, const Ink &ink, discord::VideoViewer::State state, const Rect &pic)
+{
+    using VState = discord::VideoViewer::State;
+    const char *words = discord::video_state_text(state);
+    if (!*words)
+        return;
+    ui::text(list, ink.fonts.semibold, words, pic.cx(), pic.cy() + 4.0f, 34.0f, state == VState::ended ? kText : kDim,
+             gfx::Align::center);
+    if (state == VState::disabled)
+        ui::text(list, ink.fonts.regular, "Turn on video decoding (video_decode) to watch", pic.cx(), pic.cy() + 48.0f,
+                 23.0f, kFaint, gfx::Align::center);
+}
+// Auto | 720p | 1080p, its bottom left at (x, bottom).
+void draw_quality(DrawList &list, const Ink &ink, int picked, const std::string &note, float x, float bottom)
+{
+    constexpr float kSeg = 92.0f, kH = 44.0f;
+    const Rect bar{x, bottom - kH, 3.0f * kSeg + 8.0f, kH};
+    list.rounded_rect(bar, kH * 0.5f, Color::rgb(0x0d0e12, 0.72f));
+    for (int i = 0; i < 3; ++i)
+    {
+        const int q = discord::kWatchQualities[i];
+        const Rect seg{bar.x + 4.0f + static_cast<float>(i) * kSeg, bar.y + 4.0f, kSeg, kH - 8.0f};
+        if (q == picked)
+            list.rounded_rect(seg, seg.h * 0.5f, kCoral);
+        ui::text(list, ink.fonts.semibold, discord::watch_quality_text(q), seg.cx(), seg.cy() + 8.0f, 21.0f,
+                 q == picked ? kOnCoral : kDim, gfx::Align::center);
+    }
+    if (!note.empty())
+        ui::text(list, ink.fonts.regular, note, bar.x + 6.0f, bar.y - 14.0f, 19.0f, kDim);
+}
+
 // Whether the sheet offers Moderator actions for user (a server call, rights from the guild's bits).
 bool sheet_mod(const discord::Snapshot &s, const std::string &channel, const std::string &user)
 {
@@ -476,6 +508,8 @@ void VoiceRoom::open(const std::string &channel_id)
     watch_feed_.clear();
     watching_.clear(); // a fresh visit starts without the viewer (the client stops on its own)
     watch_notice_ = 0.0f;
+    watch_quality_ = VWATCH_AUTO;
+    watch_full_ = false;
     audio_open_ = audio_list_ = relay_prompt_ = false;
     person_ = -1;
     sheet_ = false;
@@ -504,9 +538,11 @@ bool VoiceRoom::update(const discord::Snapshot &s, const hui::InputFrame &input,
         if (user != watching_ || user.empty()) // chosen when it opens: their Go Live when they have one on
             watch_feed_ = discord::watch_feed(user, !user.empty() && live_of(s, user));
         watching_ = user;
+        watch_full_ = watch_full_ && !user.empty();
         discord::Request r;
         r.kind = discord::Request::Kind::video_watch;
         r.user_id = watch_feed_;
+        r.value = discord::watch_ask(watch_quality_, watch_full_); // client: VideoViewer::set_quality
         requests.push_back(r);
     };
     if (!watching_.empty())
@@ -697,6 +733,7 @@ bool VoiceRoom::update(const discord::Snapshot &s, const hui::InputFrame &input,
     }
     if (sheet_)
     {
+        watch_full_ = false;
         const discord::UserAudio audio = v.audio_of(sheet_user_);
         const PersonActions actions = person_actions(s, sheet_user_);
         const bool mod_row = sheet_mod(s, shown, sheet_user_);
@@ -794,6 +831,27 @@ bool VoiceRoom::update(const discord::Snapshot &s, const hui::InputFrame &input,
             else
                 feedback.play(hui::audio::Cue::error, 1.0f, 0.0f, 0.5f);
         }
+        return true;
+    }
+    // The viewer: R1 picks the quality, L1 fills the screen; full screen takes the rest of the input.
+    if (strip && input.is_pressed(Action::page_next))
+    {
+        watch_quality_ = discord::next_watch_quality(watch_quality_);
+        feedback.play(hui::audio::Cue::toggle);
+        return true;
+    }
+    if (strip && (input.is_pressed(Action::page_prev) || (watch_full_ && input.is_pressed(Action::back))))
+    {
+        watch_full_ = !watch_full_;
+        feedback.play(watch_full_ ? hui::audio::Cue::open : hui::audio::Cue::back);
+        return true;
+    }
+    if (strip && watch_full_)
+    {
+        if (input.is_pressed(Action::west) && live)
+            set(!(v.muted || v.system_mute), v.deafened);
+        if (input.is_pressed(Action::north) && live)
+            set(v.muted || v.system_mute, !v.deafened);
         return true;
     }
     const int cols = strip ? face_cols(true) : std::max(1, grid.cols);
@@ -1022,53 +1080,47 @@ void VoiceRoom::draw(const discord::Snapshot &s, DrawList &list) const
         const bool ours = vv.user_id == watch_feed_;
         // Until the client has taken the watch (a frame or two), it is waiting.
         const VState state = ours ? static_cast<VState>(vv.state) : VState::waiting;
-        const Rect band = viewer_band();
-        list.rounded_rect(band, 24.0f, kRaised);
-        const Rect pic = viewer_picture(band, ours ? vv.width : 0, ours ? vv.height : 0);
-        list.rounded_rect(pic, 14.0f, Color::rgb(0x000000));
+        const Rect band = watch_full_ ? Rect{0, 0, 1920, 1080} : viewer_band();
+        if (watch_full_)
+            list.rounded_rect(band, 0.0f, Color::rgb(0x000000));
+        else
+            list.rounded_rect(band, 24.0f, kRaised);
+        // Full screen: the picture to the edges (viewer_picture leaves 16 px in the band).
+        const Rect pic = viewer_picture(watch_full_ ? Rect{-16, -16, 1952, 1112} : band, ours ? vv.width : 0,
+                                        ours ? vv.height : 0);
+        const float radius = watch_full_ ? 0.0f : 14.0f;
+        list.rounded_rect(pic, radius, Color::rgb(0x000000));
         const bool picture = ours && vv.texture && (state == VState::playing || state == VState::ended);
         if (picture)
-            list.image(vv.texture, pic, gfx::kFullUv, Color::rgb(0xffffff, state == VState::ended ? 0.35f : 1.0f), 14.0f);
-        const char *words = discord::video_state_text(state);
-        if (*words)
-        {
-            ui::text(list, ink_.fonts.semibold, words, pic.cx(), pic.cy() + 4.0f, 34.0f,
-                     state == VState::ended ? kText : kDim, gfx::Align::center);
-            if (state == VState::disabled)
-                ui::text(list, ink_.fonts.regular, "Turn on video decoding (video_decode) to watch", pic.cx(),
-                         pic.cy() + 48.0f, 23.0f, kFaint, gfx::Align::center);
-        }
-        // Whose, and what: CAM always, LIVE while frames arrive.
+            list.image(vv.texture, pic, gfx::kFullUv, Color::rgb(0xffffff, state == VState::ended ? 0.35f : 1.0f), radius);
+        draw_watch_state(list, ink_, state, pic);
+        // Whose, and what: CAM, or LIVE / SCREEN for a share.
+        const float inset = watch_full_ ? 44.0f : 30.0f;
         const discord::User who = person_for(s, watching_);
         const std::string name = fit(ink_.fonts.semibold, who.name, 28.0f, 420.0f);
         const float nw = ink_.fonts.semibold.measure(name, 28.0f);
-        const Rect tag{band.x + 30.0f, band.y + 28.0f, nw + 40.0f, 48.0f};
+        const Rect tag{band.x + inset, band.y + inset, nw + 40.0f, 48.0f};
         list.rounded_rect(tag, 24.0f, Color::rgb(0x0d0e12, 0.72f));
         ui::text(list, ink_.fonts.semibold, name, tag.x + 20.0f, tag.cy() + 10.0f, 28.0f, kText);
-        float tx = tag.x + tag.w + 10.0f;
-        if (state == VState::playing)
-        {
-            const Rect live{tx, tag.y + 8.0f, 74.0f, 32.0f};
-            list.rounded_rect(live, 8.0f, kDnd);
-            ui::text(list, ink_.fonts.semibold, "LIVE", live.cx(), live.cy() + 7.0f, 19.0f, kText, gfx::Align::center);
-            tx += live.w + 8.0f;
-        }
-        const Rect cam{tx, tag.y + 8.0f, watch_feed_ == watching_ ? 66.0f : 100.0f, 32.0f};
-        list.rounded_rect(cam, 8.0f, kRaisedHigh);
-        ui::text(list, ink_.fonts.semibold, watch_feed_ == watching_ ? "CAM" : "SCREEN", cam.cx(), cam.cy() + 7.0f, 19.0f, kText, gfx::Align::center);
-        // The close action, top right of the band: Circle.
-        const ui::Hint close_hint[] = {{ui::Button::circle, "Close video"}};
+        const discord::VideoBadge what = watch_feed_ != watching_ ? discord::VideoBadge::live
+                                         : s.voice.screens.count(watching_) ? discord::VideoBadge::screen
+                                                                            : discord::VideoBadge::cam;
+        tile_mark(list, ink_, what, tag.x + tag.w + 10.0f, tag.y + 8.0f, 32.0f);
+        draw_quality(list, ink_, watch_quality_,
+                     picture ? discord::watch_quality_note(watch_quality_, vv.width, vv.height, vv.src_width, vv.src_height)
+                             : std::string(),
+                     band.x + inset, band.y + band.h - inset);
+        const ui::Hint watch_hints[] = {{ui::Button::l1, watch_full_ ? "Show call" : "Full screen"},
+                                        {ui::Button::r1, "Quality"},
+                                        {ui::Button::circle, watch_full_ ? "Show call" : "Close video"}};
         ui::HintLayout cl;
         cl.size = 30.0f;
         cl.text_size = 21.0f;
-        cl.cy = band.y + 52.0f;
+        cl.cy = watch_full_ ? band.h - inset - 22.0f : band.y + 52.0f;
         cl.item_gap = 30.0f;
-        ui::draw_hints(list, ink_.fonts, hint_glyphs(), close_hint, 1, band.x + band.w - 30.0f, true, cl);
-        if (picture && vv.src_width && vv.src_width != static_cast<unsigned>(vv.width))
-            ui::text(list, ink_.fonts.regular,
-                     std::to_string(vv.width) + "×" + std::to_string(vv.height) + " from " +
-                         std::to_string(vv.src_width) + "×" + std::to_string(vv.src_height),
-                     band.x + band.w - 30.0f, band.y + band.h - 24.0f, 19.0f, kFaint, gfx::Align::right);
+        ui::draw_hints(list, ink_.fonts, hint_glyphs(), watch_hints, 3, band.x + band.w - inset, true, cl);
+        if (watch_full_)
+            return; // nothing else is on screen (no card or sheet can be open: see update)
     }
 
     // Faces.

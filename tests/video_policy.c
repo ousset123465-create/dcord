@@ -54,6 +54,10 @@ static int test_mode(void)
     CHECK(vmode_role_cap(VMODE_FULL, VROLE_FULL) == 3 && vmode_role_cap(VMODE_FULL, VROLE_THUMB) == 0);
     CHECK(vmode_start_tier(VMODE_FULL, VROLE_THUMB) == 0 && vmode_start_tier(VMODE_FULL, VROLE_FULL) == 1);
     CHECK(vmode_start_tier(VMODE_THUMBS, VROLE_FULL) == 1);
+    // The viewer's stream: the highest layer at once, in any mode but Off.
+    CHECK(vmode_start_tier(VMODE_THUMBS, VROLE_WATCH) == 3 && vmode_role_cap(VMODE_THUMBS, VROLE_WATCH) == 3);
+    CHECK(vmode_start_tier(VMODE_FULL, VROLE_WATCH) == 3 && vq_tier_table[3].quality == 100);
+    CHECK(vmode_start_tier(VMODE_OFF, VROLE_WATCH) == -1 && vmode_role_cap(VMODE_OFF, VROLE_WATCH) == -1);
     printf("ok mode: 0/1/2 -> receive/decode/thumbs/watch/max_tier, legacy writes, role caps\n");
     return 0;
 }

@@ -45,6 +45,8 @@ class VoiceRoom
     {
         return watching_;
     }
+    int watch_quality() const { return watch_quality_; }
+    bool watch_full() const { return watch_full_; }
     // The user asked to open Settings (to pair Go Live); reading clears it.
     bool take_settings()
     {
@@ -74,6 +76,8 @@ class VoiceRoom
     std::string message_user_; // see take_message
     std::string watching_;     // see watching()
     std::string watch_feed_;   // the id its frames are asked for: their Go Live or their camera (watch_feed)
+    int watch_quality_ = 0;    // Auto / 720p / 1080p (R1 in the viewer, VWATCH_* in src/video_watch.h)
+    bool watch_full_ = false;  // the viewer fills the screen (L1)
     float watch_notice_ = 0.0f; // seconds left of "Video decoding is off" on the sheet
     // CAM / LIVE / SCREEN on each face (discord/video_badge.hpp), updated in update(), drawn in draw().
     discord::VideoBadges badges_;

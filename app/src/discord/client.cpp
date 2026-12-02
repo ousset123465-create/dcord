@@ -1194,6 +1194,10 @@ void Client::submit(const Request &incoming)
 {
     if (incoming.kind == Request::Kind::video_watch) // every frame while watched: no queue
     {
+        {
+            std::lock_guard<std::mutex> lock(video_mutex_);
+            viewer_.set_quality(incoming.value); // Auto / 720p / 1080p (src/video_watch.h)
+        }
         watch_video(incoming.user_id);
         return;
     }
@@ -1604,7 +1608,7 @@ void Client::run_video()
         unsigned thumb_w = vq_tier_table[0].w, thumb_h = vq_tier_table[0].h; // T0 unless the grid's plan says
         vthumb_ticket tt{};
         VideoViewer::Ticket ticket;
-        std::string user;
+        std::string user, size_query;
         Shown shown;
         {
             std::unique_lock<std::mutex> lock(video_mutex_);
@@ -1642,6 +1646,7 @@ void Client::run_video()
             {
                 ticket = viewer_.begin(now);
                 user = viewer_.user();
+                size_query = viewer_.size_query();
             }
             else if (slot >= 0)
             {
@@ -1714,8 +1719,8 @@ void Client::run_video()
         }
         const Reply reply =
             http(port_, "GET",
-                 "/api/video_frame?view=full&user=" + user + "&after=" + std::to_string(ticket.after) + "&max_w=" +
-                     std::to_string(VFRAME_SEND_MAX_W) + "&max_h=" + std::to_string(VFRAME_SEND_MAX_H) + counters,
+                 "/api/video_frame?view=full&user=" + user + "&after=" + std::to_string(ticket.after) + size_query +
+                     counters,
                  {}, VFRAME_HEADER + VFRAME_MAX_PAYLOAD + 4096, 2000);
         VideoViewer::Result result = VideoViewer::Result::failed;
         vframe_header h{};
