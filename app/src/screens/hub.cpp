@@ -60,6 +60,20 @@ struct ColumnRow
     bool focusable = true;
 };
 
+// The occupant marks after a name in a voice channel (discord/occupant_badges.hpp): a camera, and a
+// monitor for a screen share or Go Live.
+void camera_mark(DrawList &list, float cx, float cy, float s, Color c)
+{
+    list.rounded_rect({cx - s * 0.5f, cy - s * 0.3f, s * 0.66f, s * 0.6f}, s * 0.12f, c);
+    list.triangle({cx + s * 0.12f, cy - s * 0.25f, s * 0.38f, s * 0.5f}, c, 0.0f, -1.5708f);
+}
+void screen_mark(DrawList &list, float cx, float cy, float s, Color c)
+{
+    list.bordered_rect({cx - s * 0.5f, cy - s * 0.4f, s, s * 0.66f}, s * 0.08f, Color::rgb(0, 0.0f), s * 0.09f, c);
+    list.line(cx, cy + s * 0.26f, cx, cy + s * 0.44f, s * 0.09f, c);
+    list.line(cx - s * 0.25f, cy + s * 0.44f, cx + s * 0.25f, cy + s * 0.44f, s * 0.09f, c);
+}
+
 // Home: Friends, a "Direct messages" label, then every DM.
 std::vector<ColumnRow> home_layout(const discord::Snapshot &s)
 {
@@ -816,10 +830,25 @@ void Hub::draw_guild_column(const discord::Snapshot &s, const discord::Guild &g,
                 list.ring(x + 58.0f, rect.cy(), 17.0f, 3.0f, kOnline);
             avatar(list, ink_, face, x + 58.0f, rect.cy(), 14.0f, false);
             // Not known yet: "Loading…" in the faint ink, repainted with the name when it lands.
-            ui::text(list, ink_.fonts.regular, fit(ink_.fonts.regular, face.name, 21.0f, w - 130.0f), x + 84.0f,
-                     rect.cy() + 7.0f, 21.0f, r.loading ? kFaint : r.connected ? kText : kDim);
+            // After the name, right to left as desktop: muted, then the screen share and the camera.
+            float mx = x + w - 14.0f;
             if (muted)
-                mic_off(list, x + w - 14.0f, rect.cy(), 20.0f, kFaint);
+            {
+                mic_off(list, mx, rect.cy(), 20.0f, kFaint);
+                mx -= 30.0f;
+            }
+            if (r.screen)
+            {
+                screen_mark(list, mx, rect.cy(), 22.0f, kDnd);
+                mx -= 32.0f;
+            }
+            if (r.camera)
+            {
+                camera_mark(list, mx, rect.cy(), 22.0f, kDim);
+                mx -= 32.0f;
+            }
+            ui::text(list, ink_.fonts.regular, fit(ink_.fonts.regular, face.name, 21.0f, mx - (x + 84.0f) + 6.0f),
+                     x + 84.0f, rect.cy() + 7.0f, 21.0f, r.loading ? kFaint : r.connected ? kText : kDim);
             break;
         }
         }

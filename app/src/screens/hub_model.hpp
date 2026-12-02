@@ -20,6 +20,7 @@
 #include <vector>
 
 #include "discord/model.hpp"
+#include "discord/occupant_badges.hpp"
 #include "discord/order.hpp"
 
 namespace screens::hub
@@ -204,6 +205,8 @@ struct ChannelRow
     int mentions = 0;
     bool connected = false; // voice: the call we are in; member: that person is us
     bool loading = false;   // member: not known yet (the core is asking): "Loading…", not a name
+    bool camera = false;    // member: camera on (discord/occupant_badges.hpp), drawn after the name
+    bool screen = false;    // member: screen share or Go Live
     bool focusable() const
     {
         return kind != Kind::member;
@@ -296,6 +299,9 @@ inline std::vector<ChannelRow> channel_rows(const discord::Snapshot &s, const di
                 m.loading = seat.user_id != s.me.id && (!u || u->loading || u->name.empty());
                 m.name = m.loading ? discord::loading_user(seat.user_id).name : u ? u->name : s.me.name;
                 m.connected = seat.user_id == s.me.id;
+                const discord::OccupantMarks marks = discord::occupant_marks(s, r.id, seat);
+                m.camera = marks.camera;
+                m.screen = marks.screen;
                 out.push_back(m);
             }
     }

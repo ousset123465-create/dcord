@@ -401,6 +401,10 @@ struct VoiceSeat
     bool muted = false;
     bool deafened = false;
     bool speaking = false; // the core heard them in the last ~300 ms (Voice::speaking)
+    bool video = false;       // the voice state's self_video: a camera on (occupant list, tiles)
+    bool stream = false;      // self_stream: Go Live / screen share in that channel
+    bool server_mute = false; // mute / deaf: a moderator's (muted / deafened include these)
+    bool server_deaf = false;
 };
 
 // A DM call going on, or ringing (the chat tree's "calls").

@@ -1090,7 +1090,16 @@ void apply_tree(Snapshot &s, const json &t)
         std::vector<VoiceSeat> &seats = s.seats[channel];
         if (states.is_array())
             for (const json &st : states)
-                seats.push_back({text(st, "user_id"), flag(st, "self_mute", false), flag(st, "self_deaf", false)});
+            {
+                VoiceSeat seat{text(st, "user_id"), flag(st, "self_mute", false), flag(st, "self_deaf", false)};
+                seat.video = flag(st, "self_video", false);
+                seat.stream = flag(st, "self_stream", false);
+                seat.server_mute = flag(st, "mute", false);
+                seat.server_deaf = flag(st, "deaf", false);
+                seat.muted = seat.muted || seat.server_mute; // desktop marks a server mute the same way
+                seat.deafened = seat.deafened || seat.server_deaf;
+                seats.push_back(seat);
+            }
     }
     // DM calls going on or ringing; a ring lists the people it still rings.
     s.calls.clear();
