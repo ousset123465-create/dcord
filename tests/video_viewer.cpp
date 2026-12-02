@@ -276,6 +276,19 @@ static void watch_action()
     requests.clear();
     assert(!press(hui::Action::confirm));
     assert(room.watching().empty() && watches(requests, "") == 1);
+    // A stranger's Go Live (known from the voice state alone): a Watch row, the card opens on it, and
+    // what is asked for is their stream ("0<user>").
+    s.seats["32"][2].stream = true;
+    assert(screens::sheet_rows(s, "9") == screens::kSheetRows + 1);
+    room.open("32");
+    nav(hui::Direction::up);
+    nav(hui::Direction::right);
+    nav(hui::Direction::right);
+    press(hui::Action::confirm);
+    requests.clear();
+    press(hui::Action::confirm);
+    assert(room.watching() == "9" && watches(requests, "09") == 1);
+    s.seats["32"][2].stream = false;
     // A fresh visit starts without the viewer.
     room.open("32");
     assert(room.watching().empty());

@@ -39,6 +39,29 @@ inline const char *video_badge_text(VideoBadge b)
     }
 }
 
+// What a person has on, for their tile. GET /api/voice says camera for ANY video of theirs on the
+// call's connection, a screen share there included, so with screen on it proves no camera; the voice
+// state's self_video does. A Go Live is on its own connection and says nothing about the camera.
+//   camera only   their video plays in the tile                          CAM
+//   share only    never inline: a screen share tile with Watch           SCREEN or LIVE
+//   both          the camera plays in the tile, the share is marked too  SCREEN or LIVE, and CAM
+enum class VideoKind : std::uint8_t
+{
+    none = 0,
+    camera = 1,
+    share = 2,
+    both = 3,
+};
+// video / screen: video[].camera and .screen; live: self_stream (Go Live); self_video: the voice state's.
+inline VideoKind video_kind(bool video, bool screen, bool live, bool self_video)
+{
+    const bool camera = self_video || (video && !screen);
+    const bool share = screen || live;
+    return static_cast<VideoKind>((camera ? 1 : 0) | (share ? 2 : 0));
+}
+inline bool has_camera(VideoKind k) { return (static_cast<int>(k) & 1) != 0; }
+inline bool has_share(VideoKind k) { return (static_cast<int>(k) & 2) != 0; }
+
 enum class BadgeAction : std::uint8_t
 {
     none = 0,          // nothing to offer

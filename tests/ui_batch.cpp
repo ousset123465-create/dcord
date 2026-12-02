@@ -85,11 +85,12 @@ static int tile_tests()
     CHECK(tiles[2].video_on && !tiles[2].shows_video() && tiles[2].muted_for_me && tiles[2].volume == 50);
     CHECK(tiles[3].muted && !tiles[3].deafened);
     CHECK(tiles[4].deafened && tiles[4].speaking);
+    CHECK(!tiles[5].video_on && tiles[5].shows_share() && tiles[1].cam_badge()); // a share is never played inline
     CHECK(tiles[5].badge == VideoBadge::screen && tiles[1].badge == VideoBadge::cam);
     g::Seat ring{"9", false, false, true, true};
     CHECK(!g::tile_for(s, ring, badges).speaking); // a ringing tile never shows speaking
 
-    // The plan: 5 cameras in a 2x3 grid, at most 4 fetch, focused first, then speakers, then order.
+    // The plan: 4 cameras and a share of six, at most 4 fetch, focused first, then speakers, then order.
     const g::Layout l = g::layout(6, kArea);
     std::vector<g::Want> plan = g::plan(l, tiles, 3);
     CHECK(plan.size() == 4);

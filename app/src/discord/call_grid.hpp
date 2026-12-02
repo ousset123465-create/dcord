@@ -17,11 +17,11 @@
 // 1:1 and 2.2:1, so a lone very wide tile never cuts a face off).
 //
 // Video (who gets frames, GET /api/video_frame max_w/max_h):
-//   only tiles that are drawn and have a camera / screen on are candidates; at most kMaxFetch
-//   (4, src/video_policy.h VTHUMB_MAX) fetch at once, in priority: the focused tile, people
-//   speaking, then grid order. Each gets the smallest tier whose height covers the tile's side
-//   (cover fill crops the width), and the plan stays inside kPixelBudget (two 640x360 streams):
-//   over it, the lowest-priority tiles step down a tier.
+//   only drawn tiles with a CAMERA on are candidates (a screen share is never played in a tile: it
+//   has its own voice connection and is opened with Watch); at most kMaxFetch (4,
+//   src/video_policy.h VTHUMB_MAX) fetch at once, in priority: the focused tile, people speaking,
+//   then grid order. Each gets the smallest tier that covers its picture, and the plan stays inside
+//   kPixelBudget (two 640x360 streams): over it, the lowest-priority tiles step down a tier.
 #pragma once
 
 #include <algorithm>
@@ -186,17 +186,27 @@ struct Tile
     bool muted = false, deafened = false, speaking = false;
     bool muted_for_me = false; // this console's own mute of them
     int volume = 100;          // this console's playback of them
-    bool video_on = false;     // a camera or screen is on (the frame may not have arrived)
+    VideoKind kind = VideoKind::none; // a camera, a screen share, or both (video_badge.hpp)
+    bool video_on = false;     // a camera is on: its video plays in the tile (the frame may not have arrived)
     bool has_frame = false;    // a decoded frame to draw (Snapshot::thumbs or the watched view)
     VideoBadge badge = VideoBadge::none;
-    // What the tile draws: the video over the whole square, or the avatar and name centred.
-    bool shows_video() const { return has_frame && !ringing; }
+    // What the tile draws: the camera over it, a screen share's card with Watch, or the avatar.
+    bool shows_video() const { return has_frame && video_on && !ringing; }
+    bool shows_share() const { return kind == VideoKind::share && !ringing; }
+    // The marks at the top left, in order: the share (SCREEN / LIVE), then CAM.
+    VideoBadge share_badge() const
+    {
+        return badge == VideoBadge::screen || badge == VideoBadge::live ? badge : VideoBadge::none;
+    }
+    bool cam_badge() const { return video_on || badge == VideoBadge::cam; }
 };
 
 struct Seat
 {
     std::string user_id;
     bool muted = false, deafened = false, speaking = false, ringing = false;
+    bool video = false;  // the voice state's self_video
+    bool stream = false; // self_stream: Go Live
 };
 
 inline Tile tile_for(const Snapshot &s, const Seat &seat, const VideoBadges &badges)
@@ -210,7 +220,10 @@ inline Tile tile_for(const Snapshot &s, const Seat &seat, const VideoBadges &bad
     const UserAudio a = s.voice.audio_of(seat.user_id);
     t.muted_for_me = a.muted;
     t.volume = a.volume;
-    t.video_on = s.voice.cameras.count(seat.user_id) || s.voice.screens.count(seat.user_id);
+    const bool own = s.voice.active();
+    t.kind = video_kind(own && s.voice.cameras.count(seat.user_id), own && s.voice.screens.count(seat.user_id),
+                        seat.stream, seat.video);
+    t.video_on = has_camera(t.kind);
     const auto th = s.thumbs.find(seat.user_id);
     t.has_frame = th != s.thumbs.end() && th->second.texture != 0;
     t.badge = badges.shown(seat.user_id);
