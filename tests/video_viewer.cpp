@@ -320,9 +320,185 @@ static void watch_action()
               "one row of faces under the viewer, Close (Circle) / Stop watching / Leave stop it passed");
 }
 
+// L1 on a person's camera: the viewer, full screen at once; back to the same tile.
+static void camera_full_screen()
+{
+    using discord::WatchStream;
+    hui::ui::Fonts fonts;
+    hui::app::ArtSet art;
+    screens::Ink ink{fonts, art};
+    screens::VoiceRoom room(ink);
+    hui::ui::Feedback feedback;
+    std::vector<discord::Request> requests;
+    discord::Snapshot s;
+    s.me.id = "1";
+    s.voice.state = discord::VoiceState::connected;
+    s.voice.channel_id = "32";
+    s.prefs.video_decode = 1;
+    auto seat = [](const char *id, bool video, bool stream) {
+        discord::VoiceSeat v;
+        v.user_id = id;
+        v.video = video;
+        v.stream = stream;
+        return v;
+    };
+    // 1 us, 3 camera, 4 Go Live, 5 camera and Go Live, 6 nothing, 7 a share over the call's connection
+    s.seats["32"] = {seat("1", false, false), seat("3", true, false), seat("4", false, true),
+                     seat("5", true, true),   seat("6", false, false), seat("7", false, false)};
+    s.voice.cameras = {"3", "5", "7"};
+    s.voice.screens = {"7"};
+    auto nav = [&](hui::Direction d) {
+        hui::InputFrame in;
+        in.nav = d;
+        assert(room.update(s, in, 0.016f, feedback, requests));
+    };
+    auto press = [&](hui::Action action) {
+        hui::InputFrame in;
+        in.pressed = hui::action_bit(action);
+        assert(room.update(s, in, 0.016f, feedback, requests));
+    };
+    auto last = [&] {
+        for (auto r = requests.rbegin(); r != requests.rend(); ++r)
+            if (r->kind == discord::Request::Kind::video_watch)
+                return *r;
+        assert(false); // no video_watch request
+        return discord::Request{};
+    };
+    auto focus = [&](int i) {
+        room.open("32");
+        requests.clear();
+        nav(hui::Direction::up);
+        for (int k = 0; k < i; ++k)
+            nav(hui::Direction::right);
+        assert(room.focused_person() == i);
+    };
+    auto grid_again = [&](int i) {
+        assert(room.watching().empty() && !room.watch_full() && room.watch_stream() == WatchStream::none);
+        assert(last().user_id.empty() && room.focused_person() == i);
+    };
+
+    // The tile: the right feed (the plain id: their camera), full screen, asked for at full size.
+    focus(1);
+    press(hui::Action::page_prev);
+    assert(room.watching() == "3" && room.watch_full() && room.watch_stream() == WatchStream::camera);
+    assert(room.watch_feed() == "3" && last().user_id == "3" && last().value == VWATCH_AUTO);
+    // R1: 720p, 1080p, Auto, each reaching the request.
+    for (int q : {VWATCH_720, VWATCH_1080, VWATCH_AUTO})
+    {
+        press(hui::Action::page_next);
+        nav(hui::Direction::none);
+        assert(room.watch_quality() == q && last().value == q && room.watch_full() && last().user_id == "3");
+    }
+    nav(hui::Direction::right); // the D-pad moves nothing behind it
+    press(hui::Action::back);
+    grid_again(1);
+    // L1 closes it as well.
+    press(hui::Action::page_prev);
+    assert(room.watch_full());
+    press(hui::Action::page_prev);
+    grid_again(1);
+    // People come and go meanwhile: their tile, not the old place. Gone themselves: still a tile.
+    press(hui::Action::page_prev);
+    s.seats["32"].insert(s.seats["32"].begin(), seat("2", false, false));
+    press(hui::Action::back);
+    grid_again(2);
+    press(hui::Action::page_prev);
+    assert(room.watching() == "3");
+    const auto seats = s.seats["32"];
+    s.seats["32"] = {seat("1", false, false)};
+    press(hui::Action::back);
+    grid_again(0);
+    s.seats["32"] = seats;
+    s.seats["32"].erase(s.seats["32"].begin());
+
+    // Camera and Go Live: L1 is the camera, Watch on the card is still their share.
+    focus(3);
+    press(hui::Action::page_prev);
+    assert(room.watching() == "5" && room.watch_feed() == "5" && room.watch_stream() == WatchStream::camera);
+    press(hui::Action::back);
+    grid_again(3);
+    press(hui::Action::confirm);
+    for (int i = 0; i < screens::kWatchRow; ++i)
+        nav(hui::Direction::down);
+    press(hui::Action::confirm);
+    assert(last().user_id == "05" && room.watch_stream() == WatchStream::share && !room.watch_full());
+
+    // The card, on any row and on its Watch row: L1 there too.
+    for (int row : {0, screens::kWatchRow})
+    {
+        focus(1);
+        press(hui::Action::confirm);
+        for (int i = 0; i < row; ++i)
+            nav(hui::Direction::down);
+        press(hui::Action::page_prev);
+        assert(room.watching() == "3" && room.watch_full() && room.watch_stream() == WatchStream::camera);
+        press(hui::Action::back);
+        grid_again(1);
+    }
+    // Opened with Watch camera: beside the faces first, and Circle shrinks before it closes, as before.
+    focus(1);
+    press(hui::Action::confirm);
+    for (int i = 0; i < screens::kWatchRow; ++i)
+        nav(hui::Direction::down);
+    press(hui::Action::confirm);
+    assert(room.watching() == "3" && !room.watch_full() && room.watch_stream() == WatchStream::camera);
+    press(hui::Action::page_prev);
+    assert(room.watch_full());
+    press(hui::Action::back);
+    assert(!room.watch_full() && room.watching() == "3");
+
+    // Screen shares as before: L1 on the tile (Go Live, or over the call) or the card does nothing;
+    // Watch, then L1 full screen, Circle back beside the faces, the same feed throughout.
+    for (int at : {2, 5})
+    {
+        const std::string id = at == 2 ? "4" : "7", feed = at == 2 ? "04" : "7";
+        focus(at);
+        press(hui::Action::page_prev);
+        assert(room.watching().empty() && watches(requests, feed) == 0 && room.focused_person() == at);
+        press(hui::Action::confirm); // the card opens on Watch
+        press(hui::Action::page_prev);
+        assert(room.watching().empty());
+        press(hui::Action::confirm);
+        assert(room.watching() == id && last().user_id == feed && room.watch_stream() == WatchStream::share);
+        assert(!room.watch_full() && last().value == VWATCH_720);
+        press(hui::Action::page_prev);
+        nav(hui::Direction::none);
+        assert(room.watch_full() && last().user_id == feed && last().value == VWATCH_AUTO);
+        press(hui::Action::page_next);
+        assert(room.watch_quality() == VWATCH_720);
+        press(hui::Action::back);
+        assert(!room.watch_full() && room.watching() == id && room.watch_feed() == feed);
+    }
+    // Nothing on, and ourselves: nothing. Video off: nothing asked.
+    for (int at : {0, 4})
+    {
+        focus(at);
+        press(hui::Action::page_prev);
+        assert(room.watching().empty());
+    }
+    focus(1);
+    s.prefs.video_decode = 0;
+    press(hui::Action::page_prev);
+    assert(room.watching().empty() && watches(requests, "3") == 0);
+
+    // No picture: a camera shows the avatar and name; a share is as before.
+    for (S st : {S::idle, S::waiting, S::disabled, S::playing, S::ended})
+    {
+        const bool may = st == S::playing || st == S::ended;
+        assert(discord::watch_placeholder(WatchStream::camera, st, false));
+        assert(discord::watch_placeholder(WatchStream::camera, st, true) == !may);
+        assert(!discord::watch_placeholder(WatchStream::share, st, false));
+        assert(!discord::watch_placeholder(WatchStream::share, st, true));
+    }
+    std::puts("video viewer: L1 on a camera's tile or card opens it full screen (feed = user id, stream = camera), R1 walks "
+              "Auto/720p/1080p, Circle and L1 return to the same tile, camera + Go Live picks the camera, placeholder "
+              "without a picture, screen shares unchanged passed");
+}
+
 int main()
 {
     state_machine();
     watch_action();
+    camera_full_screen();
     return 0;
 }

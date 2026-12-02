@@ -131,6 +131,12 @@ static int kind_tests()
         if (t.cam_badge())
             marks += (marks.empty() ? "" : " ") + std::string(video_badge_text(VideoBadge::cam));
         CHECK(t.kind == c.kind && marks == c.marks && t.shows_video() == c.inline_video && t.shows_share() == c.share_tile);
+        CHECK(t.opens_camera() == c.inline_video); // L1: every inline camera, never a share alone
+        g::Tile bare = t;
+        bare.has_frame = false;
+        CHECK(bare.opens_camera() == c.inline_video && !bare.shows_video()); // no frame yet: L1 all the same
+        bare.ringing = true;
+        CHECK(!bare.opens_camera());
         const std::vector<g::Want> plan = g::plan(g::layout(1, {0, 0, 1776, 560}), {t}, -1);
         CHECK(plan.size() == (c.inline_video ? 1u : 0u)); // no frame is ever fetched for a share's tile
         std::printf("%-34s  %-13s  %-11s  %s\n", c.what,
