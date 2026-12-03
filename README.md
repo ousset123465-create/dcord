@@ -37,21 +37,87 @@ in-game overlay. No PC and no capture card are needed.
 
 ## What this fork adds
 
-- **Firmware 13.60 support** for the overlay and for Go Live through the console's own video encoder.
-- **Overlay party panel**: switch voice channel and server from inside a game, and see who is in a call, who is live
-  and who has a camera on.
-- **Per-person audio** in the app's call screen: volume from 0 to 200 % or mute, for your console only.
-- **Watching in the app**: other people's cameras and Go Live, with an Auto / 720p / 1080p choice that adapts to how
-  well the console keeps up. One person's camera can fill the screen.
-- **Go Live** with `keep_pad` (made to leave the controller on the console) and broadcast diagnostics.
-- **Presence**: your Discord status can show the game you are playing (from upstream, kept in this fork).
-- **Microphone test** and plain audio-device rows with a Refresh button.
-- **DAVE recovery**: when Discord's end-to-end encryption group is lost in a call, the client asks to be added again
-  instead of staying silent until you rejoin.
-- Voice messages, pictures and videos in chat, moderation actions, friend requests, server folders, more scripts
-  (Arabic, Hebrew, Indic, Chinese, Japanese, Korean).
-- The upstream in-app updater is **off** on purpose, because it would replace this build
-  ([why](docs/CUSTOM-BUILD.md)).
+Compared with upstream dcord. Each line carries a status:
+
+- **[verified on console]**: the logs of an *earlier* build of this fork, on the FW 13.60 console, show it working. How far
+  that goes is in [the table below](#what-is-verified-and-what-is-not).
+- **[unverified]**: the code is in this build, most of it with tests that run on a PC. No console record of it working.
+- **[experimental]**: in this build, but incomplete, risky or known to fail.
+
+### Overlay (the panel over your game)
+
+- **Firmware 13.60 support**: the overlay loads into the 13.60 system UI. Upstream's targets 13.00. [verified on console]
+- **Voice panel**: a Voice tab with voice channels, servers and friends who are in a call. [unverified]
+- **Switch voice channel without leaving the game**: pick a channel, Cross joins it. Two switches are on record. [verified on console]
+- **Switch server without leaving the game**: the same tab lists your servers. [unverified]
+- **Controller focus on 13.60**: the open panel takes the controller, checks that a button press really reaches it, and tries a
+  second route if not. Both routes are on record. Based on Booskazed's technique. [verified on console]
+- **LIVE and CAM marks**: people in your call who stream or have a camera on are marked, with a "Watch in app" hint. Video is
+  watched in the app, not in the overlay. [unverified]
+- **Discord volume**: one level for the call's voices, separate from the game's sound. [unverified]
+- **Input and Output lists**: choose the call's microphone and output (console, controller, USB or Bluetooth headset) from the
+  panel. [unverified]
+- **Video feeds switch**: turn received video off, to thumbnails or to full from the panel. [unverified]
+- **Mute shortcut**: hold Options + Square with the panel closed (other combinations can be chosen). [unverified]
+- The talking indicator, the call controls and chat in the panel come from upstream.
+
+### In-app client
+
+- **Server rail, channel list and content on one page** (the Hub), with servers in your own order and folders. [unverified]
+- **Rail badges**: which servers have people in voice, and who they are. [unverified]
+- **Call timer** in the call and on the channel you are in. [unverified]
+- **Person card in a call**: mute for me, volume from 0 to 200 % (only you hear the change), add friend, send message. [unverified]
+- **Moderator actions** (server mute, deafen, move, kick), only where your account has the permission. [unverified]
+- **Profile card**, and your own display name, status and custom status in Settings. [unverified]
+- **Friend requests and offline friends** as sections that fold on Home. [unverified]
+- **Pictures inline in chat**; the touchpad opens them full screen. [unverified]
+- **Videos posted in chat** play in the app. One 8-second clip is on record. [verified on console]
+- **Voice messages**: hold L2 in a chat to record, and play the ones you get. [unverified]
+- **Date rows** between the days of a chat. [unverified]
+- **More scripts**: Arabic, Hebrew, Thai, Indic, Chinese, Japanese and Korean fonts. [unverified]
+- **Startup**: the large fonts are read on first use, and the wait for the background core is capped at 4 s instead of 15 s. Not
+  measured on a console. [unverified]
+- **Update guard**: the upstream updater is off, so it cannot replace this build ([why](docs/CUSTOM-BUILD.md)). The core's log
+  says so at start. [verified on console]
+
+### Video (receive only: cameras and other people's Go Live)
+
+- **Cameras in a call**: received, decrypted and decoded; people shown as a grid of tiles. Decoding at 256x144 is on
+  record. [verified on console]
+- **Watch someone's Go Live**, with sound. Decoding at 1280x704 is on record. [verified on console]
+- **Quality Auto / 720p / 1080p** (R1). Auto steps up and down with how well the console keeps up. 720p decoding is on
+  record, 1080p is not. [unverified]
+- **Full-screen camera**: L1 on a person with a camera on. [unverified]
+- **Vertical video stays upright**: the picture is turned the way its sender says. [unverified]
+- **Camera and screen share told apart**, with CAM, LIVE and SCREEN marks. [unverified]
+- **Video off switch**: Settings, Voice, Video feeds: Off, Thumbnails only (default) or Full. [unverified]
+- **Video stops when the app is not in front**; the call's sound stays on. [verified on console]
+- Decoding is **software** (FFmpeg in the core), not the console's hardware decoder. Its load next to a game was not measured.
+
+### Voice
+
+- **Recovery from a lost encryption (DAVE) group**: the client asks to be added again without leaving the call. The fault is on
+  record, the recovery is not. A fix for its cause in mlspp is included. [unverified]
+- **Media watchdog**: if sound and video stop while the call looks connected, it reconnects in place. [unverified]
+- **Call sound pacing** (new in ovl26): puts packets in order, fills lost ones, follows the headset's clock and keeps its queue
+  from running dry. [unverified]
+- **Separate Output and Input** for the call. A USB headset for both is on record. [verified on console]
+- **Controller output**: headphones or speaker of the controller. [experimental]
+- **Microphone test** with a live level bar. Nothing is recorded or sent. [unverified]
+- **Audio-device rows that say what they do**: the PS5 Settings own the console's output, and a headset that the PS5 holds is
+  shown as such. With a Refresh button. [unverified]
+- **Presence**: Discord shows the game you are playing, or "PS5" while Dcord is in front. Mostly upstream's. [unverified]
+
+### Go Live (sharing your own game)
+
+- **Go Live on 13.60** through the console's own encoder, based on Booskazed's work. About 18 minutes at 720p30 are on record; the
+  next session failed after 10 s. Expect failures. [verified on console] for 720p30, [experimental] overall
+- **`keep_pad`**: made to leave the controller on the console during Go Live. [unverified]
+- **Keyframe requests kept until served** (new in ovl26), meant to end frozen pictures for viewers. [unverified]
+- **Diagnostics** in `/data/dcord/logs/`. [verified on console]
+- **HEVC/HDR switches** exist in the core but Discord does not accept HEVC. [experimental]
+
+Tested only on FW 13.60 (CFI-1215A). Everything not marked verified is untested and may not work on other firmware.
 
 ## What is verified and what is not
 
@@ -72,7 +138,7 @@ was released.** The "Seen on a console" column is what the logs of *earlier* bui
 | Watching someone's Go Live | 668 pictures decoded, 1280x704, 0 decode errors (ovl22) | Decoding at 1080p; how it looks; the load on the console |
 | Playing a video posted in chat | Yes, one 8-second clip (ovl21) | Long clips |
 | Go Live of your own game | The encoder ran about 18 minutes at 720p30 and stopped cleanly. **The next session failed after 10 s** (`sceAvcap2ReadVideo`) | 1080p and 60 fps; the viewer-freeze fix in ovl26; that the controller stays connected |
-| In-game overlay | It loads into the 13.60 system UI and runs (ovl21) | Channel and server switching |
+| In-game overlay | It loads into the 13.60 system UI (ovl21). The panel gets the controller (log of 2026-12-02). Two voice channel switches from the panel ended in `join ok` (log of 2026-12-01) | Server switching and the rest of the panel |
 | DAVE recovery | The fault was seen on ovl22. The fixes pass host tests | That they work in real calls |
 | Per-person volume, presence, microphone test, voice messages, moderation | No record | Host tests only, at most |
 | Any firmware other than 13.60, any model other than CFI-1215A | No | **Not tested at all** |

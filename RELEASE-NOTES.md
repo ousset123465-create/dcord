@@ -37,6 +37,27 @@ Full steps: `INSTALL.md`. With an AI assistant: `AI-SETUP.md`.
   keyframe request is kept until it is served (frozen Go Live).
 - Friend requests, profile settings, moderation actions, faster Hub.
 
+## Features this fork adds (condensed)
+
+V = seen working in the logs of an *earlier* build on the FW 13.60 console. U = unverified. E = experimental. The full list is in the
+[README](https://github.com/ousset123465-create/dcord#what-this-fork-adds).
+
+- **Overlay:** 13.60 support (V), switching voice channel in a game (V), controller focus with a checked fallback (V), switching server
+  (U), voice panel with friends in calls (U), LIVE/CAM marks with "Watch in app" (U), Discord volume apart from the game (U),
+  Input/Output lists (U), Video feeds switch (U), mute shortcut (U).
+- **App:** Hub with servers in your order and folders, rail badges, call timer (U); person card with mute, 0 to 200 % volume and add
+  friend (U); moderator actions (U); profile card and settings (U); friend requests as a section (U); inline pictures and full-screen
+  view (U); chat videos (V, one clip); voice messages (U); date rows (U); more scripts (U); startup changes (U); update guard (V).
+- **Video, receive only:** cameras (V at 256x144), other people's Go Live (V at 1280x704), Auto/720p/1080p (U), full-screen camera (U),
+  upright vertical video (U), camera and share told apart (U), Video feeds Off (U), video stops when the app is not in front (V).
+  Decoding is software, not the console's decoder.
+- **Voice:** DAVE recovery (U), media watchdog (U), call sound pacing, new in ovl26 (U), separate Output and Input with a USB headset
+  (V), controller output (E), microphone test (U), plain device rows and Refresh (U), presence (U).
+- **Go Live:** 720p30 on 13.60 (V once, E overall), `keep_pad` (U), keyframe requests kept, new in ovl26 (U), diagnostics (V),
+  HEVC/HDR (E, not accepted by Discord).
+
+Tested only on FW 13.60 (CFI-1215A). Everything not marked verified is untested and may not work on other firmware.
+
 ## Verified on the console
 
 **ovl26 itself:** installed on the FW 13.60 console and read back, 257 files, 0 mismatches. **It was not launched before
@@ -55,6 +76,8 @@ this release**, so nothing about its behaviour is verified.
 | One 8-second chat video played, 0 decode errors | ovl21 |
 | Go Live encoder: about 18 minutes at 720p30, longest gap between frames 168 ms, clean stop | ovl21 or ovl22 (the capture helper has the same hash in ovl26) |
 | Overlay loaded into the system UI | ovl21 |
+| Two voice channel switches from the overlay, both `join ok` | overlay.log of 2026-12-01 |
+| Overlay panel getting the controller, once by the first route and once by the fallback | overlay.log of 2026-12-02 |
 
 ## Unverified
 
@@ -62,7 +85,7 @@ this release**, so nothing about its behaviour is verified.
   and seen on the console is not proven.
 - DAVE recovery (ovl23) and the mlspp fix (ovl24) in real calls.
 - Full-screen camera, microphone test, Refresh, device rows, voice messages, moderation, presence, per-person volume.
-- Overlay channel and server switching.
+- Overlay server switching and the rest of the panel's lists.
 - `keep_pad`: that the controller stays connected during Go Live.
 - Go Live at 1080p or 60 fps. Decoding watched streams at 1080p, and its load on the console.
 - Bluetooth headsets, the AirPods microphone, other USB headsets.

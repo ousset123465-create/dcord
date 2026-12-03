@@ -34,7 +34,7 @@ has a camera on.
 ### Can I use voice while I play a game?
 
 Yes. Pick an output in the call's **Audio** (Automatic is the default). The in-game overlay lets you mute, see who is
-talking and switch channel or server; the switching is **unverified on hardware**. Each person's volume is set in the
+talking and switch channel or server; two channel switches are in a console log, server switching is **unverified on hardware**. Each person's volume is set in the
 app's call screen, not in the overlay.
 
 ### Which payloads do I need? Do I need ps5debug?

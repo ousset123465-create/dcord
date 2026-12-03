@@ -122,9 +122,9 @@ Decision points:
   release. Say so.
 - Seen in console logs of earlier builds (ovl21 to ovl24) on 13.60: the Discord connection, hearing encrypted voice calls,
   sending from a USB headset's microphone, decoding cameras (256x144) and a watched Go Live (1280x704), the Go Live
-  encoder for about 18 minutes at 720p30, the overlay loading.
+  encoder for about 18 minutes at 720p30, the overlay loading, taking the controller and switching voice channel.
 - **Unverified on hardware:** the ovl26 fixes (crackling, frozen streams), DAVE recovery in real calls, overlay
-  channel/server switching, per-person volume (in the app's call screen), presence, microphone test, 1080p, 60 fps,
+  server switching, per-person volume (in the app's call screen), presence, microphone test, 1080p, 60 fps,
   Bluetooth headsets, `keep_pad` keeping the controller connected.
 - **Known problem:** Go Live can end after about 10 s (`sceAvcap2ReadVideo`, seen once). Restart the console, reload the
   payloads, use 720p at 30 fps.
