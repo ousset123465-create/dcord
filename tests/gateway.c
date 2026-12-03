@@ -101,11 +101,26 @@ static char sent_session[128];
 static double sent_seq = -2;
 static const char *script;
 
+static int open_fails, opens;
+static int64_t open_at[16];
 int ws_open(ws_conn *ws, const char *url)
 {
     (void)url;
     memset(ws, 0, sizeof *ws);
-    return 0;
+    mbedtls_net_init(&ws->tls.net); // as ws.c: tls_close after a failure is harmless
+    mbedtls_ssl_init(&ws->tls.ssl);
+    if (opens < 16)
+        open_at[opens] = now_ms();
+    opens++;
+    return open_fails ? -1 : 0;
+}
+
+// Another console user comes on screen while the network is down (main.c's watch_user).
+static void *switch_later(void *ms)
+{
+    usleep((useconds_t)(intptr_t)ms * 1000);
+    gateway_switch(1);
+    return NULL;
 }
 
 static int sent_self_mute, member_reqs, member_ids;
@@ -338,6 +353,34 @@ static int64_t elapsed_since(int64_t t)
 
 int main(void)
 {
+    // No network: every connect fails. The waits double from 1 s (1, 2, 4 ... at most 15), the
+    // thread never spins, and a switch ends the loop at once (deliverables-28, task B).
+    {
+        int w = 1, seen[8];
+        for (int k = 0; k < 8; k++)
+            seen[k] = w = gateway_next_wait(w);
+        assert(seen[0] == 2 && seen[1] == 4 && seen[2] == 8 && seen[3] == 15 && seen[7] == 15);
+        assert(gateway_stall_ms(100000, 100000 - GATEWAY_STALL_MS - 1, 1) && !gateway_stall_ms(100000, 100000 - GATEWAY_STALL_MS, 1));
+        assert(!gateway_stall_ms(10000000, 1, 0) && !gateway_stall_ms(10000000, 0, 1)); // not running, never started
+        open_fails = 1;
+        opens = 0;
+        pthread_t t;
+        pthread_create(&t, NULL, switch_later, (void *)(intptr_t)3500);
+        const int64_t t0 = now_ms();
+        const int code = gateway_run("token");
+        const int64_t took = now_ms() - t0;
+        pthread_join(t, NULL);
+        printf("offline gateway: %d connects in %lld ms, gaps", opens, (long long)took);
+        for (int k = 1; k < opens && k < 16; k++)
+            printf(" %lld", (long long)(open_at[k] - open_at[k - 1]));
+        printf(" ms, returned %d\n", code);
+        assert(code == GATEWAY_SWITCH && opens == 3);
+        assert(open_at[1] - open_at[0] >= 900 && open_at[2] - open_at[1] >= 1900);
+        assert(took < 3500 + 1500 && !gw_running);
+        gateway_switch(0);
+        open_fails = 0;
+    }
+
     gateway g = {.token = "t", .seq = -1};
 
     // UMM is serialized as self_mute independently of the saved user mute.

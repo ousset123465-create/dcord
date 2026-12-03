@@ -488,6 +488,42 @@ int main(){
             update_hook(nullptr); // hidden stays hidden on the next update too
             assert(!capture.load()&&!holding.load()&&!oui::app::shown);
         }
+        // Ways out that do not depend on the app layer (deliverables-28, task B). Presses keep coming
+        // (last_input_ms fresh), so the idle watchdog alone would never fire.
+        {
+            // A fresh core feed and fresh presses: the hold stays.
+            b.set_capture(true);oui::app::shown=true;last_input_ms=now_ms();text_changed_ms=now_ms();
+            update_hook(nullptr);assert(holding.load()&&capture.load());
+            // Circle alone, held escape_hold_ms on one controller: closed and given back.
+            pad_buttons_next=bit_circle;pad_down_next=bit_circle;pad_hook(0);assert(!escape_requested.load());
+            circle_since[0]=now_ms()-escape_hold_ms;pad_down_next=0;pad_hook(0);assert(escape_requested.load());
+            last_input_ms=now_ms();update_hook(nullptr);
+            assert(!capture.load()&&!holding.load()&&!oui::app::shown&&!escape_requested.load());
+            assert(focus_now==0x60000001&&impose_now==0);
+            pad_buttons_next=0;pad_hook(0);assert(circle_since[0].load()==0&&!escape_fired[0].load());
+            // Circle held together with another button is not the escape.
+            b.set_capture(true);pad_buttons_next=bit_circle|0x80;pad_hook(0);
+            circle_since[0]=now_ms()-escape_hold_ms;pad_hook(0);assert(!escape_requested.load());
+            pad_buttons_next=0;pad_hook(0);
+            // The core stopped feeding text.bin: closed even while buttons are pressed.
+            last_input_ms=now_ms();text_changed_ms=now_ms()-core_stale_ms-1;update_hook(nullptr);
+            assert(!capture.load()&&!holding.load()&&!oui::app::shown&&focus_now==0x60000001&&impose_now==0);
+            // Worker thread: Update stalled while holding. Nothing before ui_stall_ms, then the plain
+            // system calls give the controller back and the UI thread finishes the release on resume.
+            b.set_capture(true);oui::app::shown=true;text_changed_ms=now_ms();assert(holding.load());
+            const std::uint64_t t0=1000000;
+            assert(!ui_stall_watchdog(t0)&&!ui_stall_watchdog(t0+ui_stall_ms-1)&&holding.load());
+            updates.fetch_add(1); // Update ran: the clock starts again
+            assert(!ui_stall_watchdog(t0+ui_stall_ms)&&holding.load());
+            assert(!ui_stall_watchdog(t0+2*ui_stall_ms-1)&&holding.load());
+            assert(ui_stall_watchdog(t0+2*ui_stall_ms));
+            assert(!holding.load()&&!capture.load()&&focus_now==0x60000001&&impose_now==0&&managed_release_due.load());
+            assert(!ui_stall_watchdog(t0+4*ui_stall_ms)); // nothing held: nothing to do
+            update_hook(nullptr); // the UI thread is back: Mono half, panel closed
+            assert(!managed_release_due.load()&&!capture.load()&&!holding.load()&&!oui::app::shown);
+            // Not holding: the watchdog never acts, however long Update is away.
+            assert(!ui_stall_watchdog(t0+10*ui_stall_ms)&&!ui_stall_watchdog(t0+20*ui_stall_ms));
+        }
         // Repeatable combo members also stay reserved until release.
         enabled=false;engine_set_open(nullptr,1,0x80|0x10);b.set_capture(true);
         pad_buttons_next=0;pad_down_next=0;pad_hook(0);

@@ -227,7 +227,7 @@ test: $(HOST_BUILD)/png-decode-test $(HOST_BUILD)/sdp-server-test $(HOST_BUILD)/
 		$(HOST_BUILD)/video-orient-test $(HOST_BUILD)/stream-watch-test $(HOST_BUILD)/chat-video-dates-test $(HOST_BUILD)/hub-perf-test \
 		$(HOST_BUILD)/pcm-clients-test $(HOST_BUILD)/pcm-engine-test $(HOST_BUILD)/controller-prefs-test $(HOST_BUILD)/audio-route-test \
 		$(HOST_BUILD)/usb-owner-test $(HOST_BUILD)/headset-volume-test $(HOST_BUILD)/overlay-lists-test $(HOST_BUILD)/mic-agc-test $(HOST_BUILD)/bt-profile-test $(HOST_BUILD)/resample-test $(HOST_BUILD)/usb-headset-test $(HOST_BUILD)/call-mix-test $(HOST_BUILD)/uac-desc-test \
-		$(HOST_BUILD)/ds5-usb-test $(HOST_BUILD)/web-test $(HOST_BUILD)/gateway-test $(HOST_BUILD)/core-data-test $(HOST_BUILD)/update-test $(HOST_DAVE_TEST) $(HOST_VDEC_TEST) \
+		$(HOST_BUILD)/ds5-usb-test $(HOST_BUILD)/web-test $(HOST_BUILD)/gateway-test $(HOST_BUILD)/net-timeout-test $(HOST_BUILD)/core-data-test $(HOST_BUILD)/update-test $(HOST_DAVE_TEST) $(HOST_VDEC_TEST) \
 		$(HOST_BUILD)/golive-opus-test $(HOST_BUILD)/voice-note-test $(HOST_BUILD)/game-audio-test $(HOST_BUILD)/game-audio-tsan-test $(HOST_BUILD)/capture-test $(HOST_BUILD)/capture-io-test capture-test controller-audio-test
 	./$(HOST_BUILD)/png-decode-test
 	./$(HOST_BUILD)/sdp-server-test
@@ -256,6 +256,7 @@ test: $(HOST_BUILD)/png-decode-test $(HOST_BUILD)/sdp-server-test $(HOST_BUILD)/
 	./$(HOST_BUILD)/ds5-usb-test
 	./$(HOST_BUILD)/web-test
 	./$(HOST_BUILD)/gateway-test
+	./$(HOST_BUILD)/net-timeout-test
 	./$(HOST_BUILD)/core-data-test
 	./$(HOST_BUILD)/update-test
 	./$(HOST_BUILD)/browser-storage-test
@@ -576,6 +577,14 @@ $(HOST_BUILD)/gateway-test: $(HOST_BUILD)/tests/gateway.o \
 	@echo "  LD    $@"
 	@$(HOST_CC) -o $@ $^ $(HOST_DAVE_LINK) -lm $(HOST_LDFLAGS)
 $(HOST_BUILD)/tests/gateway.o: src/gateway.c | build/build_config.h
+# tls.c's deadlines over loopback sockets: total connect time, a silent and a closing peer
+# (tests/net_timeout.c includes tls.c for its statics).
+$(HOST_BUILD)/net-timeout-test: $(HOST_BUILD)/tests/net_timeout.o \
+		$(filter-out $(HOST_BUILD)/src/main.o $(HOST_BUILD)/src/tls.o,$(HOST_OBJ))
+	@mkdir -p $(@D)
+	@echo "  LD    $@"
+	@$(HOST_CC) -o $@ $^ $(HOST_DAVE_LINK) -lm -lpthread $(HOST_LDFLAGS)
+$(HOST_BUILD)/tests/net_timeout.o: src/tls.c | build/build_config.h
 # Core data for the app's navigation and call actions (tests/core_data.c): per-user playback
 # (user_audio.c), the server folders decoded from user_settings_proto (guild_folders.c), and
 # chat.c's relationships, presence activities and folder events, against the host core's objects.

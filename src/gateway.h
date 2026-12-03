@@ -28,6 +28,17 @@ static inline int gateway_next_wait(int last)
     return last * 2 < 15 ? last * 2 : 15;
 }
 
+// The gateway thread's watchdog (gateway_watchdog_start): no progress for this long while
+// gateway_run runs is logged as a stall. Longer than the longest bounded step (a reconnect:
+// DNS, 20 s of TCP, 15 s per TLS read; a 15 s backoff wait updates it every 200 ms).
+#define GATEWAY_STALL_MS 60000
+static inline long long gateway_stall_ms(long long now, long long beat, int running)
+{
+    return running && beat > 0 && now - beat > GATEWAY_STALL_MS ? now - beat : 0;
+}
+// Logs (does nothing else) when the gateway thread stops moving, and when it moves again.
+void gateway_watchdog_start(void);
+
 // Ask for live events of a guild (op 37), as the web client does when one is opened.
 // Callable from any thread; the gateway thread sends it within about a second.
 int gateway_subscribe(const char *guild_id);

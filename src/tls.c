@@ -11,6 +11,7 @@
 #include <string.h>
 #include <sys/socket.h>
 #include <sys/time.h>
+#include <time.h>
 #include <unistd.h>
 
 #include <pthread.h>
@@ -80,6 +81,24 @@ int tls_random(void *unused, unsigned char *out, size_t len)
 // mid-record) costs at most these, and the thread gets an error back.
 #define CONNECT_MS 10000
 #define IO_SECONDS 15
+// All addresses of one host together: a network that drops every packet (Wi-Fi up, internet down)
+// times out on each of up to 10 addresses, 100 s for one reconnect attempt without this.
+#define CONNECT_TOTAL_MS 20000
+static int connect_ms = CONNECT_MS, connect_total_ms = CONNECT_TOTAL_MS, io_ms = IO_SECONDS * 1000;
+
+void tls_set_timeouts(int per_address_ms, int total_ms, int read_write_ms)
+{
+    connect_ms = per_address_ms;
+    connect_total_ms = total_ms;
+    io_ms = read_write_ms;
+}
+
+static int64_t tls_mono_ms(void)
+{
+    struct timespec t;
+    clock_gettime(CLOCK_MONOTONIC, &t);
+    return (int64_t)t.tv_sec * 1000 + t.tv_nsec / 1000000;
+}
 
 #ifdef __PROSPERO__
 int sceNetPoolCreate(const char *name, int size, int flags);
@@ -134,7 +153,7 @@ static int is_dead(const struct sockaddr *sa)
 }
 
 // One address with a deadline: the socket, or -1 (logged).
-static int connect_one(const char *host, const struct sockaddr *sa, socklen_t len, int i, int n)
+static int connect_one(const char *host, const struct sockaddr *sa, socklen_t len, int i, int n, int wait_ms)
 {
     int fd = socket(sa->sa_family, SOCK_STREAM, IPPROTO_TCP);
     if (fd < 0)
@@ -145,7 +164,7 @@ static int connect_one(const char *host, const struct sockaddr *sa, socklen_t le
     if (!ok && err == EINPROGRESS) {
         struct pollfd p = {.fd = fd, .events = POLLOUT};
         socklen_t err_len = sizeof err;
-        waited = poll(&p, 1, CONNECT_MS);
+        waited = poll(&p, 1, wait_ms);
         if (waited != 1 || getsockopt(fd, SOL_SOCKET, SO_ERROR, &err, &err_len) != 0)
             err = waited == 0 ? ETIMEDOUT : errno;
         ok = err == 0;
@@ -156,21 +175,49 @@ static int connect_one(const char *host, const struct sockaddr *sa, socklen_t le
                                                    : (const void *)&((const struct sockaddr_in *)sa)->sin_addr;
         inet_ntop(sa->sa_family, at, ip, sizeof ip);
         LOG("tls: connect to %s (%s, %d of %d) failed: %s", host, ip, i + 1, n, strerror(err));
-        if (err == ETIMEDOUT && sa->sa_family == AF_INET)
+        if (err == ETIMEDOUT && wait_ms >= connect_ms && sa->sa_family == AF_INET) // a full wait, not a cut one
             dead[dead_next++ % 4] = ((const struct sockaddr_in *)sa)->sin_addr.s_addr;
         close(fd);
         return -1;
     }
     fcntl(fd, F_SETFL, flags); // blocking again: mbedTLS's recv then reports a timeout as an error
-    struct timeval tv = {.tv_sec = IO_SECONDS};
+    struct timeval tv = {.tv_sec = io_ms / 1000, .tv_usec = (io_ms % 1000) * 1000};
     setsockopt(fd, SOL_SOCKET, SO_RCVTIMEO, &tv, sizeof tv);
     setsockopt(fd, SOL_SOCKET, SO_SNDTIMEO, &tv, sizeof tv);
     return fd;
 }
 
+// The addresses in turn, the ones that timed out lately last, each with its own deadline and
+// all of them within connect_total_ms. 0 or an mbedTLS net error.
+static int connect_list(mbedtls_net_context *net, const char *host, const struct sockaddr_storage *addrs,
+                        const socklen_t *lens, int n)
+{
+    const int64_t began = tls_mono_ms();
+    int tried = 0;
+    for (int pass = 0; pass < 2; pass++) // the live ones, then the dead ones
+        for (int i = 0; i < n; i++) {
+            if (is_dead((const struct sockaddr *)&addrs[i]) != pass)
+                continue;
+            const int64_t left = connect_total_ms - (tls_mono_ms() - began);
+            if (left <= 0) {
+                LOG("tls: connect to %s gave up after %lld ms, %d of %d addresses tried", host,
+                    (long long)(tls_mono_ms() - began), tried, n);
+                return MBEDTLS_ERR_NET_CONNECT_FAILED;
+            }
+            tried++;
+            int fd = connect_one(host, (const struct sockaddr *)&addrs[i], lens[i], i, n,
+                                 left < connect_ms ? (int)left : connect_ms);
+            if (fd >= 0) {
+                net->fd = fd;
+                return 0;
+            }
+        }
+    return MBEDTLS_ERR_NET_CONNECT_FAILED;
+}
+
 // TCP connect with a deadline (mbedtls_net_connect blocks for the system's minute or more)
-// to each address in turn, the ones that timed out lately last; then blocking I/O with
-// send and receive timeouts. 0 or an mbedTLS net error.
+// to each address in turn (connect_list); then blocking I/O with send and receive timeouts.
+// 0 or an mbedTLS net error.
 static int connect_timed(mbedtls_net_context *net, const char *host, const char *port)
 {
     struct sockaddr_storage addrs[10];
@@ -196,17 +243,7 @@ static int connect_timed(mbedtls_net_context *net, const char *host, const char 
         }
         freeaddrinfo(list);
     }
-    for (int pass = 0; pass < 2; pass++) // the live ones, then the dead ones
-        for (int i = 0; i < n; i++) {
-            if (is_dead((struct sockaddr *)&addrs[i]) != pass)
-                continue;
-            int fd = connect_one(host, (struct sockaddr *)&addrs[i], lens[i], i, n);
-            if (fd >= 0) {
-                net->fd = fd;
-                return 0;
-            }
-        }
-    return MBEDTLS_ERR_NET_CONNECT_FAILED;
+    return connect_list(net, host, addrs, lens, n);
 }
 
 int tls_connect(tls_conn *c, const char *host, const char *port)

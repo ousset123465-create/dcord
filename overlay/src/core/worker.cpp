@@ -101,6 +101,20 @@ std::atomic<std::uint64_t> last_input_ms{0};
 #ifndef OVERLAY_APP_LAB
 constexpr std::uint64_t hold_idle_ms=30000;  // no button reaches us this long: give it back
 #endif
+// Ways out of a hold that do not depend on the app layer (discord_app.inc) behaving. While the panel
+// holds, ShellUI's own menus get a quiet pad and may have their input events suspended, so a panel
+// that stops answering would otherwise keep the PS5's menus deaf for as long as buttons are pressed
+// (each press restarts hold_idle_ms). deliverables-28/BUILD-LOG.md, task B.
+constexpr std::uint64_t core_stale_ms=15000;  // text.bin unchanged this long (the core beats every 1 s)
+constexpr std::uint64_t escape_hold_ms=4000;  // Circle alone held this long always closes the panel
+constexpr std::uint64_t ui_stall_ms=10000;    // worker thread: Update not run this long while holding
+constexpr std::uint32_t bit_circle=0x40;
+std::atomic<std::uint64_t> text_changed_ms{0}; // refresh_text: when text.bin last changed
+std::atomic<std::uint64_t> circle_since[8]{};
+std::atomic<bool> escape_fired[8]{};
+std::atomic<bool> escape_requested{false};    // pad thread -> UI thread
+std::atomic<bool> managed_release_due{false}; // worker watchdog -> UI thread: the Mono half of a release
+unsigned resume_retries=0;                    // UI thread only
 // UI thread only. Pinned (1) handles like the reference: scene graph objects
 // and the captured Application instance survive GC moves.
 std::uint32_t app_handle=0,root_scene_handle=0,scene_handle=0,scene_root_handle=0;
@@ -575,6 +589,7 @@ void give_focus_managed(){
         invoke_logged("LayerManager.ForceUpdateControllerFocus",method_lm_force_controller,nullptr,nullptr);
         managed_focus_held=false;}
     note("RELEASE managed input_suspended=%d",int(input_suspended));
+    if(input_suspended)olog("FOCUS ResumeInputEvents failed: ShellUI's menus stay deaf until a retry works");
 }
 // ---- Route selection with verification (focus_route.hpp) --------------------------------------
 // The LayerManager / SuspendInputEvents technique above is Booskazed's (ps5-discord, community
@@ -631,6 +646,8 @@ void hold_game(){
         void* a=application_object();
         if(a)input_suspended=invoke_logged("Application.SuspendInputEvents",method_app_suspend_input,a,nullptr);}
     log_focus_state("hold");
+    resume_retries=0;escape_requested.store(false);
+    if(!text_changed_ms.load(std::memory_order_relaxed))text_changed_ms.store(now_ms(),std::memory_order_relaxed);
     game_app.store(app);last_input_ms.store(now_ms());holding.store(true);
 }
 // UI thread, every update while the panel holds: verification and fallback.
@@ -673,6 +690,40 @@ void release_game(const char* why,bool ui=true){
 constexpr std::uint64_t release_wait_ms=1500;
 std::atomic<bool> release_pending{false};
 std::atomic<std::uint64_t> release_pending_since{0};
+#ifndef OVERLAY_APP_LAB
+// UI thread, while holding: why the hold must end now, or nullptr. now is the existing clock read.
+const char* forced_release_reason(std::uint64_t now){
+    hook_diag::last_upd_ms.store(now,std::memory_order_relaxed);
+    if(escape_requested.exchange(false,std::memory_order_acq_rel))return "escape";
+    if(now-last_input_ms.load()>hold_idle_ms)return "idle";
+    const std::uint64_t fed=text_changed_ms.load(std::memory_order_relaxed);
+    if(fed&&now>fed&&now-fed>core_stale_ms)return "core-stale";
+    return nullptr;
+}
+#endif
+// Worker thread (run(), every 200 ms): ShellUI's Update has not run for ui_stall_ms while the panel
+// holds the controller. Gives back what plain system calls can (LncUtil focus to the game, the impose
+// flag), as teardown does; the LayerManager / input-event half is Mono and waits for the UI thread
+// (managed_release_due). On 13.60 the LncUtil call is known to change nothing, so this is a partial
+// remedy there. True when it released.
+std::uint64_t watch_updates=0,watch_since=0; // worker thread only
+bool ui_stall_watchdog(std::uint64_t now){
+    const std::uint64_t u=updates.load(std::memory_order_relaxed);
+    if(u!=watch_updates||!holding.load()){watch_updates=u;watch_since=now;return false;}
+    if(now-watch_since<ui_stall_ms)return false;
+    watch_since=now;
+    if(!holding.exchange(false))return false;
+    capture.store(false);release_pending.store(false);
+    const int app=game_app.load();
+    const int focus=app>0&&request.functions[SetControllerFocus]?fn<int(*)(int)>(SetControllerFocus)(app):-1;
+    const int impose=request.functions[SetImposeStatus]?fn<int(*)(int)>(SetImposeStatus)(0):-1;
+    managed_release_due.store(true,std::memory_order_release);
+    note("WATCHDOG release game=%x focus=%x impose=%x",app,focus,impose);
+    olog("WATCHDOG ShellUI Update did not run for %llu ms while the panel held the controller: gave it back "
+         "(lnc=%x impose=%x); the LayerManager/input-event half waits for the UI thread",
+         (unsigned long long)ui_stall_ms,unsigned(focus),unsigned(impose));
+    return true;
+}
 bool engine_set_capture(void*,bool on){
     hook_diag::Scope diagnostic(hook_diag::set_capture);
     clear_deferred_down();
@@ -841,6 +892,7 @@ void refresh_text(){
     char text[text_limit];
     if(load_feed<text_limit>("text.bin",text,sizeof text)&&std::strcmp(text,last_text)){
         std::snprintf(last_text,sizeof last_text,"%s",text);
+        text_changed_ms.store(now_ms(),std::memory_order_relaxed);
         oui::Builder b=ui_builder();
         {hook_diag::Scope callback(hook_diag::text_feed);
          hook_diag::stage(hook_diag::text_feed,2); // app state parse + widget updates
@@ -1007,14 +1059,23 @@ void update_hook(Object* instance){
     oui::Builder builder=ui_builder();
     bool forced_close=false;
 #ifndef OVERLAY_APP_LAB
-    if(holding.load()&&[&]{
-        const auto now=now_ms(); // reuse this existing clock read only
-        hook_diag::last_upd_ms.store(now,std::memory_order_relaxed);
-        return now-last_input_ms.load()>hold_idle_ms;
-    }()){
-        // Nothing reached us for a while: maybe ShellUI sees no pad without focus. Close.
+    if(managed_release_due.exchange(false,std::memory_order_acq_rel)){
+        // The worker's watchdog gave the controller back while this thread was stalled: finish the
+        // release (Mono half) and close the panel, which no longer has the pad.
         forced_close=true;
-        release_game("idle");
+        give_focus_managed();log_focus_state("watchdog");
+        builder.set_recording(false);builder.set_capture(false);
+        {hook_diag::Scope callback(hook_diag::gesture);oui::app::on_gesture(oui::Gesture::ForcedClose,builder);}}
+    else if(!holding.load()&&input_suspended&&resume_retries<30&&(tick%60)==0){
+        ++resume_retries; // a failed ResumeInputEvents must not leave ShellUI's menus deaf
+        give_focus_managed();
+        olog("FOCUS resume retry %u: input_suspended=%d",resume_retries,int(input_suspended));}
+    if(const char* why=holding.load()?forced_release_reason(now_ms()):nullptr){
+        // idle: nothing reached us for a while (maybe ShellUI sees no pad without focus); escape:
+        // Circle held alone; core-stale: the core stopped feeding us. Close, whatever the app layer does.
+        forced_close=true;
+        olog("FOCUS forced close (%s)",why);
+        release_game(why);
         builder.set_recording(false); // discard queued gestures/input before app callbacks
         builder.set_capture(false);
         {hook_diag::Scope callback(hook_diag::gesture);oui::app::on_gesture(oui::Gesture::ForcedClose,builder);}}
@@ -1107,6 +1168,13 @@ PadData pad_hook(int device){
          focus_edges.fetch_add(1,std::memory_order_relaxed);}
     const int d=pad_slot(device);
     held_by_pad[d].store(buttons,std::memory_order_relaxed);held_at[d].store(now_ms(),std::memory_order_relaxed);
+    // The escape: Circle alone, held escape_hold_ms on one controller, while the panel holds.
+    if(holding.load(std::memory_order_relaxed)&&buttons==bit_circle){
+        const std::uint64_t now=now_ms(),since=circle_since[d].load(std::memory_order_relaxed);
+        if(!since)circle_since[d].store(now?now:1,std::memory_order_relaxed);
+        else if(now-since>=escape_hold_ms&&!escape_fired[d].exchange(true))
+            escape_requested.store(true,std::memory_order_release);
+    }else{circle_since[d].store(0,std::memory_order_relaxed);escape_fired[d].store(false,std::memory_order_relaxed);}
     hook_diag::stage(hook_diag::pad,4); // opening gesture
     poll_open_gesture(buttons,now_ms(),device);
     (void)poll_mute_chord(buttons,now_ms(),device); // watch only: data goes back unchanged below
@@ -1375,6 +1443,7 @@ State run(){
                 const bool fresh=read_file(worker_dir,"keepalive.bin",k)&&k.signature==magic&&
                     k.token==request.token&&k.at_ms<=now+1000&&(k.at_ms>now||now-k.at_ms<keepalive_stale_ms);
                 if(!fresh&&now-began>2*keepalive_stale_ms){note("SERVICE keepalive stale; tearing down");break;}
+                if(draws(request.mode))(void)ui_stall_watchdog(now);
             } else if(now_ms()>=deadline)break;
             publish(State::Observing);usleep(200000);
         }

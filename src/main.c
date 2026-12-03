@@ -415,6 +415,7 @@ int main(void)
         sleep(1);
 #endif
     BOOT_STEP("console user known");
+    gateway_watchdog_start(); // logs a gateway thread that stops moving (no action)
     pthread_t watcher;
     if (pthread_create(&watcher, NULL, watch_user, NULL) == 0)
         pthread_detach(watcher);

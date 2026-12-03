@@ -66,6 +66,45 @@ static int64_t now_ms(void)
     return (int64_t)t.tv_sec * 1000 + t.tv_nsec / 1000000;
 }
 
+// Where the gateway thread is, for the watchdog's log line (gateway_watchdog_start).
+static const char *_Atomic gw_stage = "start";
+static _Atomic int64_t gw_beat;
+static _Atomic int gw_running;
+static void gw_at(const char *stage)
+{
+    gw_stage = stage;
+    gw_beat = now_ms();
+}
+
+static void *gw_watch(void *unused)
+{
+    (void)unused;
+    long long reported = 0;
+    for (;;) {
+        sleep(5);
+        const long long beat = gw_beat, stall = gateway_stall_ms(now_ms(), beat, gw_running);
+        if (stall && !reported) {
+            reported = beat;
+            LOG("watchdog: the gateway thread has not moved for %lld s (at %s)", stall / 1000, gw_stage);
+        } else if (reported && beat != reported) {
+            LOG("watchdog: the gateway thread moved again after %lld s (at %s)", (beat - reported) / 1000, gw_stage);
+            reported = 0;
+        }
+    }
+    return NULL;
+}
+
+void gateway_watchdog_start(void)
+{
+    pthread_t t;
+    pthread_attr_t attr;
+    pthread_attr_init(&attr);
+    pthread_attr_setdetachstate(&attr, PTHREAD_CREATE_DETACHED);
+    if (pthread_create(&t, &attr, gw_watch, NULL) != 0)
+        LOG("watchdog: could not start");
+    pthread_attr_destroy(&attr);
+}
+
 static int send_json(gateway *g, cJSON *msg)
 {
     char *s = cJSON_PrintUnformatted(msg);
@@ -278,11 +317,14 @@ static int run_connection(gateway *g)
     char url[320];
     snprintf(url, sizeof url, "%s%s", g->resume_url[0] ? g->resume_url : GATEWAY_URL, GATEWAY_QUERY);
     status_state("connecting");
+    gw_at("connect");
     if (ws_open(&g->ws, url) != 0) {
+        LOG("gateway: could not connect (name lookup, TCP or TLS: the tls lines above say which)");
         tls_close(&g->ws.tls);
         return -1;
     }
     if (zstream_init(&g->z) != 0) {
+        LOG("gateway: no memory for the zlib stream");
         ws_close(&g->ws, 1000);
         return -1;
     }
@@ -291,7 +333,9 @@ static int run_connection(gateway *g)
     int64_t started = now_ms();
 
     int result = 0;
+    const char *why = NULL; // a result of -1: what failed, logged below
     for (;;) {
+        gw_at("loop");
         if (switching) {
             result = GATEWAY_SWITCH;
             break;
@@ -307,22 +351,29 @@ static int run_connection(gateway *g)
                 LOG("gateway: heartbeat not acked, reconnecting");
                 break;
             }
+            gw_at("heartbeat send");
             if (send_heartbeat(g) != 0) {
+                why = "heartbeat send failed";
                 result = -1;
                 break;
             }
             g->next_heartbeat += g->heartbeat_ms;
             continue;
         }
+        gw_at("voice tick");
         voice_tick();
+        gw_at("send");
         if (send_pending(g) != 0) {
+            why = "send failed";
             result = -1;
             break;
         }
+        gw_at("receive");
         int r = ws_recv(&g->ws, timeout);
         if (r == 0) {
             if (!g->next_heartbeat && now_ms() - started >= 30000) {
                 LOG("gateway: no HELLO");
+                why = "no HELLO in 30 s";
                 result = -1;
                 break;
             }
@@ -333,6 +384,7 @@ static int run_connection(gateway *g)
             break;
         }
         if (r < 0) {
+            why = "receive failed (connection lost, or no data within the read timeout)";
             result = -1;
             break;
         }
@@ -341,6 +393,7 @@ static int run_connection(gateway *g)
             int z = zstream_feed(&g->z, g->ws.msg, g->ws.msg_len);
             if (z < 0) {
                 LOG("gateway: inflate failed");
+                why = "inflate failed";
                 result = -1;
                 break;
             }
@@ -351,6 +404,9 @@ static int run_connection(gateway *g)
         if (on_message(g, json) != 0 || g->reconnect)
             break;
     }
+    if (why)
+        LOG("gateway: connection lost: %s", why);
+    gw_at("close");
     zstream_free(&g->z);
     // 4000 keeps the session resumable; 1000 ends it (another user's account is next).
     ws_close(&g->ws, result == GATEWAY_SWITCH ? 1000 : 4000);
@@ -466,13 +522,17 @@ int gateway_run(const char *token)
 {
     gateway g = {.token = token, .seq = -1};
     int backoff = 1, attempt = 0;
+    gw_running = 1;
     for (;;) {
         int code = run_connection(&g);
-        if (code == GATEWAY_SWITCH)
+        if (code == GATEWAY_SWITCH) {
+            gw_running = 0;
             return code;
+        }
         const int action = gateway_close_action(code);
         if (action == GATEWAY_STOP) {
             LOG("gateway: fatal close %d, stopping", code);
+            gw_running = 0;
             return code;
         }
         if (action == GATEWAY_FRESH)
@@ -482,16 +542,23 @@ int gateway_run(const char *token)
         if (g.ready)
             backoff = 1, attempt = 0;
         else if (!g.heartbeat_ms && backoff >= 2) // no HELLO a second time in a row: say why in the app
+        {
+            gw_at("name lookup");
             note_unreachable();
+        }
         g.heartbeat_ms = 0;
         g.ready = 0;
         LOG("gateway: connection ended (%d), retry in %d s", code, backoff);
         status_attempt(++attempt);
         retry_now = 0;
-        for (int i = 0; i < backoff * 5 && !switching && !retry_now; i++) // another user, or Retry now: go now
+        for (int i = 0; i < backoff * 5 && !switching && !retry_now; i++) { // another user, or Retry now: go now
+            gw_at("backoff");
             usleep(200000);
-        if (switching)
+        }
+        if (switching) {
+            gw_running = 0;
             return GATEWAY_SWITCH;
+        }
         backoff = gateway_next_wait(backoff);
     }
 }
