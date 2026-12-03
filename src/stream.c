@@ -20,6 +20,7 @@
 #include <errno.h>
 #include <netinet/in.h>
 #include <pthread.h>
+#include <stdatomic.h>
 #include <stdint.h>
 #include <stdio.h>
 #include <stdlib.h>
@@ -85,6 +86,9 @@ typedef struct {
     unsigned sent_frames, sent_packets, sent_audio, dropped;
     uint64_t video_bytes; // encoded video since the last 5 s line (the encoder's real rate)
     voice_rtx_cache rtx;
+    _Atomic int key_wanted;             // a viewer or on_video needs a keyframe; stays until key_due asks for it
+    int64_t next_key, last_asked;       // key_due (serve's thread): the next periodic one, the last wanted one
+    unsigned gaps_seen, gap_longest_ms; // frames that came after a gap of GAP_MS or more, per 5 s
     int64_t rtx_window_ms;
     unsigned rtx_window_video, rtx_window_attempts;
     // Frame pacing diagnosis (capture_proto.h cap_gap_bucket): gaps between frames handed to
@@ -283,6 +287,9 @@ static void send_rtp(conn *c, int pt, uint32_t ssrc, uint16_t seq, uint32_t ts, 
 // PACE_BATCH packets at no more than PACE_BITS_PER_S, with mlock released between batches so
 // sound keeps flowing. ponytail: fixed cap, the knob to tune if Wi-Fi still drops bursts.
 #define KEY_EVERY_MS 3000 // a keyframe at least this often (and whenever a viewer asks)
+#define KEY_ASK_MS 500    // and at most this often when asked: each one is several times a normal frame
+#define GAP_MS 250        // no frame for this long: the picture stood still at the viewers (a game start's hitch is 170)
+#define RTCP_POLL_MS 20   // how often viewers' reports are read; at 200 a lost packet could come back too late to show
 #define PACE_BATCH 8
 // 80 Mbit/s (was 40): a 200 KB keyframe at 40 took 45-68 ms, over a 33 ms frame period, and
 // delayed the next frame (console 2026-11-10). At 80 it leaves in about 25 ms.
@@ -435,6 +442,8 @@ static void on_video(const uint8_t *au, size_t n, int keyframe)
     }
     conn *c = media;
     if (!c || !c->media_ok || !has_slice || (c->need_idr && !has_idr)) {
+        if (c && c->media_ok && has_slice)
+            c->key_wanted = 1; // held back for a keyframe: ask now, not at the next periodic one
         pthread_mutex_unlock(&mlock);
         return;
     }
@@ -475,6 +484,14 @@ static void on_video(const uint8_t *au, size_t n, int keyframe)
     int w = 0, h = 0, fps = 0;
     bc_profile(&w, &h, &fps);
     const int64_t period = fps > 0 ? 1000000 / fps : 33333, stamp_us = mono_us();
+    // Frames are back after a gap: the encoder may have dropped some, and a viewer may have given up on the old ones.
+    const int64_t gap_ms = c->last_in_us ? (arrived_us - c->last_in_us) / 1000 : 0;
+    if (gap_ms >= GAP_MS) {
+        c->gaps_seen++;
+        c->gap_longest_ms = gap_ms > c->gap_longest_ms ? (unsigned)gap_ms : c->gap_longest_ms;
+    }
+    if ((gap_ms >= GAP_MS && !has_idr) || !send_buf) // !send_buf: this frame is lost, the next ones build on it
+        c->key_wanted = 1;
     if (c->last_in_us)
         c->in_gaps[cap_gap_bucket(arrived_us - c->last_in_us, period)]++;
     c->last_in_us = arrived_us;
@@ -1108,13 +1125,34 @@ static int still_wanted(const conn *c)
     return w && voice_wanted();
 }
 
+// serve()'s thread. Asks for a keyframe when one is due: every KEY_EVERY_MS for late joiners, and when one is
+// wanted. A request less than KEY_ASK_MS after the last wanted one waits its turn: it used to be forgotten, and a viewer
+// who had lost the picture stayed frozen until they asked again or the periodic keyframe came. The same when the capture
+// refuses (200 ms after its last one, e.g. a PLI right after the periodic keyframe): the next turn asks again.
+static void key_due(conn *c, int64_t now, int asked)
+{
+    if (asked)
+        c->key_wanted = 1;
+    if (!c->media_ok || (now < c->next_key && !(c->key_wanted && now - c->last_asked >= KEY_ASK_MS)))
+        return;
+    const int wanted = atomic_exchange(&c->key_wanted, 0); // before asking: one wanted from here on is a new one
+    if (!bc_request_keyframe()) {
+        if (wanted)
+            c->key_wanted = 1;
+        return;
+    }
+    c->next_key = now + KEY_EVERY_MS;
+    if (wanted) // the periodic one does not hold back a viewer who asks right after it
+        c->last_asked = now;
+}
+
 // The websocket's life. Returns the close code, 0 when stopped, -1 dropped, -2 fatal.
 static int serve(conn *c)
 {
     if (identify(c) != 0)
         return -1;
     c->hb_acked = 1;
-    int64_t next_key = 0, next_log = mono_ms() + 5000, last_asked = 0;
+    int64_t next_log = mono_ms() + 5000;
     for (;;) {
         if (!still_wanted(c))
             return 0;
@@ -1133,14 +1171,9 @@ static int serve(conn *c)
             c->next_hb = now + c->hb_ms;
         }
         // A viewer who lost the picture asks (PLI/FIR); otherwise one every KEY_EVERY_MS for late
-        // joiners. Each keyframe is several times a normal frame, so not every second any more.
+        // joiners (key_due). Each keyframe is several times a normal frame, so not every second any more.
         const int asked = c->watch ? 0 : read_rtcp(c); // watch_rx reads a watched stream's socket
-        if (c->media_ok && (now >= next_key || (asked && now - last_asked >= 500))) {
-            bc_request_keyframe();
-            next_key = now + KEY_EVERY_MS;
-            if (asked)
-                last_asked = now;
-        }
+        key_due(c, now, asked);
         if (c->watch) {
             if (now >= next_log) {
                 vau_stream_info i;
@@ -1164,6 +1197,10 @@ static int serve(conn *c)
                     c->in_gaps[0], c->in_gaps[1], c->in_gaps[2], c->in_gaps[3], c->in_gaps[4], c->in_gaps[5],
                     c->ts_gaps[0], c->ts_gaps[1], c->ts_gaps[2], c->ts_gaps[3], c->ts_gaps[4], c->ts_gaps[5],
                     (long long)c->longest_send_us);
+            if (c->gaps_seen)
+                LOG("stream: the capture gave no frame for %d ms or more %u times in 5 s (longest %u ms)", GAP_MS,
+                    c->gaps_seen, c->gap_longest_ms);
+            c->gaps_seen = c->gap_longest_ms = 0;
             memset(c->in_gaps, 0, sizeof c->in_gaps);
             memset(c->ts_gaps, 0, sizeof c->ts_gaps);
             c->longest_send_us = 0;
@@ -1183,7 +1220,7 @@ static int serve(conn *c)
             c->rtx_sent = c->rtx_missed = 0;
             next_log = now + 5000;
         }
-        int m = ws_recv(&c->ws, 200);
+        int m = ws_recv(&c->ws, c->watch ? 200 : RTCP_POLL_MS); // each turn reads the viewers' reports too
         if (m == 0)
             continue;
         if (m == WS_CLOSE)

@@ -100,15 +100,17 @@ static int send_helper(const capture_params *p, uint64_t deadline)
 }
 #endif
 
-void capture_request_keyframe(void)
+int capture_request_keyframe(void)
 {
     pthread_mutex_lock(&lock);
     const uint64_t now = mono_ms();
-    if (conn_fd >= 0 && now - last_key_ms >= 200) { // viewers ask every second; a burst is one IDR
+    const int refused = conn_fd >= 0 && now - last_key_ms < 200; // without a helper: the next one starts with an IDR
+    if (conn_fd >= 0 && !refused) { // viewers ask every second; a burst is one IDR
         last_key_ms = now;
         key_pending = 1; // the session worker is the only socket writer
     }
     pthread_mutex_unlock(&lock);
+    return !refused;
 }
 
 int capture_actual_profile(int *w, int *h, int *fps)

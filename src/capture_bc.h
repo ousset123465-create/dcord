@@ -18,7 +18,7 @@ typedef struct {
 // helper goes. NULL when it ended as asked, else why (a user-facing sentence).
 const char *capture_run(const capture_params *p);
 // A viewer lost the picture; the encoder emits IDRs only when asked. Any thread, never blocks.
-void capture_request_keyframe(void);
+int capture_request_keyframe(void); // 0: refused, less than 200 ms after the last one
 // The profile the encoder reported; 0 until it did (then the requested one stands).
 int capture_actual_profile(int *w, int *h, int *fps);
 

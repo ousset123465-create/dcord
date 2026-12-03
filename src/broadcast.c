@@ -793,12 +793,12 @@ int bc_paced(void)
     return backend == WIRELESS; // never Remote Play's own video thread: it must not wait
 }
 
-void bc_request_keyframe(void)
+int bc_request_keyframe(void)
 {
     if (backend == WIRELESS)
-        capture_request_keyframe();
-    else
-        rp_request_keyframe();
+        return capture_request_keyframe();
+    rp_request_keyframe();
+    return 1;
 }
 
 const char *bc_controller(void)
