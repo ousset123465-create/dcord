@@ -3,13 +3,18 @@
 // load fails, a symbol is missing, the query returns an error, the query returns a size. Each path
 // logs and returns; the five functions stage 1 only resolves are never called. Plus the pref parser.
 #include "discord/vdec_probe.hpp"
+#include "discord/vdec_probe2.hpp"
 
+#include <algorithm>
 #include <cassert>
+#include <csignal>
 #include <cstdio>
 #include <cstdlib>
 #include <cstring>
 #include <string>
 #include <vector>
+
+#include <unistd.h>
 
 using namespace hui;
 
@@ -119,6 +124,226 @@ vdec::Outcome run(Stub &s)
     return o;
 }
 
+
+// ---- Stage 2 (vdec_probe2.hpp) ------------------------------------------------------------------
+
+struct Calls
+{
+    int query = 0, queue = 0, decmem = 0;
+    std::vector<std::string> order;
+};
+Calls g_calls;
+vdec::ComputeMemoryInfo g_seen_cm{};
+vdec::DecoderConfigInfo g_seen_config{};
+void *const kQueue = reinterpret_cast<void *>(0x7700001000ull);
+
+std::int32_t s2_query_ok(vdec::ComputeMemoryInfo *info)
+{
+    ++g_calls.query;
+    g_calls.order.push_back("query");
+    assert(info->size == 24 && info->cpu_gpu_size == 0 && info->cpu_gpu == nullptr);
+    info->cpu_gpu_size = 4805376; // the ovl29 console answer, 0x495300
+    return 0;
+}
+std::int32_t s2_query_fault(vdec::ComputeMemoryInfo *)
+{
+    ++g_calls.query;
+    volatile int *bad = reinterpret_cast<volatile int *>(static_cast<std::uintptr_t>(0x10));
+    return *bad; // a real SIGSEGV
+}
+std::int32_t s2_query_slow(vdec::ComputeMemoryInfo *info)
+{
+    ++g_calls.query;
+    usleep(600 * 1000); // past the 150 ms test timeout, then returns
+    info->cpu_gpu_size = 4805376;
+    return 0;
+}
+std::int32_t s2_queue_ok(const vdec::ComputeConfigInfo *cc, const vdec::ComputeMemoryInfo *cm, void **queue)
+{
+    ++g_calls.queue;
+    g_calls.order.push_back("queue");
+    assert(cc->size == 16 && cc->pipe_id == 0 && cc->queue_id == 0);
+    g_seen_cm = *cm;
+    *queue = kQueue;
+    return 0;
+}
+std::int32_t s2_queue_error(const vdec::ComputeConfigInfo *, const vdec::ComputeMemoryInfo *, void **)
+{
+    ++g_calls.queue;
+    g_calls.order.push_back("queue");
+    return static_cast<std::int32_t>(0x811d0103);
+}
+std::int32_t s2_decmem_ok(const vdec::DecoderConfigInfo *config, vdec::DecoderMemoryInfo *mem)
+{
+    ++g_calls.decmem;
+    g_calls.order.push_back("decmem");
+    assert(mem->size == 72 && mem->cpu_size == 0);
+    g_seen_config = *config;
+    mem->cpu_size = 0x2a1234;
+    mem->gpu_size = 0x1200000;
+    mem->cpu_gpu_size = 0x81000;
+    mem->max_frame_size = 3342336; // 2048 x 1088 x 1.5
+    mem->frame_alignment = 256;
+    return 0;
+}
+
+struct Stub2 final : vdec::Stage2Platform
+{
+    // the app's own videodec2 module: one executable segment around the fake functions
+    vdec::ModuleView module;
+    int sys_rc = 0, sys_handle = 0x2a;
+    int info_rc = 0;      // module_info for the own handle
+    bool list_has = true; // the module list holds the own handle
+    int open_rc = 0x2a;   // sceKernelLoadStartModule's answer
+    bool dlsym_finds = false;
+    std::uintptr_t core_offset = 0; // added to every core address (non-zero: outside the module)
+    void *fns[6] = {};
+    int alloc_rc = 0, map_rc = 0, release_calls = 0;
+    std::uint64_t alloc_size = 0;
+    int map_prot = 0;
+    long timeout = 10000;
+    int load_rc = 0;
+    std::vector<std::string> lines;
+
+    Stub2()
+    {
+        fns[0] = reinterpret_cast<void *>(&s2_query_ok);
+        fns[1] = reinterpret_cast<void *>(&s2_queue_ok);
+        fns[2] = reinterpret_cast<void *>(&s2_decmem_ok);
+        for (int i = 3; i < 6; ++i)
+            fns[i] = reinterpret_cast<void *>(&forbidden_fn);
+    }
+    void cover_functions()
+    {
+        std::uintptr_t lo = ~std::uintptr_t{0}, hi = 0;
+        for (void *f : fns)
+        {
+            lo = std::min(lo, reinterpret_cast<std::uintptr_t>(f));
+            hi = std::max(hi, reinterpret_cast<std::uintptr_t>(f));
+        }
+        module.name = "libSceVideodec2.sprx";
+        module.count = 2;
+        module.seg[0] = {lo & ~std::uintptr_t{0xfff}, (hi - (lo & ~std::uintptr_t{0xfff})) + 0x1000, 0x5};
+        module.seg[1] = {0x9990000000ull, 0x4000, 0x3};
+    }
+
+    int load_sysmodule(std::uint16_t) override { return load_rc; }
+    int open_library(std::string *path) override
+    {
+        *path = "/sandbox/common/lib/libSceVideodec2.sprx";
+        return open_rc;
+    }
+    int dlsym(int handle, const char *symbol, void **address) override
+    {
+        assert(handle == sys_handle);
+        *address = nullptr;
+        for (std::size_t i = 0; i < vdec::kSymbolCount; ++i)
+            if (dlsym_finds && std::strcmp(symbol, vdec::kSymbols[i]) == 0)
+                *address = fns[i];
+        return *address ? 0 : static_cast<int>(0x80020003);
+    }
+    std::uintptr_t core_dlsym(const char *, const char *symbol) override
+    {
+        for (std::size_t i = 0; i < vdec::kSymbolCount; ++i)
+            if (std::strcmp(symbol, vdec::kSymbols[i]) == 0)
+                return reinterpret_cast<std::uintptr_t>(fns[i]) + core_offset;
+        return 0;
+    }
+    void emit(const char *line) override { lines.emplace_back(line); }
+    int pid() override { return static_cast<int>(getpid()); }
+    unsigned long long thread_id() override { return 0x1234; }
+    std::string identity() override { return "app0_title=PPSA99072 sandbox=yes"; }
+    unsigned run_marker() override { return 0xabc123; }
+    int sysmodule_handle(std::uint16_t id, int *handle) override
+    {
+        assert(id == 0x00CF);
+        *handle = sys_handle;
+        return sys_rc;
+    }
+    int module_list(std::vector<int> *handles) override
+    {
+        *handles = {0x1, 0x2};
+        if (list_has)
+            handles->push_back(sys_handle);
+        return 0;
+    }
+    int module_info(int handle, vdec::ModuleView *out) override
+    {
+        if (handle == sys_handle)
+        {
+            if (info_rc == 0)
+                *out = module;
+            return info_rc;
+        }
+        out->name = handle == 1 ? "libkernel.sprx" : "libc.sprx";
+        out->count = 0;
+        return 0;
+    }
+    int virtual_query(std::uintptr_t addr, vdec::RegionView *out) override
+    {
+        out->start = addr & ~std::uintptr_t{0x3fff};
+        out->end = out->start + 0x4000;
+        out->prot = 0x5;
+        out->name = "libSceVideodec2.sprx";
+        return 0;
+    }
+    std::uint64_t direct_memory_size() override { return 0x300000000ull; }
+    int allocate_direct(std::uint64_t size, std::uint64_t align, int type, std::int64_t *phys) override
+    {
+        g_calls.order.push_back("alloc");
+        assert(align == 0x4000 && type == 12);
+        alloc_size = size;
+        *phys = alloc_rc == 0 ? 0x10000000 : 0;
+        return alloc_rc;
+    }
+    int map_direct(void **addr, std::uint64_t size, int prot, std::int64_t phys, std::uint64_t align) override
+    {
+        g_calls.order.push_back("map");
+        assert(size == alloc_size && phys == 0x10000000 && align == 0x4000);
+        map_prot = prot;
+        *addr = map_rc == 0 ? reinterpret_cast<void *>(0x5500000000ull) : nullptr;
+        return map_rc;
+    }
+    int release_direct(std::int64_t, std::uint64_t) override
+    {
+        ++release_calls;
+        return 0;
+    }
+    long call_timeout_ms() override { return timeout; }
+    bool has(const char *needle) const
+    {
+        for (const std::string &l : lines)
+            if (l.find(needle) != std::string::npos)
+                return true;
+        return false;
+    }
+    void print(const char *title) const
+    {
+        std::printf("--- %s\n", title);
+        for (const std::string &l : lines)
+            std::printf("  %s\n", l.c_str());
+    }
+};
+
+vdec::Outcome2 run2(Stub2 &s)
+{
+    g_calls = Calls{};
+    if (s.module.count == 0)
+        s.cover_functions();
+    const vdec::Outcome2 o = vdec::run_stage2(s, "test");
+    assert(s.lines.front() == "vdec-probe start stage=2 build=test marker=00abc123");
+    for (const std::string &l : s.lines)
+        assert(l.rfind("vdec-probe ", 0) == 0);
+    return o;
+}
+
+bool same_action(int sig, const struct sigaction &before)
+{
+    struct sigaction now{};
+    sigaction(sig, nullptr, &now);
+    return now.sa_handler == before.sa_handler && now.sa_flags == before.sa_flags;
+}
+
 } // namespace
 
 int main()
@@ -196,6 +421,158 @@ int main()
         assert(vdec::parse_pref("vdec_probe -1") == 0 && vdec::parse_pref("yes") == 0 && vdec::parse_pref("1 x") == 0);
         std::printf("--- pref parser: \"vdec_probe 1\" / \"1\" on; empty, 0, 2, -1, junk off\n");
     }
-    std::printf("vdec-probe-test: all 8 cases PASS\n");
+
+    // ---- Stage 2 ----
+    const std::string pid_text = "pid=" + std::to_string(getpid());
+    // 9. Context check + the whole path: core addresses verified inside the app's own module text,
+    //    query -> 16K-aligned direct memory prot 0x33 -> queue -> decoder config -> decoder sizes; stop.
+    {
+        Stub2 s;
+        assert(run2(s) == vdec::Outcome2::sizes_ok);
+        s.print("stage 2: verified in the app, sizes logged");
+        assert(s.has(("ctx where=start " + pid_text + " tid=0x1234 app0_title=PPSA99072 sandbox=yes").c_str()));
+        assert(s.has("step=handle source=sysmodule rc=0x00000000 handle=0x2a"));
+        assert(s.has("step=modinfo source=sysmodule handle=0x2a rc=0x00000000 name=libSceVideodec2.sprx segs=2"));
+        assert(s.has("step=library path=/sandbox/common/lib/libSceVideodec2.sprx rc=0x0000002a kind=handle same_as_own=1"));
+        assert(s.has("step=own_module handle=0x2a source=sysmodule name=libSceVideodec2.sprx"));
+        for (std::size_t i = 0; i < vdec::kSymbolCount; ++i)
+            assert(s.has((std::string("sym=") + vdec::kSymbols[i] + " dlsym_rc=0x80020003").c_str()));
+        assert(s.has("via=core_read_of_app own_seg=0 in_own_text=1"));
+        assert(!s.has("verified=0"));
+        assert(s.has(("ctx where=verified " + pid_text + " own_handle=0x2a calls=3").c_str()));
+        // every call logs the pid before and after, and that both are the start pid
+        for (const char *step : {"query_compute", "alloc_direct", "map_direct", "alloc_queue", "query_decoder"})
+        {
+            assert(s.has((std::string("step=") + step + " calling " + pid_text).c_str()));
+            assert(s.has((std::string("step=") + step + " returned rc=0x00000000 pid_before=").c_str()));
+        }
+        assert(!s.has("same_pid=0"));
+        assert(s.has("step=query_compute rc=0x00000000 cpu_gpu_size=4805376 (0x495300) size_after=24"));
+        assert(s.alloc_size == 0x498000 && s.map_prot == 0x33); // 0x495300 rounded up to 16K
+        assert(s.has("step=alloc_direct size=4816896 (0x498000) align=0x4000 type=12"));
+        assert(g_seen_cm.cpu_gpu_size == 0x498000 && g_seen_cm.cpu_gpu == reinterpret_cast<void *>(0x5500000000ull));
+        assert(g_seen_config.size == 72 && g_seen_config.resource_type == 1 && g_seen_config.codec_type == 1 &&
+               g_seen_config.profile == 100 && g_seen_config.max_level == 51 && g_seen_config.max_width == 1920 &&
+               g_seen_config.max_height == 1088 && g_seen_config.max_dpb_frames == 4 &&
+               g_seen_config.pipeline_depth == 1 && g_seen_config.compute_queue == 0x7700001000ull);
+        assert(s.has("sizes cpu_size=2757172 (0x2a1234, 16K 2768896) gpu_size=18874368 (0x1200000, 16K 18874368)"));
+        assert(s.has("sizes max_frame_size=3342336 (0x330000, 16K 3342336) frame_alignment=256 compute_cpu_gpu=4816896"));
+        assert(s.lines.back().rfind("vdec-probe done result=sizes_ok " + pid_text, 0) == 0);
+        const std::vector<std::string> order = {"query", "alloc", "map", "queue", "decmem"};
+        assert(g_calls.order == order); // Create, Decode, Delete never (forbidden_fn aborts)
+    }
+    // 10. dlsym on the app's own handle works: via=dlsym, compared with the core's answer.
+    {
+        Stub2 s;
+        s.dlsym_finds = true;
+        assert(run2(s) == vdec::Outcome2::sizes_ok);
+        assert(s.has("dlsym_rc=0x00000000") && s.has("match=1 ") && s.has("via=dlsym own_seg=0 in_own_text=1"));
+        std::printf("--- stage 2: own dlsym works: via=dlsym match=1, sizes_ok\n");
+    }
+    // 11. Context NOT proven: the core's addresses fall outside the app's own module. Blocked, nothing called.
+    {
+        Stub2 s;
+        s.cover_functions();
+        s.core_offset = 0x100000000ull;
+        assert(run2(s) == vdec::Outcome2::blocked_context);
+        s.print("stage 2: core address outside the app's own module -> blocked");
+        assert(s.has("in_own_text=0") && s.has("verified=0"));
+        assert(s.has("done result=blocked_context reason=sceVideodec2QueryComputeMemoryInfo_not_in_own_text"));
+        assert(g_calls.order.empty() && g_calls.query == 0);
+    }
+    // 12. The app cannot name its own module (module info fails, not in its list): blocked, nothing resolved or called.
+    {
+        Stub2 s;
+        s.info_rc = static_cast<int>(0x80020016);
+        s.list_has = false;
+        s.open_rc = static_cast<int>(0x80020002);
+        assert(run2(s) == vdec::Outcome2::blocked_context);
+        s.print("stage 2: own module unknown -> blocked");
+        assert(s.has("step=library path=/sandbox/common/lib/libSceVideodec2.sprx rc=0x80020002 kind=error same_as_own=0"));
+        assert(s.has("done result=blocked_context reason=own_module_unknown") && !s.has("step=resolve"));
+        assert(g_calls.query == 0);
+    }
+    // 13. Guard recovery: the query really segfaults; the guard logs it with the pid seen inside the
+    //     fault, the process lives on, nothing after it runs, and SIGSEGV's old handler is back.
+    {
+        struct sigaction before{};
+        sigaction(SIGSEGV, nullptr, &before);
+        Stub2 s;
+        s.fns[0] = reinterpret_cast<void *>(&s2_query_fault);
+        assert(run2(s) == vdec::Outcome2::call_faulted);
+        s.print("stage 2: the query faults -> recovered");
+        assert(s.has(("step=query_compute fault sig=11 addr=0x10 handler_" + pid_text + " pid_before=").c_str()));
+        assert(s.has("recovered=1") && s.has("done result=call_faulted reason=query_compute"));
+        assert(g_calls.query == 1 && g_calls.order.empty()); // no allocation after the fault
+        assert(same_action(SIGSEGV, before));
+        // and a second guarded run in the same process still works
+        Stub2 again;
+        assert(run2(again) == vdec::Outcome2::sizes_ok);
+        std::printf("--- stage 2: after the recovered fault a second run reaches sizes_ok\n");
+    }
+    // 14. Hang watch: the query takes 600 ms against a 150 ms timeout. The watch logs the timeout and
+    //     the done line while the call is still running; the late return is logged; nothing after it.
+    {
+        Stub2 s;
+        s.fns[0] = reinterpret_cast<void *>(&s2_query_slow);
+        s.timeout = 150;
+        assert(run2(s) == vdec::Outcome2::call_hung);
+        s.print("stage 2: the query hangs past the timeout");
+        std::size_t t = 0, d = 0, late = 0;
+        for (std::size_t i = 0; i < s.lines.size(); ++i)
+        {
+            if (s.lines[i].find("step=query_compute timeout after 150 ms") != std::string::npos)
+                t = i;
+            if (s.lines[i].find("done result=call_hung step=query_compute") != std::string::npos)
+                d = i;
+            if (s.lines[i].find("step=query_compute returned late rc=0x00000000") != std::string::npos)
+                late = i;
+        }
+        assert(t && d == t + 1 && late == d + 1 && late == s.lines.size() - 1);
+        assert(g_calls.order.empty()); // no allocation after a hang
+    }
+    // 15. Allocation failure: logged with its rc, no map, no queue, no decoder query.
+    {
+        Stub2 s;
+        s.alloc_rc = static_cast<int>(0x8002000c);
+        assert(run2(s) == vdec::Outcome2::alloc_failed);
+        s.print("stage 2: direct memory allocation fails");
+        assert(s.has("step=alloc_direct size=4816896 (0x498000) align=0x4000 type=12 limit=0x300000000 rc=0x8002000c"));
+        assert(s.has("done result=alloc_failed reason=allocate"));
+        const std::vector<std::string> order = {"query", "alloc"};
+        assert(g_calls.order == order && g_calls.queue == 0 && g_calls.decmem == 0);
+    }
+    // 16. Map failure: the physical range is released, nothing else runs.
+    {
+        Stub2 s;
+        s.map_rc = static_cast<int>(0x80020016);
+        assert(run2(s) == vdec::Outcome2::alloc_failed);
+        assert(s.release_calls == 1 && s.has("step=release_direct phys=0x10000000 rc=0x00000000"));
+        assert(s.has("done result=alloc_failed reason=map") && g_calls.queue == 0);
+        std::printf("--- stage 2: map fails -> released, alloc_failed, no queue\n");
+    }
+    // 17. The queue fails: rc logged, no decoder query.
+    {
+        Stub2 s;
+        s.fns[1] = reinterpret_cast<void *>(&s2_queue_error);
+        s.cover_functions();
+        assert(run2(s) == vdec::Outcome2::queue_failed);
+        assert(s.has("step=alloc_queue rc=0x811d0103") && g_calls.decmem == 0);
+        std::printf("--- stage 2: queue fails rc=0x811d0103 -> queue_failed, no decoder query\n");
+    }
+    // 18. Helpers: the 16K rounding, the module name match, segment checks need the exec bit.
+    {
+        assert(vdec::align16k(0x495300) == 0x498000 && vdec::align16k(0x4000) == 0x4000 && vdec::align16k(1) == 0x4000);
+        assert(vdec::is_videodec2_name("libSceVideodec2.sprx") && vdec::is_videodec2_name("LIBSCEVIDEODEC2"));
+        assert(!vdec::is_videodec2_name("libSceVideodec2Foo.sprx") && !vdec::is_videodec2_name("libSceVideodec.sprx"));
+        vdec::ModuleView m;
+        m.count = 2;
+        m.seg[0] = {0x1000, 0x1000, 0x5};
+        m.seg[1] = {0x3000, 0x1000, 0x3};
+        assert(vdec::text_segment_of(m, 0x1800) == 0 && vdec::text_segment_of(m, 0x3800) == -1);
+        assert(vdec::any_segment_of(m, 0x3800) == 1 && vdec::text_segment_of(m, 0x2000) == -1);
+        std::printf("--- stage 2 helpers: align16k, name match, exec-segment check\n");
+    }
+    std::printf("vdec-probe-test: all 18 cases PASS (1-8 stage 1, 9-18 stage 2)\n");
     return 0;
 }

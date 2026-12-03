@@ -590,10 +590,10 @@ $(HOST_BUILD)/core-exit-test: tests/core_exit.c src/core_exit.c src/core_exit.h
 $(HOST_BUILD)/fatal-teardown-test: tests/fatal_teardown.cpp app/src/core/fatal_teardown.hpp
 	@mkdir -p $(@D)
 	$(CXX) $(HOST_CXXFLAGS) -std=c++20 -g -O1 -Wall -Wextra -Werror -pthread -Iapp/src -o $@ $< $(HOST_LDFLAGS)
-# deliverables-29: the videodec2 stage-1 probe with a stubbed platform (every path logs and returns)
-$(HOST_BUILD)/vdec-probe-test: tests/vdec_probe.cpp app/src/discord/vdec_probe.hpp
+# deliverables-29/30: the videodec2 probe, stages 1 and 2, with a stubbed platform and the real fault/hang guard
+$(HOST_BUILD)/vdec-probe-test: tests/vdec_probe.cpp app/src/discord/vdec_probe.hpp app/src/discord/vdec_probe2.hpp app/src/discord/vdec_guard.hpp
 	@mkdir -p $(@D)
-	$(CXX) $(HOST_CXXFLAGS) -std=c++20 -g -O1 -Wall -Wextra -Werror -Iapp/src -o $@ $< $(HOST_LDFLAGS)
+	$(CXX) $(HOST_CXXFLAGS) -std=c++20 -g -O1 -Wall -Wextra -Werror -pthread -Iapp/src -o $@ $< $(HOST_LDFLAGS)
 $(HOST_BUILD)/net-timeout-test: $(HOST_BUILD)/tests/net_timeout.o \
 		$(filter-out $(HOST_BUILD)/src/main.o $(HOST_BUILD)/src/tls.o,$(HOST_OBJ))
 	@mkdir -p $(@D)
