@@ -32,6 +32,7 @@
 #include "platform/ps5/voice_audio.hpp"
 #include "platform/ps5/pad.hpp"
 #include "platform/ps5/system.hpp"
+#include "platform/ps5/vdec_probe.hpp"
 #include "ui/fonts.hpp"
 
 #include <cstring>
@@ -533,6 +534,8 @@ int main()
     if (save::ensure_directory(avatar_dir))
         client.set_cache_dir(avatar_dir);
     client.start();
+    // Debug pref vdec_probe (default 0): the videodec2 stage-1 probe, once, on a thread of its own.
+    ps5::vdec_probe_start_if_enabled();
     const std::string version = read_content_version("/app0/sce_sys/param.json");
     shell.set_version(version);
     sys::log("[HUI] version %s designs=%zu", version.empty() ? "unknown" : version.c_str(),
