@@ -137,7 +137,7 @@ int main(void)
             assert(f == live || VDEC_CAMERAS < 3);
             assert(sfu_forwards(last, 20000 + i) && (live || !(i % 2) || !sfu_forwards(last, 30005 + 10 * i)));
         }
-        assert(on <= VDEC_CAMERAS && t.cameras == on);
+        assert(on <= VDEC_CAMERAS); // no newer field of vthread: negctl22.sh builds this against ovl21's voice.c
         t.wants_gen--; // a decoder opened at the tier it was asked at
         assert(video_wants_tick(&t, now += 2100) == 0 && sent == before + 1);
     }
