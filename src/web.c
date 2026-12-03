@@ -409,7 +409,7 @@ static void api_voice_note_pcm(int c, const char *query)
 // The newest decoded picture of one user, downscaled for the app's viewer. The app asks only
 // for the user it shows, one request at a time; the pace table is the core's backstop of the
 // 15 fps cap (a second request within VFRAME_MIN_INTERVAL_MS gets 204).
-#define VFRAME_PACE_USERS 4
+#define VFRAME_PACE_USERS (VLIVE_BUDGET + 12) // more than are ever asked for at once (a rotation brings new ones)
 static struct {
     char user[24];
     int64_t last_ms;
@@ -1425,11 +1425,13 @@ static void handle(int c, int local)
         api_video_frame(c, query);
     } else if (post && strcmp(path, "/api/video_focus") == 0) {
         // The app's heartbeat {"focused":bool}: not focused, or silent for 5 s, closes all video.
+        // "live":"id,id" (video_live.h): whose cameras are decoded; absent in an older app.
         cJSON *json = cJSON_Parse(body ? body : "");
         const cJSON *f = cJSON_GetObjectItem(json, "focused");
         if (!cJSON_IsBool(f)) {
             reply(c, "400 Bad Request", "text/plain", "focused", 7);
         } else {
+            vau_video_set_live(cJSON_GetStringValue(cJSON_GetObjectItem(json, "live"))); // first: none opens in between
             vau_video_focus_beat(cJSON_IsTrue(f));
             reply_json(c, cJSON_PrintUnformatted(json)); // echo: the app logs what the core took
         }

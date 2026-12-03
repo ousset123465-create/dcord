@@ -116,6 +116,12 @@ int vau_video_mode(void);
 // No focused beat for VFOCUS_TIMEOUT_MS, or a beat saying not focused: every decoder closes and
 // rx drops video until the next focused beat. Audio is not affected.
 void vau_video_focus_beat(int focused);
+// Whose cameras may be taken and decoded (video_live.h), "id,id" from the same POST; NULL: no list, the first
+// VLIVE_BUDGET that come. Who left the list loses the decoder and its memory within one pass of the video
+// thread, who joined is asked for a keyframe, and op 15 follows (vau_video_quality_gen).
+void vau_video_set_live(const char *list);
+// 1 when a list is known and user is on it, 0 known and not on it, -1 no list.
+int vau_video_live(const char *user_id);
 // The app's view of a user, from GET /api/video_frame: role VROLE_THUMB, _FULL or _WATCH, and the
 // app's cumulative frames shown and frames dropped as stale for that user. Any thread.
 void vau_video_note_view(const char *user_id, int role, unsigned consumed, unsigned stale);

@@ -61,7 +61,7 @@ int sceUserServiceGetForegroundUser(int32_t *user);
 #define KEEPALIVE_MS 5000
 #define REQ_CAP 8
 #define TICK_MS 20
-#define VMAP_MAX 64       // video/RTX SSRCs we know a user for
+#define VMAP_MAX 256      // video/RTX SSRCs we know a user for: 25 cameras of 5 and to spare (64 lost some in a big call)
 #define CONCEAL_MAX 3     // frames (60 ms) made up for a speaker whose next packet is missing, then silence
 #define EXT_TAIL_TICKS 25 // a USB or Bluetooth headset gets silence this long (500 ms) after the last voice
 #define EXT_LOW (VAU_RATE * 30 / 1000)  // its queue (ext_out), nominally 40 to 60 ms: below this it is stretched,
@@ -1399,7 +1399,7 @@ static peer *identify(uint32_t ssrc, const uint8_t *pkt, size_t n, uint8_t *opus
 #define VQ_SLOTS 1024        // queued datagrams between rx() and the video thread (~1.5 MB)
 #define VQ_PKT 1500
 #define VQ_BATCH 64
-#define VRX_CALL 4           // streams of the call reassembled at once (each ~0.7 MB of reorder slots)
+#define VRX_CALL VDEC_CAMERAS // streams of the call reassembled at once (each ~0.7 MB of reorder slots)
 #define VRX_MAX (VRX_CALL + 1) // and the watched Go Live's, the last entry
 #define STREAM_SSRC 0x80000000u // flipped in the Go Live server's SSRCs: both servers number their own
 #define VIDEO_PER_TICK 2048  // video datagrams rx() moves per 20 ms tick, outside the audio 64
@@ -1460,6 +1460,9 @@ static _Atomic int video_mode_now = VMODE_DEFAULT; // video_policy.h; vau_video_
 static _Atomic int video_focus_bypass; // host tests (DCORD_VIDEO_DECODE_TEST / DCORD_VIDEO_FOCUS_BYPASS)
 static _Atomic int video_focus_event;  // the last transition, logged by the video thread
 static vfocus_core video_focus;        // vq_mu
+static vlive_set video_live;           // vq_mu: whose cameras are taken (video_live.h)
+static unsigned video_live_gen;        // vq_mu: grows when that changes; the video thread follows
+static unsigned st_vq_idle;            // vq_mu: packets of cameras whose turn it is not, dropped unread
 static int video_off_now(void)
 {
     return atomic_load(&video_mode_now) == VMODE_OFF ||
@@ -1505,11 +1508,17 @@ static int video_take(const uint8_t *pkt, size_t n)
     const uint32_t ssrc = (uint32_t)pkt[8] << 24 | (uint32_t)pkt[9] << 16 | (uint32_t)pkt[10] << 8 | pkt[11];
     pthread_mutex_lock(&vq_mu);
     int is_rtx = 0;
-    int video = pt == VRTP_PT_H264 || pt == VRTP_PT_H264_RTX || vmap_find(ssrc, &is_rtx);
+    const vmap_entry *from = vmap_find(ssrc, &is_rtx);
+    int video = pt == VRTP_PT_H264 || pt == VRTP_PT_H264_RTX || from;
     if (video && video_off_now()) {
         st_vq_off++;
         pthread_mutex_unlock(&vq_mu);
         return 1; // video_mode Off or the app not on screen: off the audio path, dropped, no work
+    }
+    if (video && !vlive_allows(&video_live, from ? from->user : "")) {
+        st_vq_idle++; // until op 15 stops it: no decrypt, no reassembly, and it takes no live camera's slot
+        pthread_mutex_unlock(&vq_mu);
+        return 1;
     }
     if (video && vq) {
         if (vq_count == VQ_SLOTS) {
@@ -1724,10 +1733,11 @@ static vdec_slot vslots[VDEC_SLOTS];
 
 // ---- video_mode, the app's views, the ladder (voice_video.h) ---------------------------------
 static _Atomic unsigned video_quality_gen;         // op 15 must follow
-#define VVIEW_MAX 8
+#define VVIEW_MAX (VLIVE_BUDGET + 12) // more than are ever asked for at once: rotation brings new users in
 #define VVIEW_FULL_MS 1500 // a Watch-stream request this recent makes the user's role FULL
 static struct {
     char user[VAU_ID];
+    int64_t seen_ms;               // last request of any role: the entry to reuse is the longest unseen
     int64_t full_ms;               // last FULL or WATCH request, 0 none
     int64_t watch_ms;              // last WATCH request (the viewer), 0 none
     unsigned consumed, stale;      // the app's cumulative counters for that user
@@ -1757,7 +1767,54 @@ void vau_video_focus_beat(int focused)
     }
 }
 
+void vau_video_set_live(const char *list)
+{
+    pthread_mutex_lock(&vq_mu);
+    const int changed = vlive_parse(&video_live, list);
+    if (changed)
+        video_live_gen++;
+    pthread_mutex_unlock(&vq_mu);
+    if (changed)
+        atomic_fetch_add(&video_quality_gen, 1); // op 15: the new ones on, the others off
+}
+
+int vau_video_live(const char *user_id)
+{
+    pthread_mutex_lock(&vq_mu);
+    const int r = !video_live.known ? -1 : vlive_has(&video_live, user_id);
+    pthread_mutex_unlock(&vq_mu);
+    return r;
+}
+
 static void video_decoder_release(video_stream *s, const char *why);
+// Video thread, before a batch when the list changed: cameras off the list give their decoder and
+// reassembly memory back first, so those on it always find a slot (the list is no longer than the slots).
+static void video_live_apply(video_stream *vs)
+{
+    pthread_mutex_lock(&vq_mu);
+    const vlive_set live = video_live;
+    char who[VRX_CALL][VAU_ID];
+    for (int i = 0; i < VRX_CALL; i++) {
+        int r = 0;
+        const vmap_entry *e = vs[i].used ? vmap_find(vs[i].rx.ssrc, &r) : NULL;
+        snprintf(who[i], sizeof who[i], "%s", e ? e->user : "");
+    }
+    pthread_mutex_unlock(&vq_mu);
+    for (int i = 0; i < VRX_CALL; i++) {
+        if (!vs[i].used)
+            continue;
+        if (vlive_allows(&live, who[i])) {
+            vs[i].dec_refused = 0;
+            if (!vs[i].dec)
+                vs[i].rx.want_pli = 1;
+            continue;
+        }
+        video_decoder_release(&vs[i], "not its turn");
+        vrtp_free(&vs[i].rx);
+        memset(&vs[i], 0, sizeof vs[i]);
+    }
+}
+
 // Video thread, every pass: the heartbeat timeout, then the teardown or the restart. Off closes
 // every decoder now (not only skips drawing); back on asks each stream for a keyframe so the
 // decoders reopen at their start tier (T0 tiles, T1 watched) and the ladder climbs again.
@@ -1806,7 +1863,7 @@ void vau_video_note_view(const char *user_id, int role, unsigned consumed, unsig
     for (int i = 0; i < VVIEW_MAX; i++) {
         if (!strcmp(vviews[i].user, user_id))
             slot = i;
-        if (vviews[i].full_ms < vviews[oldest].full_ms)
+        if (vviews[i].seen_ms < vviews[oldest].seen_ms)
             oldest = i;
     }
     if (slot < 0) {
@@ -1814,6 +1871,7 @@ void vau_video_note_view(const char *user_id, int role, unsigned consumed, unsig
         memset(&vviews[slot], 0, sizeof vviews[slot]);
         snprintf(vviews[slot].user, sizeof vviews[slot].user, "%s", user_id);
     }
+    vviews[slot].seen_ms = now_ms();
     if (role != VROLE_THUMB)
         vviews[slot].full_ms = now_ms();
     if (role == VROLE_WATCH)
@@ -2279,7 +2337,7 @@ static void *video_main(void *arg)
     static uint8_t plain[VQ_PKT];
     static video_stream vs[VRX_MAX];
     static uint32_t seen[32]; // (ssrc, pt) pairs already logged, Phase 0 evidence
-    unsigned gen = 0, stream_gen = 0, n_seen = 0;
+    unsigned gen = 0, stream_gen = 0, live_gen = 0, n_seen = 0;
     unsigned st_open_fail = 0, st_bad = 0, st_other_pt = 0, st_unmapped_rtx = 0, st_pli = 0, st_pli_fail = 0;
     int64_t st_at = now_ms();
     for (;;) {
@@ -2303,6 +2361,7 @@ static void *video_main(void *arg)
         const unsigned cur_stream_gen = vst_gen;
         const uint32_t self_ssrc = vq_self_ssrc;
         const unsigned cur_gen = vq_gen;
+        const unsigned cur_live_gen = video_live_gen;
         pthread_mutex_unlock(&vq_mu);
         if (cur_stream_gen != stream_gen) { // another Go Live (or none)
             stream_gen = cur_stream_gen;
@@ -2332,6 +2391,10 @@ static void *video_main(void *arg)
             }
             memset(&video_ddump, 0, sizeof video_ddump);
         }
+        if (cur_live_gen != live_gen) { // another page, or the next turn
+            live_gen = cur_live_gen;
+            video_live_apply(vs);
+        }
         const int64_t now = now_ms();
         for (unsigned i = 0; i < n; i++) {
             size_t m = voice_gcm_open(batch[i].stream ? ks : k, batch[i].b, batch[i].len, plain, sizeof plain);
@@ -2353,9 +2416,12 @@ static void *video_main(void *arg)
             vmap_entry *e = vmap_find(h.ssrc, &map_rtx);
             if (e && map_rtx)
                 media = e->ssrc;
+            const int its_turn = batch[i].stream || vlive_allows(&video_live, e ? e->user : "");
             char who[VAU_ID];
             snprintf(who, sizeof who, "%s", e ? e->user : "?");
             pthread_mutex_unlock(&vq_mu);
+            if (!its_turn)
+                continue; // queued before the list changed: it must not open a stream again
             is_rtx |= map_rtx;
             const uint32_t key_pair = h.ssrc ^ ((uint32_t)h.pt << 24);
             int logged = 0;
@@ -2430,9 +2496,10 @@ static void *video_main(void *arg)
                 snprintf(e->decode_error, sizeof e->decode_error, "%s", ds->last_error);
             }
         }
-        unsigned in = st_vq_in, full = st_vq_full, off = st_vq_off;
+        unsigned in = st_vq_in, full = st_vq_full, off = st_vq_off, idle = st_vq_idle;
         if (now - st_at >= 5000)
-            st_vq_in = st_vq_full = st_vq_off = 0;
+            st_vq_in = st_vq_full = st_vq_off = st_vq_idle = 0;
+        const int live_n = video_live.known ? video_live.n : -1;
         pthread_mutex_unlock(&vq_mu);
         video_focus_tick(vs, VRX_MAX, now);
         static int64_t ladder_at;
@@ -2443,6 +2510,9 @@ static void *video_main(void *arg)
         if (now - st_at >= 5000) {
             if (off)
                 LOG("video rx: 5 s %u video packets dropped unread, video is off", off);
+            if (idle || (live_n >= 0 && in)) // 'live -1': no list from the app
+                LOG("video live: %d on the app's list (budget %d), %d decoders open of %d, 5 s %u packets of other "
+                    "cameras dropped unread", live_n, VLIVE_BUDGET, vdec_open_count(), VDEC_MAX_DECODERS, idle);
             if (in || full || st_open_fail || st_pli)
                 LOG("video rx: 5 s queued %u (queue full %u, open failed %u, bad %u, other pt %u, rtx unmapped %u), "
                     "PLI sent %u (failed %u)", in, full, st_open_fail, st_bad, st_other_pt, st_unmapped_rtx, st_pli,

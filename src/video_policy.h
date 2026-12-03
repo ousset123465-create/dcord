@@ -26,6 +26,8 @@
 #include <stdio.h>
 #include <string.h>
 
+#include "video_live.h"
+
 // ---- 1. video_mode ---------------------------------------------------------------------------
 enum { VMODE_OFF = 0, VMODE_THUMBS = 1, VMODE_FULL = 2 };
 #define VMODE_DEFAULT VMODE_THUMBS
@@ -353,7 +355,7 @@ static inline const char *vfocus_app_resume(vfocus_app *a, const char *const *ca
 static inline int vwants_any(void) { return vq_tier_table[0].quality; }
 
 // Video off: one more video SSRC at 0. audio: that user's audio SSRC, never listed. Returns n.
-#define VWANTS_OFF_MAX 128 // 25 cameras of 4 layers and more; past it video leaks at T0, audio is safe
+#define VWANTS_OFF_MAX 128 // 25 cameras of 4 layers and more; past it video leaks at T0 (rx drops it), audio is safe
 static inline int vwants_off_add(uint32_t *ssrcs, int *quality, int n, int cap, uint32_t ssrc, uint32_t audio)
 {
     if (!ssrc || ssrc == audio || n >= cap)
@@ -381,7 +383,7 @@ static inline int vslot_choose(const int *used, const char *const *users, int ca
 }
 
 // ---- 3. the thumbnail scheduler --------------------------------------------------------------
-#define VTHUMB_MAX 4
+#define VTHUMB_MAX VLIVE_BUDGET
 #define VTHUMB_ID 24
 #define VTHUMB_INTERVAL_MS 200   // 5 fps per tile
 #define VTHUMB_RETRY_MS 100      // nothing newer yet

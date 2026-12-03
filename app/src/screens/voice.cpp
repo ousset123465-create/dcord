@@ -10,6 +10,7 @@
 // Audio opens the connected input/output device choices.
 // L1 on a person whose camera is on (their tile, or their card) opens it full screen; L1 or Circle
 // goes back to the grid, on the same tile.
+// More people than one page holds: L2 and R2 change the page (discord/call_pages.hpp).
 
 #include "screens/voice.hpp"
 
@@ -23,6 +24,7 @@
 #include "discord/call_devices.hpp"
 #include "discord/call_clock.hpp"
 #include "discord/call_grid.hpp"
+#include "discord/call_pages.hpp"
 #include "discord/ui_actions.hpp"
 #include "discord/video_viewer.hpp"
 #include "screens/hub_model.hpp"
@@ -49,7 +51,8 @@ using hui::Action;
 using hui::Direction;
 
 constexpr int kCols = 6;
-constexpr std::size_t kMaxCells = 12; // up to 11 faces, then a "+N" chip
+constexpr std::size_t kMaxCells = 12; // a page of them (discord/call_pages.hpp)
+static_assert(kMaxCells == discord::pages::kPageTiles);
 constexpr float kCtrlY = 900.0f;
 constexpr float kCtrlR = 50.0f;
 constexpr float kCtrlX[] = {480.0f, 720.0f, 960.0f, 1200.0f, 1440.0f};
@@ -265,7 +268,15 @@ void draw_tile(DrawList &list, const Ink &ink, const discord::Snapshot &s, const
         const auto th = s.thumbs.find(t.user_id);
         const discord::grid::Box v = discord::grid::video_box(c);
         const discord::grid::Box uv = discord::grid::cover_uv(th->second.width, th->second.height, v.w, v.h);
-        list.image(th->second.texture, {v.x, v.y, v.w, v.h}, {uv.x, uv.y, uv.w, uv.h}, Color::rgb(0xffffff), radius);
+        list.image(th->second.texture, {v.x, v.y, v.w, v.h}, {uv.x, uv.y, uv.w, uv.h},
+                   Color::rgb(0xffffff, t.still ? 0.6f : 1.0f), radius);
+        if (t.still) // its last picture: a pause mark, top right, until its turn comes
+        {
+            const float h = std::clamp(side * 0.12f, 22.0f, 32.0f), cx = c.x + c.w - pad - h * 0.5f, cy = c.y + pad + h * 0.5f;
+            list.circle(cx, cy, h * 0.5f, Color::rgb(0x0d0e12, 0.72f));
+            for (const float dx : {-0.14f, 0.14f})
+                list.line(cx + dx * h, cy - h * 0.18f, cx + dx * h, cy + h * 0.18f, h * 0.12f, kText);
+        }
     }
     else if (t.shows_share())
     {
@@ -438,6 +449,55 @@ std::vector<discord::grid::Tile> call_tiles(const discord::Snapshot &s, const st
     return out;
 }
 
+namespace
+{
+// The page of the grid that is shown, of everyone in the call.
+struct PageView
+{
+    std::vector<Face> everyone, people;             // people: on this page, in its order
+    std::vector<discord::grid::Tile> tiles;         // theirs
+    int page = 0, pages = 1, cameras = 0;           // cameras: in the whole call
+    std::string speaking;                           // who talks on other pages
+    int page_of(const std::string &user) const      // -1: not in the call
+    {
+        for (std::size_t i = 0; i < everyone.size(); ++i)
+            if (everyone[i].user.id == user)
+                return static_cast<int>(i) / discord::pages::kPageTiles;
+        return -1;
+    }
+    std::vector<std::string> ids(int of) const
+    {
+        std::vector<std::string> out;
+        const int from = discord::pages::first(of), n = discord::pages::size(of, static_cast<int>(everyone.size()));
+        for (int i = from; i < from + n; ++i)
+            out.push_back(everyone[static_cast<std::size_t>(i)].user.id);
+        return out;
+    }
+};
+PageView page_view(const discord::Snapshot &s, const std::string &channel, const discord::VideoBadges &badges, int page)
+{
+    PageView v;
+    const std::vector<Face> faces = faces_in(s, channel);
+    const std::vector<discord::grid::Tile> tiles = call_tiles(s, channel, badges);
+    const int n = static_cast<int>(faces.size());
+    v.pages = discord::pages::count(n);
+    v.page = discord::pages::clamp(page, n);
+    const std::vector<int> order = discord::pages::order(tiles);
+    for (int at = 0; at < n; ++at)
+    {
+        const Face &f = faces[static_cast<std::size_t>(order[static_cast<std::size_t>(at)])];
+        const discord::grid::Tile &t = tiles[static_cast<std::size_t>(order[static_cast<std::size_t>(at)])];
+        v.everyone.push_back(f);
+        v.cameras += t.video_on && !t.ringing;
+        if (at / discord::pages::kPageTiles == v.page)
+            v.people.push_back(f), v.tiles.push_back(t);
+        else if (t.speaking)
+            v.speaking += (v.speaking.empty() ? "" : ", ") + f.user.name;
+    }
+    return v;
+}
+} // namespace
+
 // Someone else's camera is on in the shown room: L1 opens it full screen.
 static bool camera_opens(const discord::Snapshot &s, const std::string &channel, const std::string &user)
 {
@@ -560,6 +620,9 @@ void VoiceRoom::open(const std::string &channel_id)
     audio_open_ = audio_list_ = relay_prompt_ = false;
     held_notice_ = 0.0f;
     person_ = -1;
+    page_ = 0;
+    page_ids_.clear();
+    turns_.reset();
     sheet_ = false;
 }
 
@@ -775,21 +838,44 @@ bool VoiceRoom::update(const discord::Snapshot &s, const hui::InputFrame &input,
         requests.push_back(r);
         feedback.play(hui::audio::Cue::toggle);
     };
-    // The people: Up from the controls. Faces in the grid's order (kCols a row, at most
-    // kMaxCells - 1 when the "+N" chip shows). Cross opens a person's sheet.
+    // The people: Up from the controls, those on the page shown in the grid's order. Cross opens a
+    // person's sheet.
     const std::string shown = v.active() ? v.channel_id : channel_;
-    const std::vector<Face> people = faces_in(s, shown);
+    PageView view = page_view(s, shown, badges_, page_);
+    if (person_ >= 0 && person_ < static_cast<int>(page_ids_.size())) // the focus stays on its person
+    {
+        const std::string &user = page_ids_[static_cast<std::size_t>(person_)];
+        if (const int at = view.page_of(user); at >= 0)
+        {
+            if (at != view.page)
+                view = page_view(s, shown, badges_, at);
+            const std::vector<std::string> ids = view.ids(at);
+            person_ = static_cast<int>(std::find(ids.begin(), ids.end(), user) - ids.begin());
+        }
+    }
+    page_ = view.page;
+    page_ids_ = view.ids(page_);
+    const std::vector<Face> &people = view.people;
     const bool strip = !watching_.empty(); // the viewer is up: one row of faces under it
     const discord::grid::Layout grid = discord::grid::layout(static_cast<int>(people.size()), grid_area(s, shown));
-    const int reachable = strip ? static_cast<int>(people.size() > kMaxCells ? kMaxCells - 1 : people.size())
-                                : grid.shown; // the "+N" tile is not a person
-    // The grid's video plan for the client (discord/call_grid.hpp plan): the drawn tiles with a
-    // camera, at most four, each at the tier its size needs. Sent when it changes and once a
-    // second; "" hands tile choice back to the client (viewer up, not connected, screen left).
+    const int reachable = strip ? static_cast<int>(people.size()) : grid.shown;
+    // The grid's video plan for the client (discord/call_grid.hpp plan): the cameras on the page that
+    // have a turn (call_pages.hpp), each at the tier its size needs. Sent when it changes and once a
+    // second; "" hands tile choice back to the client (not connected, screen left). With the viewer up
+    // the same cameras stay, small, so the grid is there when it closes.
     {
         std::string plan;
-        if (!strip && v.state == discord::VoiceState::connected && v.channel_id == shown)
-            plan = discord::grid::encode_plan(discord::grid::plan(grid, call_tiles(s, shown, badges_), person_));
+        if (v.state == discord::VoiceState::connected && v.channel_id == shown)
+        {
+            if (!strip)
+                turns_.update(view.tiles, person_, badge_clock_ms_);
+            std::vector<discord::grid::Want> wants =
+                discord::grid::plan(grid, view.tiles, strip ? -1 : person_, &turns_.live());
+            for (discord::grid::Want &w : wants)
+                if (strip)
+                    w.tier = 0, w.max_w = discord::grid::kTiers[0].w, w.max_h = discord::grid::kTiers[0].h;
+            plan = discord::grid::encode_plan(wants);
+        }
         if (plan != plan_sent_ || (!plan.empty() && badge_clock_ms_ - plan_at_ >= 1000))
         {
             discord::UiAction a;
@@ -833,7 +919,7 @@ bool VoiceRoom::update(const discord::Snapshot &s, const hui::InputFrame &input,
             requests.push_back(r);
         };
         if (input.is_pressed(Action::back) ||
-            std::none_of(people.begin(), people.end(), [&](const Face &f) { return f.user.id == sheet_user_; }))
+            view.page_of(sheet_user_) < 0)
         {
             sheet_ = false; // closed, or they left the call
             feedback.play(hui::audio::Cue::modal_close);
@@ -920,6 +1006,16 @@ bool VoiceRoom::update(const discord::Snapshot &s, const hui::InputFrame &input,
         }
         return true;
     }
+    // The pages: R2 the next, L2 the one before, round and round (also under the viewer's band).
+    if (view.pages > 1 && !(strip && watch_full_) &&
+        (input.is_pressed(Action::jump_next) || input.is_pressed(Action::jump_prev)))
+    {
+        page_ = (view.page + (input.is_pressed(Action::jump_next) ? 1 : view.pages - 1)) % view.pages;
+        page_ids_ = view.ids(page_);
+        person_ = person_ >= 0 ? 0 : -1;
+        feedback.play(hui::audio::Cue::focus, 1.04f);
+        return true;
+    }
     // The viewer: R1 picks the quality, L1 fills the screen; full screen takes the rest of the input.
     if (strip && input.is_pressed(Action::page_next))
     {
@@ -930,10 +1026,13 @@ bool VoiceRoom::update(const discord::Snapshot &s, const hui::InputFrame &input,
     if (strip && watch_full_ && watch_grid_ && (input.is_pressed(Action::page_prev) || input.is_pressed(Action::back)))
     {
         // Back to the grid, on their tile wherever it is now (people come and go); gone: the nearest.
-        for (std::size_t i = 0; i < people.size(); ++i)
-            if (people[i].user.id == watching_)
-                person_ = static_cast<int>(i);
-        person_ = std::min(person_, grid.shown - 1);
+        if (const int at = view.page_of(watching_); at >= 0)
+        {
+            page_ = at;
+            page_ids_ = view.ids(at);
+            person_ = static_cast<int>(std::find(page_ids_.begin(), page_ids_.end(), watching_) - page_ids_.begin());
+        }
+        person_ = std::min(person_, static_cast<int>(page_ids_.size()) - 1);
         watch_grid_ = false;
         watch({});
         feedback.play(hui::audio::Cue::back);
@@ -1239,11 +1338,11 @@ void VoiceRoom::draw(const discord::Snapshot &s, DrawList &list) const
     }
 
     // Faces.
-    const std::vector<Face> people = faces_in(s, channel);
-    const bool chip = people.size() > kMaxCells;
-    const std::size_t shown = chip ? kMaxCells - 1 : people.size();
+    const PageView view = page_view(s, channel, badges_, page_);
+    const std::vector<Face> &people = view.people; // at most kMaxCells
+    const std::size_t shown = people.size();
     // In the strip: centred, one row (face_cols), as the navigation has it.
-    const std::size_t strip_n = chip ? kMaxCells : people.size();
+    const std::size_t strip_n = people.size();
     const float strip_x0 = 960.0f - (static_cast<float>(strip_n) - 1.0f) * kStripGap * 0.5f;
     for (std::size_t i = 0; watching && i < shown; ++i)
     {
@@ -1255,18 +1354,11 @@ void VoiceRoom::draw(const discord::Snapshot &s, DrawList &list) const
             focus_outline(list, {cx - kStripR - 8.0f, kStripY - kStripR - 8.0f, 2 * kStripR + 16.0f, 2 * kStripR + 16.0f},
                           kStripR + 8.0f, 1.0f);
     }
-    if (watching && chip)
-    {
-        const float cx = strip_x0 + static_cast<float>(shown) * kStripGap;
-        list.circle(cx, kStripY, kStripR, kRaised);
-        ui::text(list, ink_.fonts.semibold, "+" + std::to_string(people.size() - shown), cx, kStripY + 9.0f, 26.0f,
-                 kText, gfx::Align::center);
-    }
     // The grid (discord/call_grid.hpp): a tile per person over the whole area, sized by how many are in the call.
     if (!watching)
     {
         const discord::grid::Layout grid = discord::grid::layout(static_cast<int>(people.size()), grid_area(s, channel));
-        const std::vector<discord::grid::Tile> tiles = call_tiles(s, channel, badges_);
+        const std::vector<discord::grid::Tile> &tiles = view.tiles;
         for (int i = 0; i < grid.shown; ++i)
         {
             const discord::grid::Box &c = grid.cells[static_cast<std::size_t>(i)];
@@ -1281,6 +1373,34 @@ void VoiceRoom::draw(const discord::Snapshot &s, DrawList &list) const
             list.rounded_rect({c.x, c.y, c.w, c.h}, kTileRadius, kRaised);
             ui::text(list, ink_.fonts.semibold, "+" + std::to_string(grid.overflow), c.cx(), c.cy() + 14.0f, 40.0f,
                      kText, gfx::Align::center);
+        }
+    }
+
+    // Left of the controls: the page with its buttons, how many are here, and who talks on another page.
+    const int playing = static_cast<int>(turns_.live().size());
+    if (view.pages > 1 || view.cameras > VLIVE_BUDGET)
+    {
+        const float room = kCtrlX[0] - kCtrlR - 30.0f - kMargin; // up to the Mute button
+        float y = kCtrlY - 8.0f;
+        if (view.pages > 1)
+        {
+            const std::string words = "Page " + std::to_string(view.page + 1) + "/" + std::to_string(view.pages);
+            const ui::Hint turn[] = {{ui::Button::l2, words.c_str(), ui::Button::r2}};
+            ui::HintLayout pl;
+            pl.size = 34.0f;
+            pl.text_size = 28.0f;
+            pl.cy = kCtrlY - 30.0f;
+            ui::draw_hints(list, ink_.fonts, hint_glyphs(), turn, 1, kMargin, false, pl);
+            y = kCtrlY + 18.0f;
+        }
+        ui::text(list, ink_.fonts.regular,
+                 fit(ink_.fonts.regular, discord::pages::line(static_cast<int>(view.everyone.size()), view.cameras, playing),
+                     22.0f, room), kMargin, y, 22.0f, kDim);
+        if (!view.speaking.empty())
+        {
+            list.circle(kMargin + 7.0f, y + 25.0f, 7.0f, kOnline);
+            ui::text(list, ink_.fonts.regular, fit(ink_.fonts.regular, view.speaking, 22.0f, room - 24.0f), kMargin + 24.0f,
+                     y + 33.0f, 22.0f, kText);
         }
     }
 

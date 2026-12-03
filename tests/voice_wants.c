@@ -110,6 +110,39 @@ int main(void)
     assert(video_wants_tick(&t, now += 300) == 0 && sent == 8);
     assert(!sfu_forwards(last, 8125) && sfu_forwards(last, 8124) && sfu_forwards(last, 8397));
 
+    // 25 cameras, all seen through op 12, and the app's list (src/video_live.h): only those on it are asked
+    // for, every other one is stopped by name (the 17th and later used to come at T0 unasked), and nobody's
+    // audio is touched. The same content again is not sent.
+    assert(prefs_set("video_mode", VMODE_FULL) == 0);
+    n_vpeers = 0;
+    for (unsigned i = 0; i < 25; i++) {
+        char id[24];
+        snprintf(id, sizeof id, "%u", 5000 + i);
+        camera(&t, id, 20000 + i, 30000 + 10 * i, i % 2 ? 30005 + 10 * i : 0);
+    }
+    vau_video_set_live(NULL);
+    now += 60000;
+    for (int round = 0; round < 3; round++) {
+        if (round == 1)
+            vau_video_set_live("5024,5017,5003"); // the last to come first
+        if (round == 2)
+            vau_video_set_live("5000,5001,5002");
+        const int before = sent;
+        assert(video_wants_tick(&t, now += 2100) == 0 && sent == before + 1);
+        int on = 0;
+        for (unsigned i = 0; i < 25; i++) {
+            const int live = round == 0 ? i < VDEC_CAMERAS : round == 1 ? i == 24 || i == 17 || i == 3 : i < 3;
+            const int f = sfu_forwards(last, 30000 + 10 * i);
+            on += f;
+            assert(f == live || VDEC_CAMERAS < 3);
+            assert(sfu_forwards(last, 20000 + i) && (live || !(i % 2) || !sfu_forwards(last, 30005 + 10 * i)));
+        }
+        assert(on <= VDEC_CAMERAS && t.cameras == on);
+        t.wants_gen--; // a decoder opened at the tier it was asked at
+        assert(video_wants_tick(&t, now += 2100) == 0 && sent == before + 1);
+    }
+    puts("  25 cameras:    only the live ones asked for, all others stopped by name, every voice on");
+
     uint32_t s[VWANTS_OFF_MAX];
     int q[VWANTS_OFF_MAX], n = 0;
     for (unsigned i = 1; i < 1000; i++)

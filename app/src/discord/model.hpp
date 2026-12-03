@@ -692,6 +692,7 @@ struct Snapshot
         std::uint32_t texture = 0;
         int width = 0, height = 0;
         std::uint64_t seq = 0;
+        bool live = true; // false: the last picture of a camera that is on but has no place now (call_pages.hpp)
     };
     std::map<std::string, VideoThumb> thumbs;
     int unread_total = 0;

@@ -18,8 +18,8 @@
 //
 // Video (who gets frames, GET /api/video_frame max_w/max_h):
 //   only drawn tiles with a CAMERA on are candidates (a screen share is never played in a tile: it
-//   has its own voice connection and is opened with Watch); at most kMaxFetch (4,
-//   src/video_policy.h VTHUMB_MAX) fetch at once, in priority: the focused tile, people speaking,
+//   has its own voice connection and is opened with Watch); at most kMaxFetch (src/video_live.h
+//   VLIVE_BUDGET) fetch at once, with more on the page those call_pages.hpp gives a turn, in priority: the focused tile, people speaking,
 //   then grid order. Each gets the smallest tier that covers its picture, and the plan stays inside
 //   kPixelBudget (two 640x360 streams): over it, the lowest-priority tiles step down a tier.
 #pragma once
@@ -32,6 +32,7 @@
 #include <string>
 #include <vector>
 
+#include "../../../src/video_live.h"
 #include "discord/model.hpp"
 #include "discord/video_badge.hpp"
 
@@ -47,7 +48,7 @@ struct Box
 
 inline constexpr float kGap = 16.0f;
 inline constexpr float kMinSide = 96.0f; // below this a face and name no longer read on a TV
-inline constexpr int kMaxFetch = 4;      // tiles fetching frames at once (VTHUMB_MAX)
+inline constexpr int kMaxFetch = VLIVE_BUDGET; // tiles fetching frames at once (VTHUMB_MAX)
 
 struct Layout
 {
@@ -189,6 +190,7 @@ struct Tile
     VideoKind kind = VideoKind::none; // a camera, a screen share, or both (video_badge.hpp)
     bool video_on = false;     // a camera is on: its video plays in the tile (the frame may not have arrived)
     bool has_frame = false;    // a decoded frame to draw (Snapshot::thumbs or the watched view)
+    bool still = false;        // ... and it is its last one: other cameras are playing now
     VideoBadge badge = VideoBadge::none;
     // What the tile draws: the camera over it, a screen share's card with Watch, or the avatar.
     bool shows_video() const { return has_frame && video_on && !ringing; }
@@ -228,6 +230,7 @@ inline Tile tile_for(const Snapshot &s, const Seat &seat, const VideoBadges &bad
     t.video_on = has_camera(t.kind);
     const auto th = s.thumbs.find(seat.user_id);
     t.has_frame = th != s.thumbs.end() && th->second.texture != 0;
+    t.still = t.has_frame && !th->second.live;
     t.badge = badges.shown(seat.user_id);
     return t;
 }
@@ -259,12 +262,17 @@ struct Want
 };
 
 // Who fetches, at what size. tiles: in grid order, only the drawn ones (index < layout.shown).
-// focused: the grid index with the controller's focus (-1 none).
-inline std::vector<Want> plan(const Layout &l, const std::vector<Tile> &tiles, int focused)
+// focused: the grid index with the controller's focus (-1 none). live: only these users (nullptr: any).
+inline std::vector<Want> plan(const Layout &l, const std::vector<Tile> &tiles, int focused,
+                              const std::vector<std::string> *live = nullptr)
 {
     std::vector<int> order;
     const int shown = std::min<int>(l.shown, static_cast<int>(tiles.size()));
-    auto candidate = [&](int i) { return i >= 0 && i < shown && tiles[static_cast<std::size_t>(i)].video_on && !tiles[static_cast<std::size_t>(i)].ringing; };
+    auto candidate = [&](int i) {
+        if (i < 0 || i >= shown || !tiles[static_cast<std::size_t>(i)].video_on || tiles[static_cast<std::size_t>(i)].ringing)
+            return false;
+        return !live || std::find(live->begin(), live->end(), tiles[static_cast<std::size_t>(i)].user_id) != live->end();
+    };
     if (candidate(focused))
         order.push_back(focused);
     for (int i = 0; i < shown; ++i)

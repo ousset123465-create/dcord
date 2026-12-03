@@ -8,6 +8,7 @@
 
 #include "discord/request.hpp"
 #include "discord/call_grid.hpp"
+#include "discord/call_pages.hpp"
 #include "discord/video_badge.hpp"
 #include "discord/video_viewer.hpp"
 #include "screens/draw.hpp"
@@ -56,8 +57,13 @@ class VoiceRoom
                : watch_camera_   ? discord::WatchStream::camera
                                  : discord::WatchStream::share;
     }
-    // The focused person (grid order), -1 while the controls have the focus.
+    // The focused person (place on the page shown), -1 while the controls have the focus.
     int focused_person() const { return person_; }
+    // The page of the grid shown (discord/call_pages.hpp; L2 / R2), and who is on it in order.
+    int page() const { return page_; }
+    const std::vector<std::string> &page_people() const { return page_ids_; }
+    // Whose cameras play on it now, at most VLIVE_BUDGET.
+    const std::vector<std::string> &live_cameras() const { return turns_.live(); }
     // The user asked to open Settings (to pair Go Live); reading clears it.
     bool take_settings()
     {
@@ -82,7 +88,10 @@ class VoiceRoom
     std::string held_note_;
     // The people in the call (Up from the controls): a focused face, and its sheet of actions
     // for this console only (mute for me, volume 0-200 %) plus Add friend.
-    int person_ = -1;        // focused face; -1: the controls have the focus
+    int person_ = -1;        // focused face on the page; -1: the controls have the focus
+    int page_ = 0;           // of a call with more people than one page (discord/call_pages.hpp)
+    std::vector<std::string> page_ids_; // who was on it at the last update: the focus follows the person
+    discord::pages::Turns turns_;       // whose cameras play now
     bool sheet_ = false;     // the person's sheet is open
     int sheet_row_ = 0;      // 0 mute for me, 1 volume, 2 friend, 3 send message
     std::string sheet_user_; // whose sheet (a face may move as people come and go)

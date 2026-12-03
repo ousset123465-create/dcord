@@ -24,6 +24,7 @@
 #include "discord/core_connection.hpp"
 #include "discord/call_clock.hpp"
 #include "discord/member_resolve.hpp"
+#include "discord/call_pages.hpp"
 #include "discord/video_viewer.hpp"
 #include "discord/call_grid.hpp"
 #include "../../../src/video_policy.h"
@@ -156,6 +157,7 @@ class Client
     static constexpr std::int64_t kTilePlanMs = 3000;
     std::vector<grid::Want> tile_plan_; // guarded by video_mutex_
     std::int64_t tile_plan_ms_ = 0;      // guarded by video_mutex_
+    std::vector<std::string> live_sent_; // the video thread's: whose cameras the core was told to decode (src/video_live.h)
     bool started_ = false;
     int images_started_ = 0;
     std::atomic<bool> stop_{false};

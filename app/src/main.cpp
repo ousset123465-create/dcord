@@ -361,6 +361,7 @@ int main()
         int front = 0, w = 0, h = 0;
         std::uint64_t seq = 0;
         unsigned src_w = 0, src_h = 0;
+        bool live = false; // a tile's: frames are coming (else it is the last picture)
     } video_tex;
     discord::Client::VideoFrame video_frame;
     const auto drop_video = [&] {
@@ -681,11 +682,18 @@ int main()
                     renderer.batch().update_texture(t.tex[t.front], f.width, f.height, f.rgba.data());
                 }
                 t.seq = f.seq;
+                t.live = true;
             }
             const std::vector<std::string> active = client.thumb_users();
             for (auto it = thumb_tex.begin(); it != thumb_tex.end();)
             {
                 if (std::find(active.begin(), active.end(), it->first) != active.end())
+                {
+                    ++it;
+                    continue;
+                }
+                it->second.live = false;
+                if (discord::pages::keep_still(snapshot, it->first)) // its last picture stays in its tile
                 {
                     ++it;
                     continue;
@@ -698,7 +706,8 @@ int main()
             snapshot.thumbs.clear();
             for (const auto &kv : thumb_tex)
                 if (kv.second.tex[0])
-                    snapshot.thumbs[kv.first] = {kv.second.tex[kv.second.front], kv.second.w, kv.second.h, kv.second.seq};
+                    snapshot.thumbs[kv.first] = {kv.second.tex[kv.second.front], kv.second.w, kv.second.h, kv.second.seq,
+                                                 kv.second.live};
         }
         snapshot.utc_offset_minutes = utc_offset;
         for (const discord::Image &image : client.take_images())

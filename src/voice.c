@@ -84,6 +84,7 @@ typedef struct {
     int64_t wants_at;
     unsigned wants_gen;
     int wants_mode, wants_sent;
+    uint32_t wants_sum;         // of the last op 15's content: the same again is not sent
     char err[256];
 } vthread;
 
@@ -1287,9 +1288,10 @@ static int on_text(vthread *t, const char *json)
 
 // Op 15 MEDIA_SINK_WANTS follows video_mode and each decoded user's tier (video_policy.h), re-sent
 // when either changes (checked every 250 ms). Off (also: the app is not on screen): every
-// known video SSRC at 0; "any" stays above 0, it covers everyone's AUDIO (vwants_any). Otherwise each
-// user with a camera is asked at their tier's quality (users not decoded yet: T0 while a decoder
-// slot is free, 0 beyond VDEC_CAMERAS: the bandwidth cap), anyone not listed at T0.
+// known video SSRC at 0; "any" stays above 0, it covers everyone's AUDIO (vwants_any). Otherwise the
+// live cameras (video_live.h; without a list from the app the first VDEC_CAMERAS) are asked at their
+// tier's quality (T0 before they are decoded) and every other camera, all its layers, is stopped by
+// name: one not named would come at T0.
 static int video_wants_tick(vthread *t, int64_t now)
 {
     if (!t->video || now - t->wants_at < 250)
@@ -1305,9 +1307,6 @@ static int video_wants_tick(vthread *t, int64_t now)
     const unsigned gen = vau_video_quality_gen();
     if (t->wants_sent && mode == t->wants_mode && gen == t->wants_gen)
         return 0;
-    if (!vh_wants_allowed(&t->wants_tat, now))
-        return 0; // the next tick tries again: never a storm of op 15
-    enum { WANTS_MAX = 16 }; // video on; off names every layer of everyone
     uint32_t ssrcs[VWANTS_OFF_MAX];
     int quality[VWANTS_OFF_MAX], n = 0;
     char line[400];
@@ -1319,7 +1318,8 @@ static int video_wants_tick(vthread *t, int64_t now)
         for (int i = 0; i < n_vpeers; i++)
             decoding += vpeers[i].has_op12 && vau_video_get_quality(vpeers[i].u.user_id, &q);
         int free_slots = VDEC_CAMERAS - decoding;
-        for (int i = 0; i < n_vpeers && n < WANTS_MAX; i++) {
+        uint8_t asked[MAX_USERS] = {0};
+        for (int i = 0; i < n_vpeers && n < VWANTS_OFF_MAX; i++) { // the live ones first: never cut off
             const voice_video_user *u = &vpeers[i].u;
             if (!vpeers[i].has_op12 || !voice_video_user_on(u))
                 continue;
@@ -1327,22 +1327,39 @@ static int video_wants_tick(vthread *t, int64_t now)
             if (!ssrc)
                 continue;
             int tier = -1;
-            if (vau_video_get_quality(u->user_id, &q))
+            const int live = vau_video_live(u->user_id);
+            if (live != 0 && vau_video_get_quality(u->user_id, &q))
                 tier = q.tier;
-            else if (free_slots > 0)
+            else if (live > 0)
+                tier = 0;
+            else if (live < 0 && free_slots > 0)
                 tier = 0, free_slots--;
+            if (tier < 0)
+                continue;
+            asked[i] = 1;
             int qs[VOICE_VIDEO_STREAMS], act[VOICE_VIDEO_STREAMS], single = 1;
             for (int k = 0; k < u->n_streams; k++)
                 qs[k] = u->streams[k].quality, act[k] = u->streams[k].active;
-            const int layer = tier >= 0 ? vq_pick_layer(qs, act, u->n_streams, tier, &single) : -1;
+            const int layer = vq_pick_layer(qs, act, u->n_streams, tier, &single);
             ssrcs[n] = ssrc;
-            quality[n] = tier >= 0 ? vq_tier_table[tier].quality : 0;
+            quality[n] = vq_tier_table[tier].quality;
             if (at > 0 && at < (int)sizeof line - 80)
                 at += snprintf(line + at, sizeof line - at, "; %s ssrc %u T%d q%d layer %s%s", u->user_id, ssrc, tier,
                                quality[n], layer >= 0 ? u->streams[layer].rid : "-",
                                single ? " (one layer offered: transport scaled)" : "");
             n++;
         }
+        const int on = n;
+        for (int i = 0; i < n_vpeers; i++) {
+            const voice_video_user *u = &vpeers[i].u;
+            if (asked[i] || !vpeers[i].has_op12 || !voice_video_user_on(u))
+                continue;
+            n = vwants_off_add(ssrcs, quality, n, VWANTS_OFF_MAX, u->video_ssrc, u->audio_ssrc);
+            for (int k = 0; k < u->n_streams; k++)
+                n = vwants_off_add(ssrcs, quality, n, VWANTS_OFF_MAX, u->streams[k].ssrc, u->audio_ssrc);
+        }
+        if (n > on && at > 0 && at < (int)sizeof line - 40)
+            snprintf(line + at, sizeof line - at, "; %d other video ssrcs stopped", n - on);
         pthread_mutex_unlock(&lock);
     } else {
         pthread_mutex_lock(&lock);
@@ -1358,6 +1375,15 @@ static int video_wants_tick(vthread *t, int64_t now)
         snprintf(line, sizeof line, "video wants: mode Off; %d video ssrc%s stopped, audio stays on", n, n == 1 ? "" : "s");
     }
     const int any = vwants_any();
+    uint32_t sum = 2166136261u; // FNV-1a: a decoder opening at the tier it was asked at changes nothing
+    for (int i = 0; i < n; i++)
+        sum = ((sum ^ ssrcs[i]) * 16777619u ^ (uint32_t)quality[i]) * 16777619u;
+    if (t->wants_sent && mode == t->wants_mode && sum == t->wants_sum) {
+        t->wants_gen = gen;
+        return 0;
+    }
+    if (!vh_wants_allowed(&t->wants_tat, now))
+        return 0; // the next tick tries again: never a storm of op 15
     t->cameras = 0;
     for (int i = 0; i < n; i++)
         t->cameras += quality[i] > 0;
@@ -1368,6 +1394,7 @@ static int video_wants_tick(vthread *t, int64_t now)
     t->wants_sent = 1;
     t->wants_mode = mode;
     t->wants_gen = gen;
+    t->wants_sum = sum;
     return 0;
 }
 

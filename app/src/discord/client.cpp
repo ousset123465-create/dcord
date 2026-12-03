@@ -1584,6 +1584,7 @@ void Client::run_video()
         // told so it closes its decoders; a beat every 2 s keeps its 5 s timeout fed.
         const bool front = g_front;
         bool post = false;
+        std::vector<std::string> live; // the cameras the core decodes from now on (src/video_live.h)
         {
             std::lock_guard<std::mutex> lock(video_mutex_);
             int changed = 0;
@@ -1606,9 +1607,28 @@ void Client::run_video()
                     viewer_.watch(again, steady_ms());
                 hui::sys::log("[CLIENT] video focus: app back on screen, viewer %s", again ? again : "not restored");
             }
+            // The call grid's plan, while fresh: only its cameras, in its order; no plan (an older
+            // screen, the call not on screen): every camera, the first ones, as before.
+            const bool planned = !tile_plan_.empty() && steady_ms() - tile_plan_ms_ <= kTilePlanMs;
+            std::vector<std::string> wanted = cams;
+            if (planned)
+            {
+                wanted.clear();
+                for (const grid::Want &w : tile_plan_)
+                    wanted.push_back(w.user_id);
+            }
+            live = pages::live_list(viewer_.user(), wanted, cams, live_sent_, !planned);
         }
-        if (post)
-            http(port_, "POST", "/api/video_focus", front ? "{\"focused\":true}" : "{\"focused\":false}", 4096, 1000);
+        // The beat carries the list, so it also goes at once when the list changes.
+        if (post || (front && live != live_sent_))
+        {
+            std::string ids;
+            for (const std::string &u : live)
+                ids += (ids.empty() ? "" : ",") + u;
+            http(port_, "POST", "/api/video_focus",
+                 front ? "{\"focused\":true,\"live\":\"" + ids + "\"}" : "{\"focused\":false}", 4096, 1000);
+            live_sent_ = front ? live : std::vector<std::string>{};
+        }
         if (!front)
             mode = VMODE_OFF; // tiles drop, nothing fetched
         bool thumb = false;
@@ -1625,19 +1645,9 @@ void Client::run_video()
             viewer_.tick(now);
             if (!front && viewer_.state() != VideoViewer::State::idle)
                 viewer_.stop();
-            // The call grid's plan, while fresh: only its cameras, in its order (at most four); no plan
-            // (an older screen, the grid not on screen): every camera, first four, as before.
             const bool planned = !tile_plan_.empty() && now - tile_plan_ms_ <= kTilePlanMs;
-            std::vector<std::string> wanted = cams;
-            if (planned)
-            {
-                wanted.clear();
-                for (const grid::Want &w : tile_plan_)
-                    if (std::find(cams.begin(), cams.end(), w.user_id) != cams.end())
-                        wanted.push_back(w.user_id);
-            }
-            std::vector<const char *> ids;
-            for (const std::string &c : wanted)
+            std::vector<const char *> ids; // exactly what the core was told; the watched one is the viewer's
+            for (const std::string &c : live)
                 ids.push_back(c.c_str());
             vthumbs_sync(&thumbs_, mode, ids.data(), static_cast<int>(ids.size()), viewer_.user().c_str(), now);
             for (auto it = thumb_frames_.begin(); it != thumb_frames_.end();) // tiles that went: frames go

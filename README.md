@@ -88,6 +88,9 @@ Compared with upstream dcord. Each line carries a status:
 - **Quality Auto / 720p / 1080p** (R1). Auto steps up and down with how well the console keeps up. 720p decoding is on
   record, 1080p is not. [unverified]
 - **Full-screen camera**: L1 on a person with a camera on. [unverified]
+- **Big calls** (new after ovl26, not in the released build): more than 12 people are pages (L2 / R2), cameras first, nobody
+  behind a "+N". At most 4 cameras are decoded at once (`VLIVE_BUDGET` in `src/video_live.h`); on a page with more they take
+  turns, the rest keep their last picture. L1 opens any of them full screen. Host tests with 20 and 40 people. [unverified]
 - **Vertical video stays upright**: the picture is turned the way its sender says. [unverified]
 - **Camera and screen share told apart**, with CAM, LIVE and SCREEN marks. [unverified]
 - **Video off switch**: Settings, Voice, Video feeds: Off, Thumbnails only (default) or Full. [unverified]

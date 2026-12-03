@@ -135,11 +135,12 @@ int main(void)
     assert((ssize_t)peak - (ssize_t)base < 262144);
     assert(vmap_used() == 3);
 
-    // Past every ceiling: 150 people, 100 cameras. Refused quietly, the first ones are still heard.
-    for (int i = 0; i < 150; i++) {
+    // Past every ceiling: 150 people, 300 cameras. Refused quietly, the first ones are still heard.
+    for (int i = 0; i < 300; i++) {
         char id[VAU_ID];
         snprintf(id, sizeof id, "%d", 5000 + i);
-        vau_map_ssrc(20000u + (unsigned)i, id);
+        if (i < 150)
+            vau_map_ssrc(20000u + (unsigned)i, id);
         voice_video_user v = {.audio_ssrc = 1, .video_ssrc = 30000u + (unsigned)i, .rtx_ssrc = 40000u + (unsigned)i};
         snprintf(v.user_id, sizeof v.user_id, "%d", 5000 + i);
         vau_video_map(&v);
