@@ -49,6 +49,10 @@ int overlay_line(char *out, int cap, char state, char me, int glance, const char
 // The names overlay_audio_field shows for the app/relay route (choice 1), per direction: the
 // Call output / Call input device (audio_route.h). NULL restores "TV / Controller".
 void overlay_audio_app_names(const char *output, const char *input);
+// For overlay_audio_field: pref usb_headset (USB devices it cannot use are sent as choice 5, shown but not
+// pickable; an overlay that predates it skips them), and whether the USB scan has no full result yet.
+// -1 (the start value): every device can be picked.
+void overlay_audio_usb_mode(int mode, int scanning);
 int overlay_audio_field(char *out, int cap, int controller, const char *bt_name, int bt_mic,
                         const usb_headset_device *usb, int count, int speaker, int microphone, int out_vid, int out_pid, int in_vid, int in_pid,
                         const char *output_owner, const char *input_owner);

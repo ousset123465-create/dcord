@@ -79,6 +79,19 @@ constexpr app::TourStep kTour[] = {
     {0.6f, 0, Direction::none, "settings-voice"},
     {0.4f, 0, Direction::right},
     {0.6f, 0, Direction::none, "settings-voice-help"},
+    {0.4f, action_bit(Action::confirm)}, // Call output's list, on the headset the PS5 holds
+    {0.4f, 0, Direction::up},
+    {0.6f, 0, Direction::none, "settings-voice-devices"},
+    {0.4f, action_bit(Action::confirm)}, // explains, changes nothing
+    {0.6f, 0, Direction::none, "settings-voice-held"},
+    {0.4f, 0, Direction::down},
+    {0.4f, 0, Direction::down}, // USB audio
+    {0.6f, 0, Direction::none, "settings-voice-usb"},
+    {0.4f, 0, Direction::down}, // Refresh audio devices
+    {0.4f, 0, Direction::down}, // Test microphone
+    {0.4f, action_bit(Action::confirm)},
+    {0.6f, 0, Direction::none, "settings-mic-test"},
+    {0.4f, action_bit(Action::back)},
     {0.4f, action_bit(Action::back)},
 
     {0.4f, 0, Direction::down}, // Headsets
@@ -453,6 +466,12 @@ class DiscordApp final : public app::Concept
                 fade_.snap(0.0f);
             }
             context_.settings_changed |= changed;
+            if (route_ == Route::settings && settings_.audio_shown())
+            {
+                discord::Request r;
+                r.kind = discord::Request::Kind::audio_watch;
+                requests.push_back(r);
+            }
             if (settings_.take_update_dialog())
                 update_.open();
         }

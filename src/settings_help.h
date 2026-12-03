@@ -33,18 +33,26 @@ static const struct SettingHelp kSettingHelp[] = {
      "Turns down only the people in your call, on every output. The game's sound stays as it is; "
      "use the PS5's volume for that."},
     {"headset_volume", "Headset volume",
-     "Volume of USB and Bluetooth headsets. For TV / Controller, use the PS5's own volume."},
+     "Volume of headsets Dcord plays to itself. For the console default, use the PS5's own volume."},
     {"call_game_audio", "Game sound during calls",
      "Game sound in a USB or Bluetooth headset while you are in a call. Lowered while talking turns "
      "the game down whenever someone speaks. Off plays only the call."},
     {"audio_out_device", "Call output",
-     "Where you hear the call. TV / console speakers follows the PS5's Settings > Sound. Controller "
-     "plays it on the controller's headphones or speaker so the game stays on the TV. A headset that "
-     "is not connected falls back to Automatic until it is back. Applies at once, and to every call."},
+     "Where you hear the call. Console default plays on the device chosen in PS5 Settings > "
+     "Sound > Output Device: apps cannot pick it. Controller plays on the controller and needs the "
+     "overlay. A headset the PS5 is using is listed, but not selectable."},
     {"audio_in_device", "Call input",
-     "The microphone others hear, chosen apart from Call output: for example the controller mic while "
-     "the call plays on the TV. Controller mic is the PS5's chat mic. Automatic uses the headset that "
-     "has the call sound, else the controller mic."},
+     "The microphone others hear, chosen apart from Call output. Console microphone is the one "
+     "chosen in PS5 Settings > Sound > Microphone. Automatic uses the headset that has the call "
+     "sound, else the console microphone."},
+    {"usb_status", "USB audio",
+     "USB headsets and microphones plugged into the PS5, updated as you plug and unplug. PS5 is "
+     "using it means the PS5 runs the device, not that it is the chosen output."},
+    {"usb_refresh", "Refresh audio devices",
+     "Scans the USB ports now. Opening this page does it too, and it repeats every second."},
+    {"mic_test", "Test microphone",
+     "Shows whether the PS5's default microphone hears you. Nothing is recorded or sent. Not "
+     "available during a call."},
     {"discord_audio_target", "Discord audio",
      "Console output follows Settings > Sound. Controller plays the call on the controller's speaker "
      "or headphone jack so the game can stay on the TV. Without a controller it falls back to the console."},
@@ -77,7 +85,7 @@ static const struct SettingHelp kSettingHelp[] = {
 
     // Overlay
     {"overlay", "Overlay",
-     "Shows your call on top of games: who is talking, the overlay menu, and TV / Controller audio "
+     "Shows your call on top of games: who is talking, the overlay menu, and the call's console audio "
      "while you play. Turning it on reloads the home screen once."},
     {"overlay_open", "Overlay button",
      "How you open the overlay menu in a game: hold Options, or a combo of 2 or more buttons. "
@@ -101,11 +109,11 @@ static const struct SettingHelp kSettingHelp[] = {
      "Hold 2 or more buttons together for 2 seconds to make them the overlay button. Holding "
      "Circle alone cancels."},
     {"input", "Input",
-     "The microphone the call uses. Automatic picks for you. TV / Controller uses the PS5's own "
-     "microphone."},
+     "The microphone the call uses. Automatic picks for you. Console mic is the one chosen in "
+     "PS5 Settings > Sound > Microphone."},
     {"output", "Output",
-     "Where you hear the call. Automatic picks for you. TV / Controller uses the PS5's own audio: "
-     "the TV, or headphones in the controller."},
+     "Where you hear the call. Automatic picks for you. Console plays on the device chosen in "
+     "PS5 Settings > Sound > Output Device."},
 
     // Notifications
     {"notify_dm", "DMs and mentions",

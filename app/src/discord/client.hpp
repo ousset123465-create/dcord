@@ -176,6 +176,8 @@ class Client
     // whenever the snapshot's account part was dropped, so the next poll gets it whole.
     std::atomic<long long> chat_version_{-1};
     std::int64_t last_mentions_ms_ = 0;
+    std::atomic<bool> audio_scan_queued_{false}; // one Request::audio_scan in the queue at a time
+    std::atomic<std::int64_t> audio_watch_ms_{0}; // steady: until then /api/voice is read each second (Request::audio_watch)
     std::int64_t last_voice_ms_ = 0; // a voice command zeroes it: the state comes back at once
     std::uint64_t notice_seq_ = 0; // Notice::seq, under mutex_
     // Smallest message age seen: the console clock's offset from Discord's (a PS5 off PSN can

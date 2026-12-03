@@ -321,6 +321,15 @@ int main(){
     assert(st.audio_vid[0]==4660&&st.audio_pid[0]==22136);
     row=4;on_pad(0x80,0,0,b);on_pad(0x8,0,0,b);on_pad(0x80,0,0,b);
     assert(!std::strcmp(sent,"set speaker 1"));
+    // A headset the PS5 holds (choice 5): listed, the note says why, Cross sends nothing and the list stays.
+    on_text("3|c|o|1||0|Raid Night|1:00|720p|0.7.5.1.0.3.1.1.1.0.0.1.1|1~~|11~~Mira~-|0.0;in:0:0.0.0~Automatic;out:0:0.0.0~Automatic,1.0.0~Console (PS5 Settings),5.2385.5828~PS5 uses HyperX Cloud Flight",b);
+    row=4;sent[0]=0;on_pad(0x80,0,0,b);
+    assert(expanded&&!std::strcmp(sent,"usb scan")); // opening the list scans once
+    sent[0]=0;on_pad(0x8,0,0,b);on_pad(0x8,0,0,b);
+    assert(shows("PS5 uses HyperX Cloud Flight")&&shows("The PS5 controls this headset")&&shows("Change it in PS5 Settings > Sound"));
+    on_pad(0x80,0,0,b);assert(!sent[0]&&expanded&&!audio_pick.active);
+    on_pad(0x40,0,0,b);assert(!expanded);
+    on_text("3|c|o|1||0|Raid Night|1:00|720p|0.7.5.1.0.3.1.1.1.0.0.1.1|1~~|11~~Mira~-|0.0;in:1:0.0.0~Automatic,3.0.0~AirPods,4.4660.22136~USB mic;out:0:0.0.0~Automatic,1.0.0~TV / Controller",b);
     row=3;on_pad(0x80,0,0,b);option=2;
     on_text("3|c|o|1||0|Raid Night|1:00|720p|0.7.5.1.0.3.1.1.1.0.0.1.1|1~~|11~~Mira~-",b);
     assert(expanded&&option==1&&shows("Automatic")&&shows("TV / Controller")&&!shows("USB mic")); // Hot unplug / old core.

@@ -179,6 +179,20 @@ void overlay_audio_app_names(const char *output, const char *input)
     app_route_name[1] = input ? input : "TV / Controller";
 }
 
+static int audio_usb_mode = -1, audio_usb_scanning;
+
+void overlay_audio_usb_mode(int mode, int scanning)
+{
+    audio_usb_mode = mode;
+    audio_usb_scanning = scanning;
+}
+
+// As the app's usb_selectable (call_devices.hpp): Automatic leaves PS5-held headsets alone, Off all.
+static int audio_usb_usable(const usb_headset_device *d)
+{
+    return audio_usb_mode < 0 || (audio_usb_mode != 3 && !(d->kernel_driver_attached && audio_usb_mode == 0));
+}
+
 // Trailing audio field: out_vid.out_pid.in_vid.in_pid;in:selected:choice.vid.pid~name,...;out:selected:...
 // Names are UTF-8 bytes percent-escaped into ASCII; six options per direction.
 // Choice 0 includes the effective device, up to 39 bytes; other names use up to 28.
@@ -195,7 +209,7 @@ int overlay_audio_field(char *out, int cap, int controller, const char *bt_name,
     for (int input = 1; input >= 0; input--) {
         const int vid = input ? in_vid : out_vid, pid = input ? in_pid : out_pid;
         struct { int choice, vid, pid; const char *name; } options[6] = {{0, 0, 0, "Automatic"}};
-        char automatic[40] = "Automatic", usb_name[32];
+        char automatic[40] = "Automatic", usb_name[32], held[6][40];
         const char *owner = input ? input_owner : output_owner;
         const char *active = NULL;
         if (owner && !strcmp(owner, "app")) active = app_route_name[input];
@@ -223,11 +237,21 @@ int overlay_audio_field(char *out, int cap, int controller, const char *bt_name,
         if (controller) { options[n].choice = 2; options[n++].name = "USB controller"; }
         for (int pass = 0; pass < 2; pass++) // Keep the saved device visible within the six-option limit.
             for (int i = 0; i < count && n < 6; i++)
-                if ((usb[i].vid == vid && usb[i].pid == pid) == (pass == 0) &&
+                if ((usb[i].vid == vid && usb[i].pid == pid) == (pass == 0) && audio_usb_usable(&usb[i]) &&
                     (input ? usb[i].can_record : usb[i].can_play)) {
                     options[n].choice = 4; options[n].vid = usb[i].vid; options[n].pid = usb[i].pid;
                     options[n++].name = usb[i].name[0] ? usb[i].name : "USB audio";
                 }
+        for (int i = 0; i < count && n < 6; i++) // for information: the PS5 has it, or USB headset is Off
+            if (!audio_usb_usable(&usb[i]) && (input ? usb[i].can_record : usb[i].can_play)) {
+                snprintf(held[n], sizeof held[n], "%s%.30s", usb[i].kernel_driver_attached ? "PS5 uses " : "USB Off: ",
+                         usb[i].name[0] ? usb[i].name : "USB audio");
+                options[n].choice = 5; options[n].vid = usb[i].vid; options[n].pid = usb[i].pid;
+                options[n].name = held[n]; n++;
+            }
+        if (audio_usb_scanning && !count && n < 6) {
+            options[n].choice = 5; options[n++].name = "Scanning for devices...";
+        }
         for (int i = 0; i < n; i++)
             if (options[i].choice == (input ? microphone : speaker) &&
                 (options[i].choice != 4 || (options[i].vid == vid && options[i].pid == pid))) selected = i;
@@ -752,8 +776,9 @@ static void compose(char *line, int cap, time_t *live_since)
                        prefs_get("discord_audio_target"), prefs_get("microphone"), &route);
     overlay_audio_app_names(route.out_port == AUDIO_PORT_PADSPK     ? "Controller speaker only"
                             : route.out_port == AUDIO_PORT_PERSONAL ? "Controller (phones/speaker)"
-                                                                    : "TV / console speakers",
-                            "Controller mic");
+                                                                    : "Console (PS5 Settings)",
+                            "Console mic (PS5 Settings)");
+    overlay_audio_usb_mode(prefs_get("usb_headset"), usb_headset_scanning());
     overlay_audio_field(audio, sizeof audio, cv_available(), bt_name,
         mic && strcmp(mic, "failed") && strcmp(mic, "console"), usb, usb_count,
         prefs_get("speaker"), prefs_get("microphone"), prefs_get("usb_out_vid"), prefs_get("usb_out_pid"),
@@ -1321,6 +1346,8 @@ static void run_command(const char *what)
         r = lists_join(what + 5, &why); // the Voice tab: a channel, or a friend's call
     else if (strcmp(what, "lists") == 0)
         lists_force = 1; // the Voice tab opened with no list yet
+    else if (strcmp(what, "usb scan") == 0)
+        usb_headset_rescan(); // the Input or Output list opened
     else if (strncmp(what, "set ", 4) == 0) {
         // The mini settings: only these keys (cmd.bin is written by the overlay).
         static const char *const allowed[] = {"golive_quality", "mic_gain",     "call_volume",   "overlay_glance",

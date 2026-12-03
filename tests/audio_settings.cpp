@@ -187,7 +187,7 @@ int main()
         // Section Down+Cross must only move, then a fresh Cross enters Voice.
         step(Direction::down, hui::action_bit(Action::confirm));
         cross();
-        step(Direction::down); step(Direction::down); // past Call output and Call input
+        for (int i = 0; i < 5; ++i) step(Direction::down); // past the devices, Refresh and the microphone test
         step(Direction::right); // microphone gain slider, proving row focus was not entered early
         assert(requests.size() == 1 && requests[0].content == "mic_gain");
         back();
@@ -264,8 +264,8 @@ int main()
         discord::Snapshot s;
         auto names = [](const std::vector<discord::CallDevice> &d) { std::string all; for (const auto &x : d) all += x.name + "|"; return all; };
         assert(names(discord::call_devices(s, false)) ==
-               "Automatic|TV / console speakers|Controller (headphones or speaker)|Controller speaker only|");
-        assert(names(discord::call_devices(s, true)) == "Automatic|Controller mic|");
+               "Automatic|Console default (PS5 Settings)|Controller (headphones or speaker)|Controller speaker only|");
+        assert(names(discord::call_devices(s, true)) == "Automatic|Console microphone (PS5 Settings)|");
         // Older prefs map onto the devices (no audio_*_device from an older core).
         s.prefs.speaker = 1; s.prefs.discord_audio_target = 1; s.prefs.microphone = 1;
         assert(discord::call_device_selected(s, false, discord::call_devices(s, false)) == 2);
@@ -276,11 +276,11 @@ int main()
         s.voice.usb_devices.push_back({0x046d, 0x0a8f, "Desk headset", true, true, false, false, "", false, false});
         s.voice.usb_devices.push_back({0x1234, 0x0001, "", true, false, false, false, "", false, false});
         s.bt.name = "Buds"; s.bt.mic = "ok";
-        assert(names(discord::call_devices(s, false)) == "Automatic|TV / console speakers|Controller (headphones or speaker)|"
+        assert(names(discord::call_devices(s, false)) == "Automatic|Console default (PS5 Settings)|Controller (headphones or speaker)|"
                                                        "Controller speaker only|Buds|Desk headset|USB audio 1234:0001|");
-        assert(names(discord::call_devices(s, true)) == "Automatic|Controller mic|Buds mic|Desk headset mic|");
+        assert(names(discord::call_devices(s, true)) == "Automatic|Console microphone (PS5 Settings)|Buds mic|Desk headset mic|");
         s.bt.mic = "failed"; // the headset mic did not start: not offered as an input
-        assert(names(discord::call_devices(s, true)) == "Automatic|Controller mic|Desk headset mic|");
+        assert(names(discord::call_devices(s, true)) == "Automatic|Console microphone (PS5 Settings)|Desk headset mic|");
         // USB headset mic + TV speakers: the pick sends the USB id, the older key, then the device.
         const auto in = discord::call_devices(s, true);
         const auto picks = discord::call_device_prefs(true, in[2]);
@@ -301,14 +301,15 @@ int main()
         s.prefs.speaker = 0; s.prefs.discord_audio_target = 0;
         s.voice.state = discord::VoiceState::connected;
         s.voice.speaker.effective = "app";
-        assert(discord::call_devices(s, false)[0].name == "Automatic (TV / console speakers)");
+        assert(discord::call_devices(s, false)[0].name == "Automatic (Console default (PS5 Settings))");
         s.prefs.speaker = 1; s.prefs.discord_audio_target = 1;
         assert(discord::call_device_active(s, false) == "Controller (headphones or speaker)");
         s.voice.microphone.effective = "app";
-        assert(discord::call_device_active(s, true) == "Controller mic");
+        assert(discord::call_device_active(s, true) == "Console microphone (PS5 Settings)");
         hui::Settings app;
         const auto rows = screens::rows_for(1, s, app, "test");
-        assert(rows[0].desc == "In this call: Controller (headphones or speaker)" && rows[1].desc == "In this call: Controller mic");
+        assert(rows[0].desc == "In this call: Controller (headphones or speaker)\nNo USB headset connected" &&
+               rows[1].desc == "In this call: Console microphone (PS5 Settings)\nNot connected: the call uses Automatic until it is back");
         // The new pref, when the model has it, wins over the older keys; unknown ids read Automatic.
         [](auto prefs) { // generic: the branch for a model without the fields is never instantiated
             if constexpr (requires { prefs.audio_out_device; prefs.audio_in_device; }) {
@@ -376,32 +377,32 @@ int main()
     const auto preview = screens::settings_layout(false), focused = screens::settings_layout(true);
     assert(focused.section_width == 96 && focused.row_width > preview.row_width);
     auto voice_rows = screens::rows_for(1, s, app, "test");
-    const char *voice[] = {"Call output", "Call input", "Microphone volume", "Microphone sensitivity", "Call volume",
+    const char *voice[] = {"Call output", "Call input", "USB audio", "Refresh audio devices", "Test microphone", "Microphone volume", "Microphone sensitivity", "Call volume",
                           "Headset volume", "Game sound during calls", "Mute TV when using a headset"};
-    assert(voice_rows.size()==9);
+    assert(voice_rows.size()==12);
     // The one video switch closes the Voice section and keeps its description (src/video_policy.h).
-    assert(voice_rows[8].title=="Video feeds" && !std::strcmp(voice_rows[8].key,"video_mode"));
-    assert(voice_rows[8].kind==screens::Kind::choice && voice_rows[8].count==3 && voice_rows[8].value=="Thumbnails only");
-    assert(voice_rows[8].desc.rfind("Off: no video at all.",0)==0 && voice_rows[8].help_id==voice_rows[8].key);
+    assert(voice_rows[11].title=="Video feeds" && !std::strcmp(voice_rows[11].key,"video_mode"));
+    assert(voice_rows[11].kind==screens::Kind::choice && voice_rows[11].count==3 && voice_rows[11].value=="Thumbnails only");
+    assert(voice_rows[11].desc.rfind("Off: no video at all.",0)==0 && voice_rows[11].help_id==voice_rows[11].key);
     s.prefs.video_mode=2;
-    assert(screens::rows_for(1,s,app,"test")[8].value=="Full");
+    assert(screens::rows_for(1,s,app,"test")[11].value=="Full");
     s.prefs.video_mode=0;
-    assert(screens::rows_for(1,s,app,"test")[8].value=="Off");
+    assert(screens::rows_for(1,s,app,"test")[11].value=="Off");
     s.prefs.video_mode=1;
     // Call output / Call input: real device names, Automatic first, one pick sends the device.
     {
         auto out_row = voice_rows[0], in_row = voice_rows[1];
         assert(!std::strcmp(out_row.key, "audio_out_device") && !std::strcmp(in_row.key, "audio_in_device"));
         assert(out_row.kind == screens::Kind::choice && out_row.count == 4 && out_row.value == "Automatic");
-        assert(!std::strcmp(out_row.options[1], "TV / console speakers"));
+        assert(!std::strcmp(out_row.options[1], "Console default (PS5 Settings)"));
         assert(!std::strcmp(out_row.options[2], "Controller (headphones or speaker)"));
         assert(!std::strcmp(out_row.options[3], "Controller speaker only"));
-        assert(in_row.count == 2 && !std::strcmp(in_row.options[1], "Controller mic") && in_row.value == "Automatic");
+        assert(in_row.count == 2 && !std::strcmp(in_row.options[1], "Console microphone (PS5 Settings)") && in_row.value == "Automatic");
         assert(setting_help_entry("audio_out_device") && setting_help_entry("audio_in_device"));
     }
-    for (unsigned i=0;i<8;++i) {
-        assert(voice_rows[i].title==voice[i] && voice_rows[i].desc.empty());
-        assert(voice_rows[i].help_id==voice_rows[i].key);
+    for (unsigned i=0;i<11;++i) {
+        assert(voice_rows[i].title==voice[i] && voice_rows[i].desc.empty()==(i>2)); // the first three: live status
+        assert(setting_help_entry(voice_rows[i].help_id) && (!voice_rows[i].key || voice_rows[i].help_id==voice_rows[i].key));
     }
     assert(screens::focusable(screens::rows_for(7,s,app,"test")[1])); // info rows have help too.
     s.prefs.overlay_open=1;s.prefs.overlay_combo=0;

@@ -19,7 +19,7 @@ extern "C" {
 enum {
     AUDIO_OUT_LEGACY = -1,      // follow speaker + discord_audio_target (older prefs files)
     AUDIO_OUT_AUTO = 0,         // Automatic: USB audio, then Bluetooth, then the TV
-    AUDIO_OUT_TV = 1,           // console output, sceAudioOut MAIN (follows PS5 Settings > Sound)
+    AUDIO_OUT_TV = 1,           // console default, sceAudioOut MAIN: the PS5 picks the device (Settings > Sound)
     AUDIO_OUT_CONTROLLER = 2,   // controller headphones or speaker, sceAudioOut PERSONAL (proven: Go Live)
     AUDIO_OUT_PAD_SPEAKER = 3,  // controller's built-in speaker only, sceAudioOut PADSPK (HYPOTHESIS)
     AUDIO_OUT_BLUETOOTH = 4,    // the core's Bluetooth headset
@@ -132,7 +132,7 @@ static inline const char *audio_out_name(int out_device)
 {
     switch (out_device) {
     case AUDIO_OUT_AUTO: return "Automatic";
-    case AUDIO_OUT_TV: return "TV / console speakers";
+    case AUDIO_OUT_TV: return "Console default (PS5 Settings)";
     case AUDIO_OUT_CONTROLLER: return "Controller (headphones or speaker)";
     case AUDIO_OUT_PAD_SPEAKER: return "Controller speaker only";
     case AUDIO_OUT_BLUETOOTH: return "Bluetooth headset";
@@ -145,7 +145,7 @@ static inline const char *audio_in_name(int in_device)
 {
     switch (in_device) {
     case AUDIO_IN_AUTO: return "Automatic";
-    case AUDIO_IN_CONTROLLER: return "Controller mic";
+    case AUDIO_IN_CONTROLLER: return "Console microphone (PS5 Settings)";
     case AUDIO_IN_BLUETOOTH: return "Bluetooth headset mic";
     case AUDIO_IN_USB: return "USB audio device mic";
     default: return "Unknown";

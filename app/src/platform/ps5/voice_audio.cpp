@@ -236,12 +236,12 @@ void VoiceAudio::mic_run()
     bool probed = false; // once, while nothing needs the mic (not on the UI thread)
     while (!stop_.load(std::memory_order_relaxed))
     {
-        if (!probed && !want_mic_.load(std::memory_order_relaxed) && !recording_.load(std::memory_order_relaxed))
+        if (!probed && !mic_gate_.wanted())
         {
             probed = true;
             probe_audio_devices(user_);
         }
-        if (!want_mic_.load(std::memory_order_relaxed) && !recording_.load(std::memory_order_relaxed))
+        if (!mic_gate_.wanted())
         {
             if (handle >= 0)
             {
@@ -269,17 +269,20 @@ void VoiceAudio::mic_run()
                     sys::log("[HUI] voice mic open failed handle=0x%08x",
                              static_cast<unsigned>(handle));
                 reported = true;
+                mic_gate_.failed(handle);
                 handle = -1;
                 retry_at = sys::monotonic_us() + 2000000;
                 continue;
             }
             reported = false;
-            sys::log("[HUI] voice mic open handle=%d", handle);
+            mic_gate_.opened();
+            sys::log("[HUI] voice mic open handle=%d%s", handle, mic_gate_.testing() ? " (microphone test, nothing is sent)" : "");
         }
         const int rc = mic_api().input(handle, grain);
         if (rc < 0)
         {
             sys::log("[HUI] voice mic read failed rc=0x%08x", static_cast<unsigned>(rc));
+            mic_gate_.failed(rc);
             mic_api().close(handle);
             handle = -1;
             retry_at = sys::monotonic_us() + 1000000;
@@ -290,13 +293,14 @@ void VoiceAudio::mic_run()
             sum_sq += static_cast<double>(s) * s;
         const float rms = static_cast<float>(std::sqrt(sum_sq / kGrainFrames));
         level_.store(std::fmin(1.0f, rms / kLevelFullScale), std::memory_order_relaxed);
-        if (recording_.load(std::memory_order_relaxed))
+        mic_gate_.grain(rms);
+        if (mic_gate_.recording())
         {
             std::lock_guard<std::mutex> lock(record_mutex_);
             if (record_.size() + kGrainFrames <= kRecordMax)
                 record_.insert(record_.end(), grain, grain + kGrainFrames);
         }
-        if (want_mic_.load(std::memory_order_relaxed)) // only the call's mic goes to the call
+        if (mic_gate_.publish()) // only the call's mic goes to the call
             mic_ring_.push(grain, kGrainFrames);
     }
     if (handle >= 0)
@@ -321,7 +325,7 @@ void VoiceAudio::link_run()
             return;
         sys::log("[HUI] voice link 5 s: recv %zu B, to playback %zu frames, mic sent %zu B, want mic=%d play=%d, "
                  "buffered %zu",
-                 st_recv, st_played, st_sent, want_mic_.load() ? 1 : 0, want_playback_.load() ? 1 : 0,
+                 st_recv, st_played, st_sent, mic_gate_.publish() ? 1 : 0, want_playback_.load() ? 1 : 0,
                  playback_.available());
         st_recv = st_played = st_sent = 0;
         st_at = now;

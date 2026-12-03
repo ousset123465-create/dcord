@@ -922,6 +922,20 @@ static void test_overlay_line(void)
     assert(strstr(line, ";in:1:0.0.0~Automatic,1.0.0~Controller mic"));
     assert(strstr(line, ";out:0:0.0.0~Automatic (Controller speaker only),1.0.0~Controller speaker only"));
     overlay_audio_app_names(NULL, NULL);
+    // A headset the PS5 holds is shown as choice 5 (not pickable) on Automatic and Off, choice 4 otherwise.
+    usb_headset_device ps5_usb = {.vid = 0x0951, .pid = 0x16c4, .can_play = 1, .kernel_driver_attached = 1};
+    snprintf(ps5_usb.name, sizeof ps5_usb.name, "HyperX Cloud Flight Wireless Headset");
+    for (int mode = 0; mode < 4; mode++) {
+        overlay_audio_usb_mode(mode, 1);
+        overlay_audio_field(line, sizeof line, 0, "", 0, &ps5_usb, 1, 4, 0, 0x0951, 0x16c4, 0, 0, NULL, NULL);
+        assert(!!strstr(line, ",5.2385.5828~PS5 uses HyperX Cloud Flight") == (mode == 0 || mode == 3));
+        assert(!!strstr(line, ",4.2385.5828~HyperX") == (mode == 1 || mode == 2));
+        assert(!!strstr(line, ";out:0:") == (mode == 0 || mode == 3)); // not usable: Automatic, as the core plays it
+        assert(!strstr(line, "Scanning"));
+    }
+    overlay_audio_field(line, sizeof line, 0, "", 0, usb, 0, 0, 0, 0, 0, 0, 0, NULL, NULL);
+    assert(strstr(line, "5.0.0~Scanning for devices..."));
+    overlay_audio_usb_mode(-1, 0);
     overlay_audio_field(line, sizeof line, 1, "", 0, usb, 0, 2, 2, 0, 0, 0, 0, "app", "app");
     assert(strstr(line, ";in:1:") && strstr(line, ";out:1:") && !strstr(line, "USB controller"));
     const char *long_bt = "xxxxxxxxxxxxxxxxxxxxxxxxxxé long"; // 26 ASCII bytes, then a split UTF-8 character.

@@ -515,7 +515,7 @@ void parse_audio(const char* text,State& s){
             q=last<end?last+1:last;
             const int original=index++;
             AudioOption d;
-            if(!audio_number(entry,last,4,'.',d.choice)||
+            if(!audio_number(entry,last,5,'.',d.choice)||
                !audio_number(entry,last,65535,'.',d.vid)||!audio_number(entry,last,65535,'~',d.pid)||
                last-entry>=128)continue;
             char name[128];std::memcpy(name,entry,std::size_t(last-entry));name[last-entry]=0;
@@ -723,6 +723,14 @@ int setting_at(const Tab& t,int at){
 // The highlighted Quality choice needs Nitro (or a boosted server): a note, shown when going
 // up from 720p · 30 fps.
 bool nitro_choice(){return expanded&&setting_at(kTabs[tab],row)==0&&option>0&&st.set[0]==0;}
+// The highlighted Input/Output choice is only listed (choice 5): the PS5 has it, USB headset is Off, or
+// the core still scans.
+const AudioOption* held_choice(){
+    const int s=setting_at(kTabs[tab],row);
+    if(!expanded||(s!=kInput&&s!=kOutput))return nullptr;
+    const AudioList& list=st.audio[s==kOutput];
+    return option>=0&&option<list.count&&list.options[option].choice==5?&list.options[option]:nullptr;
+}
 constexpr float kNoteH=76;
 
 int combo_lines(char (&lines)[8][64]){
@@ -820,7 +828,7 @@ float settings_end(){
         char lines[8][64]={};const int n=combo_lines(lines);
         return (recording?kItemY:end_of_combo_rows())+n*32;
     }
-    return end+(nitro_choice()?kNoteH:0);
+    return end+(nitro_choice()||held_choice()?kNoteH:0);
 }
 
 void render_settings(Builder& b){
@@ -888,12 +896,17 @@ void render_settings(Builder& b){
     show(b,drop_bg,settings&&expanded);show(b,drop_on,settings&&expanded);
     show(b,drop_check,settings&&expanded&&current<count);
     for(int j=0;j<kOptions;j++)show(b,drop_word[j],settings&&expanded&&j<count);
-    const bool note=settings&&nitro_choice();
+    const AudioOption* held=settings?held_choice():nullptr;
+    const bool note=settings&&(nitro_choice()||held);
     if(note){
         const float ny=dy+12+kOptionH*count+12;
         b.set_rect(nitro_note[0],{kRowX+22,ny,kRowW-44,30});
         b.set_rect(nitro_note[1],{kRowX+22,ny+32,kRowW-44,30});
-        b.set_text(nitro_note[1],"Without them it may lag or fail for viewers");
+        const bool off=held&&!std::strncmp(held->name,"USB Off",7),scan=held&&!std::strncmp(held->name,"Scanning",8);
+        b.set_text(nitro_note[0],!held?"Needs Nitro or a boosted server":off?"USB headset is Off in Dcord":
+                   scan?"Looking for USB audio devices":"The PS5 controls this headset");
+        b.set_text(nitro_note[1],!held?"Without them it may lag or fail for viewers":off?"Turn it on in Settings, Headsets":
+                   scan?"This takes about two seconds":"Change it in PS5 Settings > Sound");
         b.set_text_style(nitro_note[1],19,0,kDim,0);}
     show(b,nitro_note[0],note);show(b,nitro_note[1],note);
     char lines[8][64]={};
@@ -1886,6 +1899,7 @@ void settings_pad(std::uint32_t down,Builder& b){
                 const int dir=s==kOutput;
                 if(option<st.audio[dir].count){
                     const AudioOption d=st.audio[dir].options[option];
+                    if(d.choice==5)return; // listed for information: the note says why, the list stays up
                     if(d.choice==4){audio_pick={true,dir,d,frame_now,frame_now+600};send_audio(b);}
                     else{
                         audio_pick.active=false;
@@ -1922,7 +1936,8 @@ void settings_pad(std::uint32_t down,Builder& b){
         else if(can_open(s)){
             const char* names[kOptions];int current=0;
             const int count=choices(s,names,current);
-            expanded=true;option=current<count?current:0;}}
+            expanded=true;option=current<count?current:0;
+            if(s==kInput||s==kOutput)b.send("usb scan");}} // one scan now, not at the next poll
     if(move||change||(down&kCross))render(b);
 }
 }  // namespace

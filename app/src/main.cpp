@@ -417,6 +417,14 @@ int main()
         sys::log("[HUI] sound rejected %s", error.c_str());
 
     const std::function<void(const discord::Request &)> submit = [&client, &voice_audio](const discord::Request &r) {
+        if (r.kind == discord::Request::Kind::mic_test) // stays in this process: no core, no channel
+        {
+            if (r.on)
+                voice_audio.ask_mic_test(sys::monotonic_us(), client.front());
+            else
+                voice_audio.stop_mic_test();
+            return;
+        }
         if (r.kind == discord::Request::Kind::voice_note_start)
         {
             voice_audio.start_recording();
@@ -601,6 +609,7 @@ int main()
             const bool hearing = !snapshot.voice.deafened;
             voice_audio.set_wanted(linked, linked && hearing && !snapshot.voice.muted && !snapshot.voice.system_mute, linked && hearing);
             snapshot.voice.mic_level = voice_audio.mic_level();
+            snapshot.mic_test = voice_audio.mic_test_level(sys::monotonic_us(), client.front());
         }
         for (discord::Client::Audio &a : client.take_audio())
         {

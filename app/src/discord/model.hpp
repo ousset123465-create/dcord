@@ -14,6 +14,8 @@
 #include <string>
 #include <vector>
 
+#include "discord/mic_test.hpp"
+
 namespace discord
 {
 
@@ -361,6 +363,7 @@ struct Voice
     bool controller_available = false; // USB cable or active controller PCM path
     AudioRoute speaker, microphone;
     std::vector<UsbAudioDevice> usb_devices;
+    bool usb_scanning = false; // the core has no result yet, a new device is settling, or a rescan was asked for
     std::string broadcast;        // Go Live: "off", "starting", "live", "error"
     std::string broadcast_error;  // why it stopped, when it did
     std::string replug;           // before Go Live: "ok", "replug" or "unknown" (bc_controller)
@@ -653,6 +656,7 @@ struct Snapshot
     Update update;
     Voice voice;
     Bluetooth bt;
+    MicLevel mic_test; // Settings' microphone test (main.cpp sets it each frame, never the core)
     bool overlay_relay = false;
     struct RelayPick
     {

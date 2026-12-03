@@ -106,7 +106,8 @@ Snapshot sample_snapshot()
     s.voice.paired = true; // the default hardware encoder needs no pairing
     s.voice.controller_available = true;
     s.voice.usb_devices = {{0x1234, 0x5678, "USB headset", true, true, false, false, ""},
-                           {0x1234, 0x5679, "USB microphone", false, true, false, false, ""}};
+                           {0x1234, 0x5679, "USB microphone", false, true, false, false, ""},
+                           {0x1234, 0x567a, "Example Cloud Wireless Gaming Headset", true, true, true, false, "PS5 is using it"}};
     s.prefs.usb_headset_vid = 0x1234;
     s.prefs.usb_headset_pid = 0x5678;
     s.voice.replug = "replug"; // the tour shows the question before Go Live

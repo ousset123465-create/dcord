@@ -78,6 +78,8 @@ class SettingsScreen
                 hui::ui::Feedback &feedback, std::vector<discord::Request> &requests,
                 hui::Settings &app_settings, bool &changed);
     void draw(const discord::Snapshot &snapshot, const hui::Settings &app_settings, DrawList &list) const;
+    // The Voice section shows the USB audio status: the app asks for it each second (Request::audio_watch).
+    bool audio_shown() const { return section_ == 1 || usb_open_; }
     // The Updates row asked for the update dialog (once per call).
     bool take_update_dialog() { return std::exchange(update_dialog_, false); }
 
@@ -128,6 +130,13 @@ class SettingsScreen
     float time_ = 0.0f;
     bool usb_open_ = false;
     int usb_at_ = 0;
+    bool audio_was_shown_ = false; // entering sends one Request::audio_scan
+    // "Test microphone": local capture only (discord/mic_test.hpp).
+    bool mic_open_ = false;
+    discord::MicTest mic_test_;
+    void update_mic(const discord::Snapshot &snapshot, const hui::InputFrame &input, float dt, hui::ui::Feedback &feedback,
+                    std::vector<discord::Request> &requests);
+    void draw_mic(const discord::Snapshot &snapshot, DrawList &list) const;
     // Account: typing a new display name or custom status on the app's keyboard
     // (discord/profile_settings.hpp checks it; ui_actions.hpp sends it).
     enum class Typing
@@ -138,7 +147,7 @@ class SettingsScreen
     };
     Typing typing_ = Typing::none;
     Keyboard keys_;
-    std::string profile_note_; // why the last change was refused or not sent
+    std::string profile_note_; // why the last change was refused or not sent (a picked headset the PS5 holds, too)
     float profile_note_left_ = 0.0f;
     bool update_typing(hui::ui::Feedback &feedback, std::vector<discord::Request> &requests, const hui::InputFrame &input,
                        float dt);
@@ -156,6 +165,7 @@ class SettingsScreen
     void update_pair(const discord::Snapshot &snapshot, const hui::InputFrame &input, hui::ui::Feedback &feedback,
                      std::vector<discord::Request> &requests);
     void start_pin();
+    void scan_audio(std::vector<discord::Request> &requests);
 };
 
 } // namespace screens

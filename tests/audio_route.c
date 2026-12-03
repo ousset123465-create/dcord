@@ -44,7 +44,7 @@ static int file_has(const char *path, const char *line)
 // Expected route for each device: legacy speaker choice and port, and legacy microphone choice.
 static const struct { int out, speaker, port, flags; const char *name; } outs[] = {
     {AUDIO_OUT_AUTO, ROUTE_PICK_AUTO, AUDIO_PORT_MAIN, 0, "Automatic"},
-    {AUDIO_OUT_TV, ROUTE_PICK_APP, AUDIO_PORT_MAIN, 0, "TV / console speakers"},
+    {AUDIO_OUT_TV, ROUTE_PICK_APP, AUDIO_PORT_MAIN, 0, "Console default (PS5 Settings)"},
     {AUDIO_OUT_CONTROLLER, ROUTE_PICK_APP, AUDIO_PORT_PERSONAL, AUDIO_RELAY_PERSONAL, "Controller (headphones or speaker)"},
     {AUDIO_OUT_PAD_SPEAKER, ROUTE_PICK_APP, AUDIO_PORT_PADSPK, AUDIO_RELAY_PERSONAL | AUDIO_RELAY_PADSPK, "Controller speaker only"},
     {AUDIO_OUT_BLUETOOTH, ROUTE_PICK_BT, AUDIO_PORT_MAIN, 0, "Bluetooth headset"},
@@ -52,7 +52,7 @@ static const struct { int out, speaker, port, flags; const char *name; } outs[] 
 };
 static const struct { int in, microphone; const char *name; } ins[] = {
     {AUDIO_IN_AUTO, ROUTE_PICK_AUTO, "Automatic"},
-    {AUDIO_IN_CONTROLLER, ROUTE_PICK_APP, "Controller mic"},
+    {AUDIO_IN_CONTROLLER, ROUTE_PICK_APP, "Console microphone (PS5 Settings)"},
     {AUDIO_IN_BLUETOOTH, ROUTE_PICK_BT, "Bluetooth headset mic"},
     {AUDIO_IN_USB, ROUTE_PICK_USB, "USB audio device mic"},
 };

@@ -31,10 +31,16 @@ int main()
                            {3, 4, "USB DAC", true, false, false, false, ""}};
     hui::ui::Feedback feedback;
     std::vector<discord::Request> requests;
+    int scans = 0;
     auto press = [&](hui::Action action) {
         hui::InputFrame input;
         input.pressed = hui::action_bit(action);
-        return room.update(s, input, 0.0f, feedback, requests);
+        const bool stay = room.update(s, input, 0.0f, feedback, requests);
+        // The panel's USB scan is counted, apart from what a pick sends.
+        for (auto it = requests.begin(); it != requests.end();)
+            if (it->kind == discord::Request::Kind::audio_scan) ++scans, it = requests.erase(it);
+            else ++it;
+        return stay;
     };
     auto move = [&](hui::Direction direction) {
         hui::InputFrame input;
@@ -44,7 +50,11 @@ int main()
     room.open("call");
     move(hui::Direction::right); move(hui::Direction::right);
     assert(press(hui::Action::confirm)); // Audio panel, then Call input: Automatic, Controller mic, USB mic.
+    assert(scans == 1); // opening the panel scans once
     assert(press(hui::Action::confirm));
+    assert(scans == 1);
+    assert(press(hui::Action::west)); // Refresh: one more
+    assert(scans == 2 && requests.empty());
     move(hui::Direction::down); move(hui::Direction::down);
     assert(press(hui::Action::confirm));
     // Same prefs as Settings > Voice (call_device_prefs): USB id, the older key, then the device.
@@ -96,6 +106,19 @@ int main()
         }
     }
     s.voice.muted = s.voice.system_mute = false;
+    {   // A headset the PS5 holds: listed last, picking it explains and sends nothing.
+        s.prefs.usb_headset = 3;
+        s.voice.usb_devices = {{0x0951, 0x16c4, "HyperX", true, true, true, false, "USB headset is Off"}};
+        room.open("call");
+        move(hui::Direction::right); move(hui::Direction::right);
+        press(hui::Action::confirm); move(hui::Direction::down); press(hui::Action::confirm);
+        const auto list = discord::call_devices(s, false);
+        for (int i = discord::call_device_selected(s, false, list); i + 1 < static_cast<int>(list.size()); ++i) move(hui::Direction::down);
+        requests.clear();
+        assert(press(hui::Action::confirm) && requests.empty() && !list.back().selectable);
+        s.prefs.usb_headset = 0;
+        s.voice.usb_devices.clear();
+    }
     for (bool input_device : {false, true}) {
         auto open_list = [&] {
             room.open("call");

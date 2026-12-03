@@ -558,6 +558,7 @@ void VoiceRoom::open(const std::string &channel_id)
     watch_quality_ = VWATCH_AUTO;
     watch_full_ = watch_camera_ = watch_grid_ = false;
     audio_open_ = audio_list_ = relay_prompt_ = false;
+    held_notice_ = 0.0f;
     person_ = -1;
     sheet_ = false;
 }
@@ -568,6 +569,12 @@ bool VoiceRoom::update(const discord::Snapshot &s, const hui::InputFrame &input,
     const discord::Voice &v = s.voice;
     const bool live = v.active();
     relay_notice_ = std::max(0.0f, relay_notice_ - dt);
+    held_notice_ = std::max(0.0f, held_notice_ - dt);
+    auto scan_audio = [&] { // the panel opened, or Square: one USB scan now, not at the next poll
+        discord::Request r;
+        r.kind = discord::Request::Kind::audio_scan;
+        requests.push_back(r);
+    };
     watch_notice_ = std::max(0.0f, watch_notice_ - dt);
     // The video badges: every face of the shown room, from cameras, screens and Go Live.
     badge_clock_ms_ += static_cast<std::int64_t>(dt * 1000.0f);
@@ -667,7 +674,13 @@ bool VoiceRoom::update(const discord::Snapshot &s, const hui::InputFrame &input,
             const int move = input.nav == Direction::down ? 1 : -1;
             if (audio_list_) audio_at_ = (audio_at_ + move + devices.size()) % devices.size();
             else audio_row_ ^= 1;
+            held_notice_ = 0.0f;
             feedback.play(hui::audio::Cue::focus);
+        }
+        else if (input.is_pressed(Action::west))
+        {
+            scan_audio();
+            feedback.play(hui::audio::Cue::select);
         }
         else if (input.is_pressed(Action::confirm))
         {
@@ -679,6 +692,13 @@ bool VoiceRoom::update(const discord::Snapshot &s, const hui::InputFrame &input,
             else
             {
                 const auto &d = devices[audio_at_];
+                if (!d.selectable) // listed for information: say why, change nothing
+                {
+                    held_note_ = discord::device_held_note(d, input_device, s.prefs.usb_headset);
+                    held_notice_ = 6.0f;
+                    feedback.play(hui::audio::Cue::error, 1.0f, 0.0f, 0.5f);
+                    return true;
+                }
                 if (relay_wait_ || s.overlay_pick.result == "pending") return true;
                 // The PS5's own ports (TV / console, Controller, ...) play through the overlay's relay.
                 const bool console_port = input_device ? d.device == AUDIO_IN_CONTROLLER
@@ -1052,6 +1072,7 @@ bool VoiceRoom::update(const discord::Snapshot &s, const hui::InputFrame &input,
         else if (focus_ == kAudio)
         {
             audio_open_ = true;
+            scan_audio();
             audio_list_ = false;
             audio_row_ = 0;
             feedback.play(hui::audio::Cue::modal_open);
@@ -1340,11 +1361,20 @@ void VoiceRoom::draw(const discord::Snapshot &s, DrawList &list) const
         const int at = std::clamp(audio_at_, 0, static_cast<int>(devices.size()) - 1);
         const int first = at / 6 * 6;
         const int count = audio_list_ ? std::min(6, static_cast<int>(devices.size()) - first) : 2;
-        const Rect panel{650.0f, kCtrlY - 136.0f - count * 68.0f, 620.0f, 76.0f + count * 68.0f};
+        // Under the rows: the highlighted device's state (or what USB audio is plugged in), live,
+        // and where the PS5 keeps the choice.
+        constexpr float kFoot = 84.0f;
+        const Rect panel{470.0f, kCtrlY - 136.0f - count * 68.0f - kFoot, 980.0f, 76.0f + count * 68.0f + kFoot};
         list.shadow(panel, 20.0f, 40.0f, Color::rgb(0, 0.5f));
         list.rounded_rect(panel, 20.0f, kRaised);
         ui::text(list, ink_.fonts.semibold, audio_list_ ? (input_device ? "Call input" : "Call output") : "Audio",
                  panel.x + 28.0f, panel.y + 48.0f, 30.0f, kText);
+        const ui::Hint refresh[] = {{ui::Button::square, "Refresh"}};
+        ui::HintLayout small;
+        small.size = 28.0f;
+        small.text_size = 21.0f;
+        small.cy = panel.y + 38.0f;
+        ui::draw_hints(list, ink_.fonts, hint_glyphs(), refresh, 1, panel.x + panel.w - 28.0f, true, small);
         for (int i = 0; i < count; ++i)
         {
             const Rect r{panel.x + 16.0f, panel.y + 68.0f + i * 68.0f, panel.w - 32.0f, 60.0f};
@@ -1356,7 +1386,7 @@ void VoiceRoom::draw(const discord::Snapshot &s, DrawList &list) const
                 list.circle(r.x + 26.0f, r.cy(), 7.0f, kRaised);
                 if (first + i == selected) list.circle(r.x + 26.0f, r.cy(), 5.0f, kCoral);
                 ui::text(list, ink_.fonts.regular, fit(ink_.fonts.regular, devices[first + i].name, 26.0f, r.w - 80.0f),
-                         r.x + 52.0f, r.cy() + 9.0f, 26.0f, kText);
+                         r.x + 52.0f, r.cy() + 9.0f, 26.0f, devices[first + i].selectable ? kText : kDim);
             }
             else
             {
@@ -1368,12 +1398,18 @@ void VoiceRoom::draw(const discord::Snapshot &s, DrawList &list) const
                 std::string shown = options[saved].name;
                 if (shown.size() > 12 && shown.rfind("Automatic (", 0) == 0 && shown.back() == ')')
                     shown = shown.substr(11, shown.size() - 12);
-                ui::text(list, ink_.fonts.regular, fit(ink_.fonts.regular, shown, 24.0f, 300.0f),
+                ui::text(list, ink_.fonts.regular, fit(ink_.fonts.regular, shown, 24.0f, 540.0f),
                          r.x + r.w - 38.0f, r.cy() + 9.0f, 24.0f, kDim, gfx::Align::right);
                 chevron(list, r.x + r.w - 22.0f, r.cy(), kDim);
             }
             if (focused) focus_outline(list, r, 12.0f, 1.0f);
         }
+        const float fx = panel.x + 28.0f, fy = panel.y + panel.h - kFoot + 32.0f, fw = panel.w - 56.0f;
+        const std::string state = audio_list_ && at ? devices[at].status : discord::usb_status_line(s, input_device);
+        ui::text(list, ink_.fonts.regular, fit(ink_.fonts.regular, state, 22.0f, fw), fx, fy, 22.0f, kText);
+        const std::string hint = held_notice_ > 0.0f ? held_note_ : input_device ? discord::kInputHint : discord::kOutputHint;
+        ui::text(list, ink_.fonts.regular, fit(ink_.fonts.regular, hint, 22.0f, fw), fx, fy + 32.0f, 22.0f,
+                 held_notice_ > 0.0f ? kCoral : kDim);
     }
 
     // A participant's profile card: who they are and what they are doing (as Discord's profile

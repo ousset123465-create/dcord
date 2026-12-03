@@ -23,7 +23,14 @@ struct CallDevice
     int vid = 0, pid = 0; // USB audio only
     std::string name;
     bool connected = true; // false: the saved USB device, shown while unplugged
+    bool selectable = true; // false: listed for information only (a headset the PS5 holds)
+    std::string status = {}; // what the row really does, or the device's state right now
 };
+
+// The PS5 chooses the device behind its own ports, so this is where a headset is picked.
+inline constexpr const char *kOutputHint = "Change the device in PS5 Settings > Sound > Output Device";
+inline constexpr const char *kInputHint = "Change the device in PS5 Settings > Sound > Microphone";
+inline constexpr const char *kScanning = "Scanning for audio devices...";
 
 // The stored choice. A core that has the device prefs reports them (Prefs::audio_*_device, -1 when
 // unknown to the app); an older core, or an app without those fields, derives the device from the
@@ -52,6 +59,49 @@ inline std::string usb_call_name(const UsbAudioDevice &d)
     char id[32];
     std::snprintf(id, sizeof id, "USB audio %04x:%04x", d.vid, d.pid);
     return id;
+}
+
+// Whether picking d by name does anything (the core's usb_audio_policy_reason): Automatic leaves
+// headsets the PS5 supports to the PS5, Off leaves all of them.
+inline bool usb_selectable(const UsbAudioDevice &d, int mode)
+{
+    return mode != 3 && !(d.ps5 && mode == 0) && d.reason != "Cannot check PS5 ownership";
+}
+
+// One device's state. "PS5 is using it" is the PS5's driver holding it, not proof that it is the
+// output chosen in PS5 Settings: nothing tells the app that.
+inline std::string usb_status(const UsbAudioDevice &d, int mode)
+{
+    const std::string s = usb_call_name(d) + " connected";
+    if (d.active) return s + " - in use by this call";
+    if (d.ps5 && (mode == 0 || mode == 3)) return s + " - PS5 is using it";
+    if (mode == 3) return s + " - USB headset is Off in Settings > Headsets";
+    return s + " - " + (d.reason.empty() ? "ready" : d.reason);
+}
+
+// The live line for Call output / Call input: the USB devices that can play (or record), from the
+// core's scan. Never an empty or stale claim: a scan without a result yet says so.
+inline std::string usb_status_line(const Snapshot &s, bool input)
+{
+    std::string out;
+    int more = 0;
+    for (const auto &d : s.voice.usb_devices)
+        if (input ? d.record : d.play)
+        {
+            if (out.empty()) out = usb_status(d, s.prefs.usb_headset);
+            else ++more;
+        }
+    if (out.empty()) return s.voice.usb_scanning ? kScanning : input ? "No USB microphone connected" : "No USB headset connected";
+    if (more) out += " (+" + std::to_string(more) + " more)";
+    return s.voice.usb_scanning ? out + " (scanning...)" : out;
+}
+
+// What picking an informational row answers.
+inline std::string device_held_note(const CallDevice &d, bool input, int mode)
+{
+    if (mode == 3 && d.status.find("PS5 is using it") == std::string::npos)
+        return "USB headset is Off in Settings > Headsets, so Dcord cannot use this device.";
+    return std::string("The PS5 controls this headset. ") + (input ? kInputHint : kOutputHint) + ".";
 }
 
 // What the call is using right now (empty outside a call or when unknown): from the core's
@@ -94,11 +144,27 @@ inline std::vector<CallDevice> call_devices(const Snapshot &s, bool input)
     if (!s.bt.name.empty() && (!input || bt_mic_ok))
         out.push_back({input ? int{AUDIO_IN_BLUETOOTH} : int{AUDIO_OUT_BLUETOOTH}, 0, 0,
                        input ? s.bt.name + " mic" : s.bt.name});
+    const bool overlay = s.overlay_relay || (s.prefs.overlay && s.overlay_state == "running");
+    for (CallDevice &d : out)
+    {
+        if (d.device == 0)
+            d.status = input ? "Uses the headset that has the call's sound, else the console microphone"
+                             : "Uses a headset Dcord has opened itself, else the console default";
+        else if (d.device == (input ? int{AUDIO_IN_BLUETOOTH} : int{AUDIO_OUT_BLUETOOTH}))
+            d.status = "Connected through the USB Bluetooth adapter";
+        else if (input) d.status = std::string("The PS5 picks the microphone. ") + kInputHint;
+        else if (d.device == AUDIO_OUT_TV) d.status = std::string("The PS5 picks the device. ") + kOutputHint;
+        else d.status = overlay ? "Plays on the controller, through the overlay"
+                                : "Needs the overlay, which is not loaded: plays on the console default";
+    }
+    // A connected USB device is always listed. The ones Dcord cannot open under the USB headset
+    // setting come last and cannot be picked: picking them would select nothing.
     const int usb = input ? int{AUDIO_IN_USB} : int{AUDIO_OUT_USB};
-    for (const auto &d : s.voice.usb_devices)
-        if ((input ? d.record : d.play) && s.prefs.usb_headset != 3 &&
-            (!d.ps5 || s.prefs.usb_headset == 1 || s.prefs.usb_headset == 2))
-            out.push_back({usb, d.vid, d.pid, usb_call_name(d) + (input ? " mic" : "")});
+    for (bool selectable : {true, false})
+        for (const auto &d : s.voice.usb_devices)
+            if ((input ? d.record : d.play) && usb_selectable(d, s.prefs.usb_headset) == selectable)
+                out.push_back({usb, d.vid, d.pid, usb_call_name(d) + (input ? " mic" : ""), true, selectable,
+                               usb_status(d, s.prefs.usb_headset)});
     // The saved USB device stays listed (and selected) while it is unplugged.
     const int vid = input ? s.prefs.usb_in_vid : s.prefs.usb_out_vid;
     const int pid = input ? s.prefs.usb_in_pid : s.prefs.usb_out_pid;
@@ -107,8 +173,11 @@ inline std::vector<CallDevice> call_devices(const Snapshot &s, bool input)
     {
         char id[48];
         std::snprintf(id, sizeof id, "USB audio %04x:%04x (not connected)", vid, pid);
-        out.push_back({usb, vid, pid, id, false});
+        out.push_back({usb, vid, pid, id, false, true, "Not connected: the call uses Automatic until it is back"});
     }
+    for (CallDevice &d : out) // the stored pick, but not usable: the core falls back (voice_audio.c picked_owner)
+        if (!d.selectable && d.vid == vid && d.pid == pid && (input ? call_in_device(s.prefs) : call_out_device(s.prefs)) == usb)
+            d.status += ". Saved, but the call uses Automatic";
     const std::string active = call_device_active(s, input);
     if (!active.empty() && (input ? call_in_device(s.prefs) : call_out_device(s.prefs)) == 0)
         out[0].name += " (" + active + ")";

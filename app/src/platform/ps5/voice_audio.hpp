@@ -14,6 +14,7 @@
 #pragma once
 
 #include "audio/stream_ring.hpp"
+#include "discord/mic_test.hpp"
 
 #include <atomic>
 #include <cstddef>
@@ -45,7 +46,7 @@ class VoiceAudio
     void set_wanted(bool link, bool mic, bool playback)
     {
         want_link_.store(link, std::memory_order_relaxed);
-        want_mic_.store(mic, std::memory_order_relaxed);
+        mic_gate_.set_call(link, mic);
         want_playback_.store(playback, std::memory_order_relaxed);
     }
     // A voice message: the mic opens (in a call or not) and its PCM is kept, mono S16 48 kHz,
@@ -55,15 +56,30 @@ class VoiceAudio
     {
         std::lock_guard<std::mutex> lock(record_mutex_);
         record_.clear();
-        recording_.store(true, std::memory_order_relaxed);
+        mic_gate_.set_recording(true);
     }
     std::vector<std::int16_t> stop_recording()
     {
-        recording_.store(false, std::memory_order_relaxed);
+        mic_gate_.set_recording(false);
         std::lock_guard<std::mutex> lock(record_mutex_);
         std::vector<std::int16_t> out;
         out.swap(record_);
         return out;
+    }
+    // Settings > Voice "Test microphone": the same capture, metered only. Its audio is neither kept
+    // nor sent, a call or a voice message ends it, and the open panel has to ask every frame.
+    bool ask_mic_test(std::int64_t now_us, bool front)
+    {
+        return mic_gate_.ask_test(now_us, front);
+    }
+    void stop_mic_test()
+    {
+        mic_gate_.stop_test();
+    }
+    discord::MicLevel mic_test_level(std::int64_t now_us, bool front)
+    {
+        mic_gate_.tick(now_us, front);
+        return mic_gate_.take();
     }
     // Our mic level, 0..1 (RMS of the last grain, 0 while the mic is closed).
     float mic_level() const
@@ -123,10 +139,9 @@ class VoiceAudio
     bool started_ = false;
     std::atomic<bool> stop_{false};
     std::atomic<bool> want_link_{false};
-    std::atomic<bool> want_mic_{false};
     std::atomic<bool> want_playback_{false};
     std::atomic<float> level_{0.0f};
-    std::atomic<bool> recording_{false};
+    discord::MicGate mic_gate_; // who wants the mic: the call, a voice message, the test
     std::mutex record_mutex_;
     std::vector<std::int16_t> record_; // under record_mutex_
     PcmRing mic_ring_;

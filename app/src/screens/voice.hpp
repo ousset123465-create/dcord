@@ -78,6 +78,8 @@ class VoiceRoom
     std::uint64_t relay_seen_ = 0, relay_reply_ = 0;
     float relay_notice_ = 0.0f;
     int audio_row_ = 0, audio_at_ = 0;
+    float held_notice_ = 0.0f; // seconds left of held_note_: a picked headset the PS5 controls
+    std::string held_note_;
     // The people in the call (Up from the controls): a focused face, and its sheet of actions
     // for this console only (mute for me, volume 0-200 %) plus Add friend.
     int person_ = -1;        // focused face; -1: the controls have the focus

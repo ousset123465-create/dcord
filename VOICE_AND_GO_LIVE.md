@@ -42,7 +42,10 @@ and an update restart end it.
 Pick **Audio** in the call, or the overlay's **Voice** tab.
 **Automatic** picks for you and shows the device in use, e.g. *Automatic (ddHiFi DAC)*.
 
-- **TV / Controller**: the PS5's own audio, the TV or headphones in the controller.
+- **Console default (PS5 Settings)**: the device chosen in PS5 Settings > Sound > Output Device, a USB
+  headset the PS5 supports included. Apps cannot pick that device, so Dcord lists such a headset as
+  *connected - PS5 is using it* and not as a choice.
+- **Controller**: needs the overlay.
   Works in games, with the controller on USB or Bluetooth. Voices never play from
   the controller's speaker.
 - **USB headsets and DACs**: plug into the PS5. Input and Output can be different devices.

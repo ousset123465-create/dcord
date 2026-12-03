@@ -1201,6 +1201,13 @@ void Client::submit(const Request &incoming)
         watch_video(incoming.user_id);
         return;
     }
+    if (incoming.kind == Request::Kind::audio_scan && audio_scan_queued_.exchange(true))
+        return; // one is on its way
+    if (incoming.kind == Request::Kind::audio_watch)
+    {
+        audio_watch_ms_ = steady_ms() + 1500;
+        return;
+    }
     if (incoming.kind == Request::Kind::video_tiles) // the call grid's plan, each second: no queue
     {
         std::lock_guard<std::mutex> lock(video_mutex_);
@@ -1806,7 +1813,7 @@ void Client::run()
             const std::int64_t voice_every = snapshot_.voice.state == VoiceState::connected ? 250
                                              : snapshot_.voice.active() || bt == "scanning" ||
                                                        bt == "connecting" || snapshot_.overlay_pick.result == "pending" ||
-                                                       ov == "starting" ||
+                                                       ov == "starting" || steady_ms() < audio_watch_ms_ ||
                                                        ov == "reloading"                    ? 1000
                                                                                             : 4000;
             if (core_connection_.has_state() && now - last_voice_ms_ >= voice_every)
@@ -2172,6 +2179,7 @@ void Client::poll_voice()
                 routes[i]->effective = text(route, "effective");
                 routes[i]->fallback = flag(route, "fallback", false);
             }
+        voice.usb_scanning = flag(v, "usb_scanning", false);
         if (v.contains("usb_devices") && v["usb_devices"].is_array())
             for (const json &d : v["usb_devices"])
                 if (d.is_object())
@@ -2874,6 +2882,22 @@ void Client::handle(const Request &request)
         break;
     }
     case Request::Kind::video_watch: // taken by submit (watch_video), never queued
+    case Request::Kind::audio_scan: {
+        // Only the USB scan (src/usb_scan.h): no audio port is opened or closed for it.
+        audio_scan_queued_ = false;
+        {
+            std::lock_guard<std::mutex> lock(mutex_);
+            snapshot_.voice.usb_scanning = true; // until the next /api/voice, which is due at once
+            publish();
+        }
+        const Reply reply = http(port_, "POST", "/api/voice/usb_scan", "{}");
+        if (reply.status != 202 && reply.status != 200)
+            hui::sys::log("[CLIENT] /api/voice/usb_scan answered %d", reply.status);
+        last_voice_ms_ = 0;
+        break;
+    }
+    case Request::Kind::audio_watch:       // taken by submit
+    case Request::Kind::mic_test:          // the app's own microphone (main.cpp): never for the core
     case Request::Kind::voice_note_start:  // the mic is the app's (main.cpp): nothing for the core
     case Request::Kind::voice_note_cancel:
         break;

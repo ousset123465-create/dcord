@@ -49,6 +49,9 @@ struct Request
         voice_note_cancel, // the recording is dropped (Circle, too short)
         voice_note_send,   // L2 let go: send the recording (pcm, filled in by main.cpp) to channel_id
         voice_note_play,   // play (or stop, when it is the one playing) the voice message at content (its URL)
+        mic_test,     // Settings' microphone test: on, sent every frame while it runs; off ends it. main.cpp only
+        audio_scan,   // a screen with the USB audio status was entered, or Refresh: the core scans USB now
+        audio_watch,  // a screen shows the USB audio status: /api/voice each second (sent every frame, no queue)
         set_pref,     // a console-side setting (Prefs): content = its key, value
         sign_out,     // end the session with Discord and forget it on the console
         quit,         // stop the core (no alerts or calls) and close the app
