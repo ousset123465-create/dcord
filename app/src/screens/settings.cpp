@@ -235,7 +235,7 @@ struct Section
 
 constexpr Section kSections[] = {
     {"Account", "Who is signed in on this console."},
-    {"Voice", "Your microphone and the call's sound."},
+    {"Voice", "Your microphone and the call's sound. See Known limits, the last row."},
     {"Headsets", "USB and Bluetooth headsets for games and calls."},
     {"Go Live", "Streaming your game to the call."},
     {"Overlay", "Your call over your games, without leaving them."},
@@ -303,7 +303,10 @@ std::vector<Row> build_rows(int section, const discord::Snapshot &s, const hui::
                 choice_row("Video feeds",
                            "Off: no video at all. Thumbnails only: small live cameras in calls. Full: Watch stream "
                            "sharpens up to 640×360. Video pauses while a game or another app is in front.",
-                           "video_mode", kVideoMode, s.prefs.video_mode)};
+                           "video_mode", kVideoMode, s.prefs.video_mode),
+                // What the PS5 does that Dcord cannot change, and what is experimental: the help pane
+                // explains (src/settings_help.h "audio_limits"). A fact, not a control: no card, no chevron.
+                {Kind::value, "Known limits", "", "PS5 routing, USB, mute"}};
     }
     case 3: {
         std::vector<Row> rows = {
@@ -487,6 +490,7 @@ const char *row_help_id(const Row &row)
     default: break;
     }
     if (row.title == "Account") return "account";
+    if (row.title == "Known limits") return "audio_limits";
     if (row.title == "Bluetooth") return "bluetooth";
     if (row.title == "Overlay") return "overlay";
     if (row.title == "Data on this console") return "privacy_data";

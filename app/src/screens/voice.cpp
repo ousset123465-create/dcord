@@ -1483,8 +1483,9 @@ void VoiceRoom::draw(const discord::Snapshot &s, DrawList &list) const
         const int count = audio_list_ ? std::min(6, static_cast<int>(devices.size()) - first) : 2;
         // Under the rows: the highlighted device's state (or what USB audio is plugged in), live,
         // and where the PS5 keeps the choice.
-        constexpr float kFoot = 84.0f;
-        const Rect panel{470.0f, kCtrlY - 136.0f - count * 68.0f - kFoot, 980.0f, 76.0f + count * 68.0f + kFoot};
+        // The two-row view also carries the standing note (discord::kAudioPanelNote): two lines more.
+        const float foot = audio_list_ ? 84.0f : 84.0f + 64.0f;
+        const Rect panel{470.0f, kCtrlY - 136.0f - count * 68.0f - foot, 980.0f, 76.0f + count * 68.0f + foot};
         list.shadow(panel, 20.0f, 40.0f, Color::rgb(0, 0.5f));
         list.rounded_rect(panel, 20.0f, kRaised);
         ui::text(list, ink_.fonts.semibold, audio_list_ ? (input_device ? "Call input" : "Call output") : "Audio",
@@ -1524,12 +1525,14 @@ void VoiceRoom::draw(const discord::Snapshot &s, DrawList &list) const
             }
             if (focused) focus_outline(list, r, 12.0f, 1.0f);
         }
-        const float fx = panel.x + 28.0f, fy = panel.y + panel.h - kFoot + 32.0f, fw = panel.w - 56.0f;
+        const float fx = panel.x + 28.0f, fy = panel.y + panel.h - foot + 32.0f, fw = panel.w - 56.0f;
         const std::string state = audio_list_ && at ? devices[at].status : discord::usb_status_line(s, input_device);
         ui::text(list, ink_.fonts.regular, fit(ink_.fonts.regular, state, 22.0f, fw), fx, fy, 22.0f, kText);
         const std::string hint = held_notice_ > 0.0f ? held_note_ : input_device ? discord::kInputHint : discord::kOutputHint;
         ui::text(list, ink_.fonts.regular, fit(ink_.fonts.regular, hint, 22.0f, fw), fx, fy + 32.0f, 22.0f,
                  held_notice_ > 0.0f ? kCoral : kDim);
+        if (!audio_list_)
+            ui::paragraph(list, ink_.fonts.regular, discord::kAudioPanelNote, fx, fy + 64.0f, 22.0f, fw, 30.0f, kDim, 2);
     }
 
     // A participant's profile card: who they are and what they are doing (as Discord's profile

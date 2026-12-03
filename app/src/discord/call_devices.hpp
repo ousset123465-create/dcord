@@ -31,6 +31,11 @@ struct CallDevice
 inline constexpr const char *kOutputHint = "Change the device in PS5 Settings > Sound > Output Device";
 inline constexpr const char *kInputHint = "Change the device in PS5 Settings > Sound > Microphone";
 inline constexpr const char *kScanning = "Scanning for audio devices...";
+// The in-call Audio panel's standing note (the full text: Settings > Voice > Known limits,
+// src/settings_help.h "audio_limits"). Two lines at most on the panel.
+inline constexpr const char *kAudioPanelNote =
+    "The PS5 picks the audio device, not Dcord. USB headset Always and Manual are experimental. "
+    "A call starts with the console mic muted. More in Settings > Voice > Known limits.";
 
 // The stored choice. A core that has the device prefs reports them (Prefs::audio_*_device, -1 when
 // unknown to the app); an older core, or an app without those fields, derives the device from the

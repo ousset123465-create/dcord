@@ -59,11 +59,25 @@ static const struct SettingHelp kSettingHelp[] = {
     {"mute_tv", "Mute TV when using a headset",
      "Keeps the TV silent while a USB or Bluetooth headset plays the game. Turn it off to hear the "
      "game on both."},
+    // The last Voice row: what users would otherwise find out by surprise. Facts only; each one
+    // traced in deliverables-28/BUILD-LOG.md (src/voice.c voice_join sets the console mute).
+    // Sized for the help pane (about 370 px wide, wrapped by help_paragraph).
+    {"audio_limits", "Known limits",
+     "The PS5 picks the audio device. Dcord plays on the output chosen in PS5 Settings > Sound and "
+     "cannot pick USB or HDMI itself. "
+     "USB headset Always and Manual are experimental: in a call they take a USB headset away from "
+     "the PS5, which then plays on the TV and may show the headset as disconnected. Leave USB "
+     "headset Off unless you need it. "
+     "While you Go Live, the TV is muted for all sound; that is expected. "
+     "Joining a call mutes the console microphone, so a silent mic may only be muted. "
+     "Not every setup has been tested on a PS5."},
 
     // Headsets
     {"usb_headset", "USB headset",
      "Automatic uses USB headsets the PS5 can't use itself. Always also takes headsets the PS5 "
-     "supports, during calls. Manual uses only the device you pick. Off leaves USB audio to the PS5."},
+     "supports, during calls. Manual uses only the device you pick. Off leaves USB audio to the PS5. "
+     "Always and Manual are experimental: the PS5 may switch to the TV and show the headset as "
+     "disconnected. Leave this Off unless you need it."},
     {"usb_device", "USB headset device",
      "The USB headset Dcord uses in Manual mode. Plug it in, then pick it here."},
     {"bluetooth", "Bluetooth",

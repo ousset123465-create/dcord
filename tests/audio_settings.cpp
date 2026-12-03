@@ -379,7 +379,23 @@ int main()
     auto voice_rows = screens::rows_for(1, s, app, "test");
     const char *voice[] = {"Call output", "Call input", "USB audio", "Refresh audio devices", "Test microphone", "Microphone volume", "Microphone sensitivity", "Call volume",
                           "Headset volume", "Game sound during calls", "Mute TV when using a headset"};
-    assert(voice_rows.size()==12);
+    assert(voice_rows.size()==13);
+    // Known limits closes the section: a fact row whose help pane carries the disclaimer.
+    {
+        const auto &limits = voice_rows[12];
+        assert(limits.kind==screens::Kind::value && limits.act==screens::Act::none);
+        assert(limits.title=="Known limits" && !limits.key && limits.desc.empty() && screens::focusable(limits));
+        const SettingHelp *h = setting_help_entry(limits.help_id);
+        assert(h && !std::strcmp(limits.help_id,"audio_limits") && !std::strcmp(h->title,"Known limits"));
+        for (const char *must : {"PS5 Settings > Sound", "cannot pick USB or HDMI", "experimental", "disconnected",
+                                 "Leave USB headset Off", "Go Live", "TV is muted", "mutes the console microphone",
+                                 "Not every setup has been tested"})
+            assert(std::strstr(h->text, must));
+        assert(std::strstr(screens::kSections[1].about, "Known limits"));
+        assert(std::strstr(setting_help_text("usb_headset"), "experimental"));
+        // The help pane is about 370 px wide at 25 px: under 20 lines of about 28 characters fits above the hints.
+        assert(std::strlen(h->text) < 560);
+    }
     // The one video switch closes the Voice section and keeps its description (src/video_policy.h).
     assert(voice_rows[11].title=="Video feeds" && !std::strcmp(voice_rows[11].key,"video_mode"));
     assert(voice_rows[11].kind==screens::Kind::choice && voice_rows[11].count==3 && voice_rows[11].value=="Thumbnails only");
