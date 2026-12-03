@@ -12,7 +12,7 @@ Dcord is an unofficial Discord client for jailbroken PS5 consoles. This is a **f
 | Version | `0.6.0-alpha.2-dev+g3d76169-ovl26` (`BUILD_ID=20261202-ovl26`, `CUSTOM=1`) |
 | Tag | `v0.6.0-alpha.2-fw1360-ovl26` (prerelease) |
 | Binaries built from | commit `3d76169f`, a clean tree. The tag is a later commit that changes documentation and notices only |
-| Status | Alpha. Published as a prerelease because this exact build had not been launched on a console yet |
+| Status | Alpha. Published as a prerelease before it had been launched; since launched and running on FW 13.60 (CFI-1215A) on 2026-12-03. Individual features still unverified on this build |
 
 **Risk:** a third-party client can break Discord's Terms of Service, and Discord can suspend or ban the account.
 Not affiliated with or endorsed by Discord Inc. or Sony Interactive Entertainment. See `TRADEMARKS-AND-TOS.md`.
@@ -61,7 +61,10 @@ Tested only on FW 13.60 (CFI-1215A). Everything not marked verified is untested 
 ## Verified on the console
 
 **ovl26 itself:** installed on the FW 13.60 console and read back, 257 files, 0 mismatches. **It was not launched before
-this release**, so nothing about its behaviour is verified.
+this release. Update 2026-12-03: it has since been launched and runs on FW 13.60 (CFI-1215A).** The owner reports that it works,
+and the console's core.log shows the core reporting `0.6.0-alpha.2-dev+g3d76169-ovl26`, connecting to Discord (gateway READY)
+and receiving events with no error or crash lines. **That is the only thing verified about ovl26's behaviour.** The owner has not
+yet reported testing individual features on this build, so every feature tag is unchanged and the rows below are still earlier-build evidence.
 
 **Earlier builds of this fork, from that console's logs:**
 

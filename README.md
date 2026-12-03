@@ -123,12 +123,16 @@ Tested only on FW 13.60 (CFI-1215A). Everything not marked verified is untested 
 
 The released build is **ovl26** (`0.6.0-alpha.2-dev+g3d76169-ovl26`).
 
-**ovl26 was installed on the test console and read back (257 files, 0 mismatches), but it had not been launched when it
-was released.** The "Seen on a console" column is what the logs of *earlier* builds of this fork show on the same FW
+**ovl26 has now been launched and runs on the FW 13.60 test console (CFI-1215A)** (2026-12-03). It was installed and read
+back first (257 files, 0 mismatches). The owner reports that it works; the console's core.log shows the running core report
+`0.6.0-alpha.2-dev+g3d76169-ovl26`, connect to Discord and stay up, with no error or crash lines. **That is all this
+confirms.** No individual feature below was tested on ovl26 yet, so every feature tag in this document is unchanged. The
+"Seen on a console" column is what the logs of *earlier* builds of this fork show on the same FW
 13.60 console. Treat everything in the last column as unproven.
 
-| Feature | Seen on a FW 13.60 console (earlier build) | Unverified |
+| Feature | Seen on a FW 13.60 console | Unverified |
 |---|---|---|
+| **ovl26 launches and runs** | **Yes, ovl26 itself (2026-12-03):** core reports `...g3d76169-ovl26`, gateway READY, events flowing, no errors in its log | Everything below, on ovl26 |
 | Core starts, stays connected to Discord | Yes (ovl21, ovl22, ovl24) | QR sign-in on this build |
 | Hearing a voice call, end-to-end encrypted | Yes (ovl21, ovl22, ovl24; one call with 25 other people on ovl21). On ovl22 the sound was lost twice until a rejoin | The fixes since then: ovl23 and ovl24 for lost calls, ovl26 for crackling |
 | Your microphone in a call | Packets from a USB headset's microphone were sent (ovl24) | How it sounds to others; gain levels; other microphones |
