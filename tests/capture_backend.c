@@ -614,8 +614,8 @@ static void normal_run(int quality, unsigned selector, unsigned flag, unsigned b
 
     // A viewer lost the picture: the helper is asked, answers with an IDR; a burst is one request.
     const unsigned before = count_videos();
-    bc_request_keyframe();
-    bc_request_keyframe();
+    assert(bc_request_keyframe());
+    assert(!bc_request_keyframe()); // refused: stream.c asks again
     WAIT(count_videos() > before, 2000);
     usleep(300000);
     assert(hs.keyframes == 1 && count_videos() == before + 1);
