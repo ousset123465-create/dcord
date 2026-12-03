@@ -109,6 +109,9 @@ class Client
     void set_front(bool front);
     bool front() const;
     bool quit_wanted() const { return quit_; }
+    // The fatal teardown (main.cpp): asks the core to leave the call now, from the calling thread,
+    // waiting at most timeout_ms. The HTTP status, or -1 when the core did not answer.
+    int leave_voice_now(int timeout_ms);
 
   private:
     void run();

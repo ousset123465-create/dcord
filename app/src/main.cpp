@@ -12,6 +12,7 @@
 #include "audio/mixer.hpp"
 #include "audio/music.hpp"
 #include "audio/voice_note_player.hpp"
+#include "core/fatal_teardown.hpp"
 #include "core/frame_stats.hpp"
 #include "core/input.hpp"
 #include "core/save_file.hpp"
@@ -42,6 +43,7 @@
 #include <cstdio>
 #include <deque>
 #include <memory>
+#include <pthread.h>
 #include <span>
 #include <string>
 #include <unordered_map>
@@ -222,6 +224,84 @@ bool save_picture(const std::string &path, int width, int height)
         ok = std::fwrite(line.data(), 1, line.size(), file) == line.size();
     }
     return std::fclose(file) == 0 && ok;
+}
+
+// The fatal teardown's steps in this process (core/fatal_teardown.hpp; deliverables-29, change 2).
+struct TeardownContext
+{
+    hui::ps5::Pad *pad;
+    hui::ps5::VoiceAudio *voice;
+    hui::ps5::AudioOut *out;
+    discord::Client *client;
+};
+
+void teardown_release_controller(void *context, bool quiet)
+{
+    // The app holds no controller focus and never takes the PS button: only its own pad handle.
+    // From a watchdog the screen thread may be inside scePadRead with that handle, so it is left
+    // to the exit (which closes it). The overlay panel is the core's, and the core keeps running.
+    if (!quiet)
+    {
+        hui::sys::log("[HUI] teardown: pad handle left to the exit (the screen thread may be using it)");
+        return;
+    }
+    static_cast<TeardownContext *>(context)->pad->close();
+    hui::sys::log("[HUI] teardown: pad closed");
+}
+
+void teardown_restore_input(void *, bool)
+{
+    hui::sys::log("[HUI] teardown: no system input events to restore (the app never suspends them; the "
+                  "overlay in ShellUI resumes its own when its panel closes)");
+}
+
+void teardown_unmute_output(void *, bool)
+{
+    hui::sys::log("[HUI] teardown: system audio not muted by the app (the TV mute belongs to the core, "
+                  "which undoes it on every exit of its own)");
+}
+
+void teardown_close_audio(void *context, bool)
+{
+    // Both stop through an atomic flag and a join of their own threads; safe from any thread,
+    // and a second stop does nothing.
+    TeardownContext &c = *static_cast<TeardownContext *>(context);
+    c.voice->stop(); // the mic and the core's audio socket
+    c.out->stop();   // the app's output port
+    hui::sys::log("[HUI] teardown: mic, voice link and audio output closed");
+}
+
+void teardown_leave_voice(void *context, bool)
+{
+    const int status = static_cast<TeardownContext *>(context)->client->leave_voice_now(3000);
+    hui::sys::log("[HUI] teardown: leave voice answered %d", status);
+}
+
+void teardown_exit(void *, bool)
+{
+    hui::sys::exit_failed();
+}
+
+// The screen thread's watchdog: 60 s of time in front without a presented frame (ticks of 1 s;
+// the background, a system menu over the app, and a suspended title do not count).
+hui::fatal::StallClock g_screen_clock{60000, 1000};
+
+void *screen_watchdog(void *)
+{
+    for (;;)
+    {
+        hui::sys::sleep_us(1000000);
+        SystemStatus status{};
+        const bool front =
+            sceSystemServiceGetStatus(&status) == 0 && !status.in_background && !status.ui_overlaid;
+        if (g_screen_clock.check(static_cast<std::uint64_t>(hui::sys::monotonic_us() / 1000), front))
+        {
+            hui::sys::log("[HUI] watchdog: no frame for %llu ms in front",
+                          static_cast<unsigned long long>(g_screen_clock.stalled_ms()));
+            hui::sys::fatal("screen thread stopped (watchdog)");
+        }
+    }
+    return nullptr;
 }
 
 } // namespace
@@ -544,6 +624,25 @@ int main()
     PadSample samples[64];
     gfx::Canvas capture;
     std::int64_t last_frame_start = sys::monotonic_us();
+    // From here a fatal error on this thread, or this thread stopping, ends in the teardown
+    // instead of a frozen title.
+    TeardownContext teardown_context{&pad, &voice_audio, &audio_out, &client};
+    {
+        fatal::Teardown &teardown = sys::teardown();
+        teardown.set_log([](const char *line) { sys::log("[HUI] %s", line); });
+        teardown.set(fatal::release_controller, teardown_release_controller, &teardown_context);
+        teardown.set(fatal::restore_input, teardown_restore_input, nullptr);
+        teardown.set(fatal::unmute_output, teardown_unmute_output, nullptr);
+        teardown.set(fatal::close_audio, teardown_close_audio, &teardown_context);
+        teardown.set(fatal::leave_voice, teardown_leave_voice, &teardown_context);
+        teardown.set(fatal::exit_process, teardown_exit, nullptr);
+        teardown.set_screen_thread(pthread_self());
+        pthread_t watchdog;
+        if (pthread_create(&watchdog, nullptr, screen_watchdog, nullptr) == 0)
+            pthread_detach(watchdog);
+        else
+            sys::log("[HUI] watchdog: thread not started");
+    }
     for (;;)
     {
         const std::int64_t now = sys::monotonic_us();
@@ -806,8 +905,9 @@ int main()
             sys::log("[HUI] fatal: swap failed frame=%llu error=%s",
                      static_cast<unsigned long long>(frames),
                      ps5::egl_error_name(display.last_error()));
-            sys::park();
+            sys::fatal("swap failed"); // was park(): a frozen title
         }
+        g_screen_clock.beat();
         ++frames;
         const std::int64_t presented = sys::monotonic_us();
         const float frame_ms = static_cast<float>(presented - previous) / 1000.0f;

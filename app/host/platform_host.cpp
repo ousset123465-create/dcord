@@ -49,4 +49,23 @@ void quit()
     std::exit(0);
 }
 
+hui::fatal::Teardown &teardown()
+{
+    static hui::fatal::Teardown teardown;
+    return teardown;
+}
+
+void fatal(const char *why)
+{
+    log("[HUI] fatal: %s", why ? why : "?");
+    if (teardown().run(why, 10000))
+        exit_failed();
+    park();
+}
+
+void exit_failed()
+{
+    std::exit(1);
+}
+
 } // namespace hui::sys

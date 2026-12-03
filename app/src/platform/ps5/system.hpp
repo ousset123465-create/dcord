@@ -6,6 +6,8 @@
 
 #include <cstdint>
 
+#include "core/fatal_teardown.hpp"
+
 namespace hui::sys
 {
 
@@ -29,5 +31,18 @@ void sleep_us(std::uint32_t microseconds);
 // asked to close it (exit() and _Exit() end in the crash reporter instead).
 // Parks if the request is refused.
 [[noreturn]] void quit();
+
+// The process's fatal teardown (core/fatal_teardown.hpp). main.cpp fills in its steps and names
+// the screen thread.
+hui::fatal::Teardown &teardown();
+
+// The screen thread cannot go on (or a watchdog says it stopped): runs the teardown and never
+// returns. A thread that finds another thread's teardown under way parks; that one exits.
+[[noreturn]] void fatal(const char *why);
+
+// The teardown's last step: the system is asked to close the title; if it refuses, _exit(1)
+// (a crash report, but the title ends and gives everything back). A native title has no other
+// way to carry an exit status: the "exit" request takes none.
+[[noreturn]] void exit_failed();
 
 } // namespace hui::sys

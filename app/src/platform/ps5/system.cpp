@@ -8,6 +8,7 @@
 #include <cstdio>
 #include <cstring>
 #include <ctime>
+#include <unistd.h>
 
 extern "C"
 {
@@ -66,6 +67,38 @@ void park()
     std::fflush(nullptr);
     for (;;)
         sceKernelUsleep(100000);
+}
+
+namespace
+{
+// Constant-initialised: usable from any thread before and after main's setup.
+hui::fatal::Teardown g_teardown;
+// The steps' whole budget (leave voice waits at most 3 s, the audio threads' joins the rest).
+constexpr unsigned kTeardownBudgetMs = 10000;
+} // namespace
+
+hui::fatal::Teardown &teardown()
+{
+    return g_teardown;
+}
+
+void fatal(const char *why)
+{
+    log("[HUI] fatal: %s", why ? why : "?");
+    std::fflush(nullptr);
+    if (g_teardown.run(why, kTeardownBudgetMs))
+        exit_failed(); // the exit step came back (none set yet, or the close was refused)
+    park();            // another thread's teardown is under way; it exits
+}
+
+void exit_failed()
+{
+    log("[HUI] fatal: closing the title (failure exit)");
+    std::fflush(nullptr);
+    const int refused = sceSystemServiceLoadExec("exit", nullptr);
+    log("[HUI] fatal: close refused rc=0x%x: _exit(1)", static_cast<unsigned>(refused));
+    std::fflush(nullptr);
+    _exit(1);
 }
 
 void quit()

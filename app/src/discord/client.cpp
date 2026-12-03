@@ -1276,6 +1276,13 @@ bool Client::front() const
     return g_front;
 }
 
+int Client::leave_voice_now(int timeout_ms)
+{
+    // Straight from the calling thread (the fatal teardown's): the client thread may be the one
+    // that stopped. One loopback request; the core answers at once and leaves on its own threads.
+    return http(port_, "POST", "/api/voice/leave", "{}", kReplyMax, timeout_ms).status;
+}
+
 void Client::test_notice(const std::string &text)
 {
     std::lock_guard<std::mutex> lock(mutex_);
