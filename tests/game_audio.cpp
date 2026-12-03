@@ -739,6 +739,39 @@ int main()
         g.release(id);
         cases++;
     }
+    // Abnormal exit (src/core_exit.c, deliverables-29 change 3): the signal-safe unmute restores a
+    // TV this run muted, once; with nothing muted it makes no call.
+    {
+        tv.headset = false;
+        const int calls0 = tv.calls;
+        assert(ga_tv_unmute_now() == 1 && tv.calls == calls0); // nothing muted: no call
+        tv.headset = true;
+        Fake lib;
+        GameAudio g(lib, [] { return true; }, quick());
+        g.tvStart("test-data");
+        const int muted0 = tv.muted, unmuted0 = tv.unmuted;
+        const int id = g.acquire(true);
+        assert(until([&] { return g.live(); }));
+        float buf[960];
+        g.read(id, buf, sizeof buf);
+        assert(until([&] { return tv.muted == muted0 + 1; }));
+        assert(ga_tv_unmute_now() == 0 && tv.unmuted == unmuted0 + 1); // the crash path unmutes
+        assert(ga_tv_unmute_now() == 1 && tv.unmuted == unmuted0 + 1); // a second call: nothing
+        tv.headset = false;
+        g.tvOff(true); // the normal quit after it is still correct: marker gone
+        assert(tv.marker == 0);
+        g.release(id);
+        // A crashed run's marker found at start: the crash path unmutes before recovery ran.
+        tv.marker = 1;
+        Fake lib2;
+        GameAudio g2(lib2, [] { return true; }, quick());
+        g2.tvStart("test-data");
+        const int unmuted1 = tv.unmuted;
+        assert(ga_tv_unmute_now() == 0 && tv.unmuted == unmuted1 + 1);
+        g2.tvOff(true);
+        assert(tv.marker == 0);
+        cases++;
+    }
     std::printf("PASS: game audio owner: %d cases (acquire/release order, one Terminate, reopen, bounded queues, verify)\n", cases);
     return 0;
 }

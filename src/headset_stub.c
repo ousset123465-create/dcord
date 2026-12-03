@@ -68,6 +68,11 @@ void ga_tv_unmute(int final)
     (void)final;
 }
 
+int ga_tv_unmute_now(void)
+{
+    return 1;
+}
+
 void ga_release(int id)
 {
     (void)id;

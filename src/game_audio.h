@@ -25,6 +25,11 @@ void ga_tv_start(const char *directory);
 void ga_tv_app_ready(void);
 // Unmute if possibly muted; final prevents any further mute.
 void ga_tv_unmute(int final);
+// Async-signal-safe (an atomic and one system call, no lock, no log): unmutes the TV at once if
+// this process may have muted it, or a crashed run did (the marker seen at start). For crash and
+// SIGTERM handlers (core_exit.c); the marker file stays for the next start. 0 or the call's
+// result when it unmuted, 1 when there was nothing to do. A second call does nothing.
+int ga_tv_unmute_now(void);
 // Lets go; when the last holder leaves, waits (up to 3 s) until the capture is terminated.
 void ga_release(int id);
 // Copies up to max_bytes of interleaved stereo float (a whole number of 8-byte frames; one record

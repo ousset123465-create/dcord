@@ -33,6 +33,7 @@
 #include "bc_diag.h"
 #include "broadcast.h"
 #include "http.h"
+#include "core_exit.h"
 #include "core_key.h"
 #include "notify.h"
 #include "headset.h"
@@ -169,13 +170,17 @@ void core_end_calls(void)
         usleep(100000);
 }
 
+// In the teardown order (deliverables-29/BUILD-LOG.md, change 2): the overlay panel goes inert first,
+// so ShellUI has the controller back while the calls end (they can take up to 30 s); then the TV
+// sound; then the audio devices and the call.
 void core_quit(int forget_token)
 {
+    overlay_shutdown();
+    ga_tv_unmute(1);
     core_end_calls();
     usb_headset_shutdown();
     hs_shutdown();
-    ga_tv_unmute(1);
-    overlay_shutdown();
+    ga_tv_unmute(1); // again, after the headsets are gone: a no-op unless something muted since
     if (forget_token)
         forget_token_files();
     _exit(0);
@@ -314,12 +319,15 @@ static void on_crash(int sig, siginfo_t *info, void *context)
     (void)info;
     (void)context;
 #endif
-    bc_rescue_controller();
-    // Do not remove ds5-usb.taken here. Rescue cannot verify handback, nor reach a
-    // separate worker's USB fd; the next lock holder must recover any surviving marker.
-    // End the process here: re-raising the signal left a crashed core alive on the console,
-    // still holding the control port, so the app could not start a new one ("already running").
-    _exit(128 + sig);
+    // The controller, then the TV sound, then _exit(128 + sig) (core_exit.c).
+    core_abnormal_exit(128 + sig);
+}
+
+// A start that fails after ga_tv_start: a TV a crashed run left muted is unmuted before giving up.
+static int start_failed(void)
+{
+    ga_tv_unmute(1);
+    return 1;
 }
 
 int main(void)
@@ -332,11 +340,9 @@ int main(void)
 #endif
     // A peer that hangs up mid-write (the app, a browser, Discord) must not kill the core.
     signal(SIGPIPE, SIG_IGN);
-    // A crash while Go Live holds the controller would leave it dead until a reboot.
-    // SA_ONSTACK: a thread with an alternate stack (the updater's) logs a stack overflow too.
-    struct sigaction crash = {.sa_sigaction = on_crash, .sa_flags = SA_ONSTACK | SA_SIGINFO};
-    for (int i = 0; i < 5; i++)
-        sigaction((int[]){SIGSEGV, SIGBUS, SIGABRT, SIGILL, SIGFPE}[i], &crash, NULL);
+    // A crash while Go Live holds the controller would leave it dead until a reboot, and one
+    // while a headset has the game sound would leave the TV muted: both are given back. SIGTERM too.
+    core_exit_install(on_crash);
     char token[256];
     int control = claim_instance();
     if (control < 0) {
@@ -380,7 +386,7 @@ int main(void)
     stream_init();
     if (tls_global_init() != 0) {
         LOG("tls init failed");
-        return 1;
+        return start_failed();
     }
     LOG("starting, version %s", CORE_VERSION);
     bc_diag_start(); // TEST-PLAN-3: header in /data/ps5-discord/broadcast.log
@@ -393,7 +399,7 @@ int main(void)
     unsigned char raw[32];
     if (tls_random(NULL, raw, sizeof raw) != 0) {
         LOG("control: no random bytes for the key");
-        return 1;
+        return start_failed();
     }
     BOOT_STEP("random ok");
     if (core_key_make(APP_DIR, raw) != 0)

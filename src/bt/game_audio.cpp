@@ -4,6 +4,7 @@
 #include "game_audio.h"
 
 #include <algorithm>
+#include <atomic>
 #include <chrono>
 #include <cerrno>
 #include <condition_variable>
@@ -44,6 +45,21 @@ int sceAudioOutSetAllMute(int value);
 }
 #define GA_LOG(...) LOG(__VA_ARGS__)
 #endif
+
+// ga_tv_unmute_now's state, outside every lock (a signal handler reads it). Set before a mute call
+// is made and when a crashed run's marker is found; cleared only by a successful unmute.
+static std::atomic<int> g_tvMayMuted{0};
+static std::atomic<int> g_tvInitDone{0};
+static_assert(std::atomic<int>::is_always_lock_free, "ga_tv_unmute_now must be signal-safe");
+
+extern "C" int ga_tv_unmute_now(void)
+{
+    if (!g_tvMayMuted.exchange(0))
+        return 1;
+    if (!g_tvInitDone.exchange(1))
+        (void)sceAudioOutInit(); // a crashed run's mute, nothing called yet in this process
+    return sceAudioOutSetAllMute(0);
+}
 
 namespace
 {
@@ -231,6 +247,7 @@ class GameAudio
         m_tvMuted = marker == 1;
         m_tvRecover = marker == 1;
         m_tvMayMuted = m_tvMuted;
+        if (m_tvMayMuted) g_tvMayMuted.store(1);
         m_tvRecoverAt = Clock::now() + std::chrono::milliseconds(m_options.tvRecoveryMs);
         if (marker < 0) GA_LOG("tv audio: marker probe failed");
         m_wake.notify_all();
@@ -394,9 +411,12 @@ class GameAudio
             {
                 m_tvInit = sceAudioOutInit();
                 m_tvInitialized = true;
+                g_tvInitDone.store(1);
                 GA_LOG("tv audio: init rc=%d", m_tvInit);
             }
+            if (want) g_tvMayMuted.store(1); // before the call: a crash inside it is covered too
             rc = sceAudioOutSetAllMute(want ? 1 : 0);
+            if (!want && rc == 0) g_tvMayMuted.store(0);
             if (!want && rc == 0 && data_tv_muted(m_tvDirectory.c_str(), 0) < 0)
                 GA_LOG("tv audio: marker removal failed");
             init = m_tvInit;

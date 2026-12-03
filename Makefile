@@ -35,7 +35,7 @@ OPUS_FLAGS := -DOPUS_BUILD -DFIXED_POINT=1 -DDISABLE_FLOAT_API -DVAR_ARRAYS '-DP
 OPUS_INCLUDES := -I$(OPUS)/include -I$(OPUS)/celt -I$(OPUS)/silk -I$(OPUS)/silk/fixed
 
 DS5 := tools/ds5-usb-bridge
-APP_SRC := src/main.c src/data_paths.c src/log.c src/status.c src/web.c src/chat.c src/gateway.c src/remote_auth.c src/browser_auth.c src/browser_storage.c src/http.c src/props.c src/ws.c src/tls.c src/zstream.c src/ratelimit.c \
+APP_SRC := src/main.c src/core_exit.c src/data_paths.c src/log.c src/status.c src/web.c src/chat.c src/gateway.c src/remote_auth.c src/browser_auth.c src/browser_storage.c src/http.c src/props.c src/ws.c src/tls.c src/zstream.c src/ratelimit.c \
 	src/core_key.c src/voice.c src/voice_proto.c src/voice_audio.c src/controller_voice.c src/broadcast.c src/bc_diag.c src/capture_bc.c src/golive_opus.c src/rp_pair.c src/prefs.c src/audio_route.c src/notify.c src/stream.c src/playing.c src/update.c src/update_verify.c src/resample.c src/overlay.c src/overlay_lists.c src/png_circle.c src/user_audio.c src/guild_folders.c src/video_decode.c src/voice_note.c $(DS5)/pcm_stream.c
 # Go Live (console only): a loopback Remote Play session (vendored chiaki-ng,
 # third_party/README.md) and the DualSense USB runtime from tools/ds5-usb-bridge.
@@ -227,7 +227,7 @@ test: $(HOST_BUILD)/png-decode-test $(HOST_BUILD)/sdp-server-test $(HOST_BUILD)/
 		$(HOST_BUILD)/video-orient-test $(HOST_BUILD)/stream-watch-test $(HOST_BUILD)/chat-video-dates-test $(HOST_BUILD)/hub-perf-test \
 		$(HOST_BUILD)/pcm-clients-test $(HOST_BUILD)/pcm-engine-test $(HOST_BUILD)/controller-prefs-test $(HOST_BUILD)/audio-route-test \
 		$(HOST_BUILD)/usb-owner-test $(HOST_BUILD)/headset-volume-test $(HOST_BUILD)/overlay-lists-test $(HOST_BUILD)/mic-agc-test $(HOST_BUILD)/bt-profile-test $(HOST_BUILD)/resample-test $(HOST_BUILD)/usb-headset-test $(HOST_BUILD)/call-mix-test $(HOST_BUILD)/uac-desc-test \
-		$(HOST_BUILD)/ds5-usb-test $(HOST_BUILD)/web-test $(HOST_BUILD)/gateway-test $(HOST_BUILD)/net-timeout-test $(HOST_BUILD)/fatal-teardown-test $(HOST_BUILD)/core-data-test $(HOST_BUILD)/update-test $(HOST_DAVE_TEST) $(HOST_VDEC_TEST) \
+		$(HOST_BUILD)/ds5-usb-test $(HOST_BUILD)/web-test $(HOST_BUILD)/gateway-test $(HOST_BUILD)/net-timeout-test $(HOST_BUILD)/core-exit-test $(HOST_BUILD)/fatal-teardown-test $(HOST_BUILD)/core-data-test $(HOST_BUILD)/update-test $(HOST_DAVE_TEST) $(HOST_VDEC_TEST) \
 		$(HOST_BUILD)/golive-opus-test $(HOST_BUILD)/voice-note-test $(HOST_BUILD)/game-audio-test $(HOST_BUILD)/game-audio-tsan-test $(HOST_BUILD)/capture-test $(HOST_BUILD)/capture-io-test capture-test controller-audio-test
 	./$(HOST_BUILD)/png-decode-test
 	./$(HOST_BUILD)/sdp-server-test
@@ -257,6 +257,7 @@ test: $(HOST_BUILD)/png-decode-test $(HOST_BUILD)/sdp-server-test $(HOST_BUILD)/
 	./$(HOST_BUILD)/web-test
 	./$(HOST_BUILD)/gateway-test
 	./$(HOST_BUILD)/net-timeout-test
+	./$(HOST_BUILD)/core-exit-test
 	./$(HOST_BUILD)/fatal-teardown-test
 	./$(HOST_BUILD)/core-data-test
 	./$(HOST_BUILD)/update-test
@@ -580,6 +581,10 @@ $(HOST_BUILD)/gateway-test: $(HOST_BUILD)/tests/gateway.o \
 $(HOST_BUILD)/tests/gateway.o: src/gateway.c | build/build_config.h
 # tls.c's deadlines over loopback sockets: total connect time, a silent and a closing peer
 # (tests/net_timeout.c includes tls.c for its statics).
+# deliverables-29: the core's abnormal exits (controller, then TV sound, then exit 128+signal)
+$(HOST_BUILD)/core-exit-test: tests/core_exit.c src/core_exit.c src/core_exit.h
+	@mkdir -p $(@D)
+	$(HOST_CC) $(HOST_CFLAGS) -Werror -o $@ tests/core_exit.c src/core_exit.c $(HOST_LDFLAGS)
 # deliverables-29: the app's fatal teardown and screen-thread stall clock
 $(HOST_BUILD)/fatal-teardown-test: tests/fatal_teardown.cpp app/src/core/fatal_teardown.hpp
 	@mkdir -p $(@D)
