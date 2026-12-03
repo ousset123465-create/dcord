@@ -27,7 +27,7 @@ named in `version.txt`), including the build scripts under `tools/build/`.
 | chiaki-ng `lib/` | AGPL-3.0-only with OpenSSL exception | `chiaki-ng-AGPL-3.0.txt` |
 | BlueV | GPL-3.0-or-later | `BlueV-LICENSE.txt` |
 | libsbc | LGPL-2.1-or-later | `LGPL-2.1.txt` |
-| FFmpeg 7.1.1 (libavcodec AAC decoder, libavutil) | LGPL-2.1-or-later | `FFmpeg-LGPL-2.1.txt`; configure line in `tools/ffmpeg/build.sh` of the source release |
+| FFmpeg 7.1.1 (libavcodec AAC, H.264 and HEVC decoders, libavutil) | LGPL-2.1-or-later | `FFmpeg-LGPL-2.1.txt`; configure line in `tools/ffmpeg/build.sh` of the source release |
 | nanopb | zlib | `nanopb-zlib.txt` |
 | Jerasure | BSD-3-Clause | `Jerasure-BSD-3-Clause.txt` |
 | GF-Complete | BSD-3-Clause | `GF-Complete-BSD-3-Clause.txt` |

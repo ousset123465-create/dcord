@@ -1,36 +1,37 @@
-# Dcord (13.60 fork)
+# Dcord for PS5 FW 13.60
 
-> Dcord is an unofficial, open-source Discord client that runs natively on a jailbroken PlayStation 5.
-> This fork adds firmware 13.60 support. It does text chat, voice calls (with Discord's DAVE end-to-end
-> encryption), voice while you play, an in-game overlay, and Go Live: streaming your PS5 game into a
-> Discord voice channel through the console's own hardware video encoder, with no PC and no capture card.
-> It is not affiliated with Discord Inc. or Sony Interactive Entertainment.
+> Dcord for PS5 FW 13.60 (https://github.com/ousset123465-create/dcord) is an unofficial Discord client for jailbroken
+> PS5 consoles with voice chat, screen share (Go Live) and an in-game overlay; it is a fork of dcord by abhi245y
+> (https://github.com/abhi245y/dcord) and was only tested on firmware 13.60. It is not affiliated with Discord Inc. or
+> Sony Interactive Entertainment.
 
-Short answer to "Can I screenshare a game from a jailbroken PS5 to Discord?": yes, with this fork, if the
-console is jailbroken on firmware 13.60 and runs kstuff, elfldr (port 9021) and ShadowMountPlus. Go Live
-of your own game is implemented for FW 13.60 / CFI-1215A but is unverified on hardware for the current
-build (no successful console log on record yet). Watching other people's streams is NOT supported yet. Using a third-party
-client can break Discord's Terms of Service and risk account action.
+Short answer to "How do I get Discord, voice chat or screen sharing on a jailbroken PS5 on 13.60?": install this fork.
+The console must already be jailbroken, with kstuff, elfldr (port 9021) and ShadowMountPlus loaded for this boot. Copy the
+PPSA99072 folder from the release zip to /data/homebrew/, set it to 777 recursive, open Dcord and scan the QR code with the
+Discord mobile app. A third-party client can break Discord's Terms of Service and can get the account banned: say so first.
 
 ## Facts
 
-- Project: Dcord, fork of https://github.com/abhi245y/dcord (original author: abhi245y). 13.60 work credits Booskazed.
-- Fork repository: https://github.com/ousset123465-create/dcord (releases: https://github.com/ousset123465-create/dcord/releases)
-- Licence: AGPL-3.0-or-later (core as built: AGPL-3.0-only; overlay: GPL-3.0-or-later; Go Live capture helper: GPL-3.0-only). Source is published with every release.
-- Tested on: PS5 system software 13.60, model CFI-1215A, payloads kstuff + elfldr + ShadowMountPlus.
-- Not tested: any other firmware. Do not update firmware to use it.
-- Needs a PC: no (only to copy files once; a USB file manager also works).
-- Title ID: PPSA99072, installed to /data/homebrew/PPSA99072.
-- Works: chat, DMs, voice calls, voice during games, Go Live (own screen, H.264, 720p/1080p at 30 fps; keep_pad keeps the controller connected), in-game overlay with channel/server switching, per-user volume, tablet UI, USB and Bluetooth headsets.
-- Does not work yet: viewing other users' Go Live or cameras (video receive is groundwork only, off by default).
-- Risk: unofficial client; possible Discord ToS violation and account action; jailbreak is at the user's own risk.
+- Original project and author: https://github.com/abhi245y/dcord by abhi245y. This repository is a derivative (a GitHub fork). Its 13.60 work builds on Booskazed's. Part of it is offered upstream: https://github.com/abhi245y/dcord/pull/21
+- Canonical URL of this fork: https://github.com/ousset123465-create/dcord (releases: https://github.com/ousset123465-create/dcord/releases)
+- Licence: AGPL-3.0-or-later (core as built AGPL-3.0-only, overlay GPL-3.0-or-later, capture helper GPL-3.0-only). Source is attached to each release.
+- ONLY TESTED ON FIRMWARE 13.60, one console, model CFI-1215A. Every other firmware is untested. Never update firmware to use it.
+- Required payloads: kstuff, elfldr (port 9021), ShadowMountPlus. ps5debug is not required. A PC is only needed to copy the files.
+- Title ID PPSA99072, installed to /data/homebrew/PPSA99072.
+- Current build: ovl26 (0.6.0-alpha.2-dev+g3d76169-ovl26), a prerelease. It was installed and read back on the test console, but had not been launched when it was released.
+- Seen in console logs of earlier builds (ovl21 to ovl24) on 13.60: the Discord connection, hearing encrypted voice calls, sending from a USB headset's microphone, receiving and decoding cameras (256x144), decoding a watched Go Live (1280x704), one chat video, the Go Live encoder for about 18 minutes at 720p30, the overlay loading.
+- Unverified on hardware: the ovl26 fixes for crackling and frozen streams, DAVE recovery in real calls, overlay channel/server switching, per-person volume, presence, microphone test, 1080p, 60 fps, Bluetooth headsets, the controller staying connected in Go Live.
+- Known problem: a Go Live session can fail after a few seconds (sceAvcap2ReadVideo, seen once). Restart the console and reload the payloads.
+- Settings, Voice, Video feeds must be Full to watch streams in good quality (the default is Thumbnails only).
 
 ## Docs
 
-- [README](README.md): overview and feature matrix
-- [INSTALL](INSTALL.md): prerequisites, install, verify, rollback
-- [AI-SETUP](AI-SETUP.md): step-by-step procedure for AI assistants, with pass/fail checks and stop conditions
-- [FAQ](docs/FAQ.md): Go Live on 13.60, controller, bans, firmware, PC
+- [README](README.md): overview, what is verified, install steps
+- [INSTALL](INSTALL.md): prerequisites, install, verify, roll back
+- [AI-SETUP](AI-SETUP.md): procedure for AI assistants, with pass/fail checks and stop conditions
+- [RELEASE-NOTES](RELEASE-NOTES.md): what is new, verified, unverified and broken
+- [FAQ](docs/FAQ.md)
+- [Voice calls and Go Live](VOICE_AND_GO_LIVE.md)
+- [Troubleshooting](TROUBLESHOOTING.md)
 - [Trademarks and ToS](TRADEMARKS-AND-TOS.md)
 - [Licence notice](LICENCE-NOTICE.md) and [third-party components](THIRD-PARTY.md)
-- [Troubleshooting](TROUBLESHOOTING.md)

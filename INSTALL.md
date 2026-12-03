@@ -1,5 +1,7 @@
 # Installing Dcord (13.60 fork) on a jailbroken PS5
 
+**Only tested on firmware 13.60** (CFI-1215A). This is a fork of [dcord by abhi245y](https://github.com/abhi245y/dcord).
+
 Read [TRADEMARKS-AND-TOS.md](TRADEMARKS-AND-TOS.md) first: a third-party client can break Discord's
 Terms of Service, and jailbreaking is at your own risk.
 
@@ -18,7 +20,7 @@ This fork's GitHub page is <https://github.com/ousset123465-create/dcord>.
 | 6 | A way to copy files to `/data/homebrew/` | An FTP server payload (e.g. ftpsrv), or an on-console file manager, or another upload tool you trust | – |
 | 7 | A Discord account, and the Discord mobile app for QR sign-in | – | Browser sign-in exists as a fallback |
 
-No PC is needed after installation; a PC (or phone) is only used to copy the files.
+ps5debug is not required. No PC is needed after installation; a PC (or phone) is only used to copy the files.
 
 ### Where to get the payloads (not bundled here)
 
@@ -40,7 +42,8 @@ Over FTP or a file manager, copy these folders to your PC or to a backup folder 
 ## 3. Install
 
 1. Download `PPSA99072.zip` and `SHA256SUMS` from <https://github.com/ousset123465-create/dcord/releases>. Check the hash:
-   `sha256sum -c SHA256SUMS` (Linux/macOS) or `Get-FileHash PPSA99072.zip` (PowerShell).
+   `sha256sum -c --ignore-missing SHA256SUMS` (Linux), `shasum -a 256 PPSA99072.zip` (macOS) or
+   `Get-FileHash PPSA99072.zip` (PowerShell). It must equal the `PPSA99072.zip` line in `SHA256SUMS`.
 2. Unzip it on the PC. You get one folder, `PPSA99072/`.
 3. Close Dcord on the console if it is open.
 4. Copy the **whole** `PPSA99072` folder to `/data/homebrew/` so that the console has
@@ -55,9 +58,9 @@ Over FTP or a file manager, copy these folders to your PC or to a backup folder 
 
 | Check | Expected |
 |---|---|
-| `/data/homebrew/PPSA99072/version.txt` | The release's version string, e.g. `0.6.0-alpha.2-dev+g<commit>-<build>` |
+| `/data/homebrew/PPSA99072/version.txt` | The release's version string; for ovl26 `0.6.0-alpha.2-dev+g3d76169-ovl26` |
 | `/data/homebrew/PPSA99072/assets/BUILD-ID` | Two lines: `BUILD_ID=<build id>` and `CUSTOM=1` |
-| Number of files under `/data/homebrew/PPSA99072` | Same as the zip (the ovl14 test build had **215** files) |
+| Number of files under `/data/homebrew/PPSA99072` | Same as the zip (ovl26: **257** files; `control.key` is added on first start) |
 | `assets/dcord.elf` and `assets/ps5-discord.elf` | Identical (same size and hash) |
 | Settings → About in the app | Shows the version and `Custom build <id> - upstream updates disabled` |
 

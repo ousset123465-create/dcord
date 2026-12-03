@@ -4,6 +4,9 @@ All notable changes to this project are documented here. The format follows
 [Keep a Changelog](https://keepachangelog.com/en/1.1.0/), and the project uses
 [Semantic Versioning](https://semver.org) as described in [ROADMAP.md](ROADMAP.md).
 
+This repository is a fork of [dcord by abhi245y](https://github.com/abhi245y/dcord). Changes that exist only in the fork are
+in [RELEASE-NOTES.md](RELEASE-NOTES.md).
+
 ## [Unreleased]
 
 ### Added

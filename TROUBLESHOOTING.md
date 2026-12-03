@@ -106,6 +106,9 @@ Nitro or a boosted server).
 **It stops when a game starts.** The stream usually survives the screen change. If it
 ends, note the game, display mode, quality and the message in the room, and report it.
 
+**It ends after about 10 seconds** (`sceAvcap2ReadVideo` in `capture.log`). Seen once on 13.60 and not fixed. Restart the
+console, load the payloads again and use 720p at 30 fps.
+
 **A second Go Live won't start.** Restart the console, then report it with the message from
 the room.
 
@@ -122,6 +125,9 @@ close the app, and it shows the PS5's alerts while the app is not in front. Chec
   alerts, until you open the app again.
 
 ## Updates
+
+**This fork's builds have the updater off** ([why](docs/CUSTOM-BUILD.md)): install a newer
+[release](https://github.com/ousset123465-create/dcord/releases) by hand. The rest of this section is about upstream builds.
 
 Updates are in Settings, About, Updates. The app installs only releases from this project's
 GitHub page that are signed with the project's keys.

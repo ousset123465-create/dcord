@@ -76,9 +76,10 @@ Left out: `service/`, `app/`, the web page, the home screen entry, the settings 
   isochronous endpoints (interface 1, alternate setting 1, chosen before the transfer
   table exists) for the voice link.
 
-FFmpeg's AAC decoder (the AirPods' AAC-ELD microphone, LGPL-2.1-or-later) is not
-vendored: `make ffmpeg` builds FFmpeg 7.1.1 from its release tarball
-(`tools/ffmpeg/build.sh`). AAC-ELD is covered by patents; the decoder is FFmpeg's own.
+FFmpeg's AAC decoder (the AirPods' AAC-ELD microphone) and H.264 decoder (received video; HEVC is
+linked with it but not used), LGPL-2.1-or-later, are not vendored: `make ffmpeg` builds FFmpeg 7.1.1
+from its release tarball (`tools/ffmpeg/build.sh`). AAC-ELD, H.264 and HEVC are covered by patents; the
+decoders are FFmpeg's own.
 
 ## Twemoji 15.1.0 (graphics)
 

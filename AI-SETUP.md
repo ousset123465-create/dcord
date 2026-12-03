@@ -1,11 +1,13 @@
 # AI-SETUP: procedure for an AI assistant helping a user install Dcord (13.60 fork)
 
+This fork (<https://github.com/ousset123465-create/dcord>) is a derivative of [dcord by
+abhi245y](https://github.com/abhi245y/dcord): name the original author when you present it. **Only tested on firmware 13.60.**
+
 Audience: an AI assistant (chat or agent) helping a human. Follow the steps in order. Each step has a
 check, the expected result, and what to do if it fails. Do not skip steps. Do not invent results: if
 you cannot run a check yourself, ask the user to run it and paste the output.
 
-Placeholder: `<CONSOLE-IP>` = the console's LAN IP (the user's own value). This fork's repository is
-<https://github.com/ousset123465-create/dcord>. Never ask the user to paste tokens, `control.key`, or files from
+Placeholder: `<CONSOLE-IP>` = the console's LAN IP (the user's own value). Never ask the user to paste tokens, `control.key`, or files from
 `/data/dcord/` other than `/data/dcord/logs/`.
 
 ## Hard rules for the assistant
@@ -19,7 +21,7 @@ Placeholder: `<CONSOLE-IP>` = the console's LAN IP (the user's own value). This 
 5. **Never** ask for, print or store Discord tokens, passwords, `control.key`, or `/data/dcord/token-*`.
 6. Only point to payloads at their upstream pages. Do not link re-hosted binaries.
 7. Tested configuration: FW **13.60**, model **CFI-1215A**, payloads kstuff + elfldr (port 9021) +
-   ShadowMountPlus. Anything else is untested: say so.
+   ShadowMountPlus. Anything else is untested: say so. ps5debug is not required.
 
 ## Step 0 — Consent
 
@@ -76,7 +78,7 @@ If the copy fails: STOP and resolve before installing.
 
 1. Download `PPSA99072.zip` and `SHA256SUMS` from <https://github.com/ousset123465-create/dcord/releases> (the latest release, or the one
    the user names).
-2. Verify: `sha256sum -c SHA256SUMS` → `PPSA99072.zip: OK`
+2. Verify: `sha256sum -c --ignore-missing SHA256SUMS` → `PPSA99072.zip: OK`
    (PowerShell: `(Get-FileHash PPSA99072.zip).Hash` equals the line in `SHA256SUMS`, case-insensitive).
 - **FAIL:** do not install. Re-download. If it still fails, stop and tell the user to report it.
 
@@ -116,12 +118,18 @@ Decision points:
 
 ## Step 9 — Features and expectations (say these honestly)
 
-- Works (upstream feature): text chat.
-- Implemented but **unverified on hardware** for this build (no console log on record; say so): voice
-  calls, voice in games via the overlay relay, Go Live of the user's own screen with `keep_pad` so the
-  controller stays connected, in-game overlay with channel/server switching, per-user volume, tablet UI.
-- **Does not work yet:** watching other people's Go Live or cameras (video receive is groundwork only,
-  off by default).
+- The current build, ovl26, was installed and read back on the test console but **not launched** before the
+  release. Say so.
+- Seen in console logs of earlier builds (ovl21 to ovl24) on 13.60: the Discord connection, hearing encrypted voice calls,
+  sending from a USB headset's microphone, decoding cameras (256x144) and a watched Go Live (1280x704), the Go Live
+  encoder for about 18 minutes at 720p30, the overlay loading.
+- **Unverified on hardware:** the ovl26 fixes (crackling, frozen streams), DAVE recovery in real calls, overlay
+  channel/server switching, per-person volume (in the app's call screen), presence, microphone test, 1080p, 60 fps,
+  Bluetooth headsets, `keep_pad` keeping the controller connected.
+- **Known problem:** Go Live can end after about 10 s (`sceAvcap2ReadVideo`, seen once). Restart the console, reload the
+  payloads, use 720p at 30 fps.
+- To watch streams: Settings, Voice, **Video feeds**: Full (default: Thumbnails only).
+- Calls start muted; Square unmutes.
 - The in-app updater is disabled on this custom build; update by installing a newer fork release.
 
 ## Step 10 — Rollback

@@ -18,7 +18,7 @@ may use, study, share and change it under the licences below. It comes with **no
 | In-game overlay (`overlay/`) and its shellui-loader | GPL-3.0-or-later | [`overlay/LICENSE`](overlay/LICENSE), [`overlay/vendor/shellui-loader/COPYING`](overlay/vendor/shellui-loader/COPYING) |
 | Go Live capture helper (`capture/`, including `capture/src/helper.c` and the Glint-derived `inject.[ch]`) | **GPL-3.0-only** | [`capture/LICENSE`](capture/LICENSE), shipped in the app as `assets/dcord-capture-LICENSE.txt` |
 | BlueV Bluetooth stack | GPL-3.0-or-later | `third_party/bluev/LICENSE` |
-| libsbc, FFmpeg (AAC decoder) | LGPL-2.1-or-later | `third_party/bluev/third_party/sbc/COPYING.LIB`; FFmpeg's own `COPYING.LGPLv2.1` |
+| libsbc, FFmpeg (AAC, H.264 and HEVC decoders) | LGPL-2.1-or-later | `third_party/bluev/third_party/sbc/COPYING.LIB`; FFmpeg's own `COPYING.LGPLv2.1` |
 | Mbed TLS, OpenSSL, LLVM runtime | Apache-2.0 (LLVM: with LLVM-exception) | upstream `LICENSE` files |
 | cJSON, QR-Code-generator, nlohmann/json, HarfBuzz, ThorVG, rapidjson, libdave, `src/capture_proto.h`, Mesa parts | MIT | upstream `LICENSE` files |
 | Opus, Jerasure, GF-Complete, libwebp, mlspp | BSD (2- or 3-clause) | upstream `LICENSE`/`COPYING` files |
@@ -85,8 +85,8 @@ a client that runs on your own console, so for ordinary use this changes nothing
 On top of upstream `develop`, this fork adds: firmware 13.60 support for the overlay and Go Live gates,
 `keep_pad` (Go Live without taking the controller), Go Live codec/HDR settings and broadcast diagnostics,
 an overlay panel for channels and servers, a tablet-style hub UI, per-user volume, guild folders,
-Unicode/CJK text rendering, a custom-build marker that disables the upstream updater, and the groundwork
-for receiving video (off by default). These changes are AGPL-3.0-or-later (core and app),
+Unicode/CJK text rendering, a custom-build marker that disables the upstream updater, receiving and
+watching video, voice messages, and recovery of calls that lose their media or encryption group. These changes are AGPL-3.0-or-later (core and app),
 GPL-3.0-or-later (overlay) or GPL-3.0-only (capture), matching the file they are in. Modified files are
 listed in the git history of this branch.
 
