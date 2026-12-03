@@ -90,7 +90,7 @@ static int wl_last_nal = -1;
 // bc_diag.c, absent from the capture-test link: weak, skipped there.
 void bc_diag_audio(const char *when) __attribute__((weak));
 
-static void bc_diag(const char *fmt, ...)
+__attribute__((format(printf, 1, 2))) static void bc_diag(const char *fmt, ...)
 {
     (void)mkdir(BC_DIAG_DIR, 0755);
     FILE *f = fopen(BC_DIAG_FILE, "a");
