@@ -46,6 +46,10 @@ void on_lists(const char*,Builder&){}
 
 void on_tick(std::uint64_t,Builder&){}
 
-void on_pad(std::uint32_t,float,float,Builder&){}
+// Cross is the one press the demo handles (it shows the bar); the host tests use it as a handled
+// press and anything else as an ignored one (pad_handled.hpp).
+void on_pad(std::uint32_t down,float,float,Builder& b){
+    if(down&0x80){shown=true;b.set_visible(nullptr,true);}
+}
 
 }}  // namespace oui::app

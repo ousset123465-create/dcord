@@ -5,6 +5,7 @@
 #include "hook.hpp"
 #include "hook_diagnostics.hpp"
 #include "focus_route.hpp"
+#include "pad_handled.hpp"
 #include "../app/overlay_ui.hpp"
 #include "../app/overlay_buttons.hpp"
 #include "../app/overlay_app.cpp"
@@ -97,14 +98,17 @@ std::uint64_t command_seq=0;                 // UI thread only
 std::atomic<bool> holding{false};
 std::atomic<bool> repeat_reset{false}; // capture went on: no button counts as held from before
 std::atomic<int> game_app{-1};
+// The hold's idle clock: the last press the panel handled (pad_handled.hpp), not any press.
 std::atomic<std::uint64_t> last_input_ms{0};
+unsigned ignored_presses=0; // UI thread only: frames of presses that did not restart it, this hold
 #ifndef OVERLAY_APP_LAB
 constexpr std::uint64_t hold_idle_ms=30000;  // no button reaches us this long: give it back
 #endif
 // Ways out of a hold that do not depend on the app layer (discord_app.inc) behaving. While the panel
 // holds, ShellUI's own menus get a quiet pad and may have their input events suspended, so a panel
 // that stops answering would otherwise keep the PS5's menus deaf for as long as buttons are pressed
-// (each press restarts hold_idle_ms). deliverables-28/BUILD-LOG.md, task B.
+// (each press restarted hold_idle_ms until deliverables-29: now only a press the panel handled does,
+// pad_handled.hpp). deliverables-28/BUILD-LOG.md, task B.
 constexpr std::uint64_t core_stale_ms=15000;  // text.bin unchanged this long (the core beats every 1 s)
 constexpr std::uint64_t escape_hold_ms=4000;  // Circle alone held this long always closes the panel
 constexpr std::uint64_t ui_stall_ms=10000;    // worker thread: Update not run this long while holding
@@ -646,7 +650,7 @@ void hold_game(){
         void* a=application_object();
         if(a)input_suspended=invoke_logged("Application.SuspendInputEvents",method_app_suspend_input,a,nullptr);}
     log_focus_state("hold");
-    resume_retries=0;escape_requested.store(false);
+    resume_retries=0;ignored_presses=0;escape_requested.store(false);
     if(!text_changed_ms.load(std::memory_order_relaxed))text_changed_ms.store(now_ms(),std::memory_order_relaxed);
     game_app.store(app);last_input_ms.store(now_ms());holding.store(true);
 }
@@ -1074,7 +1078,7 @@ void update_hook(Object* instance){
         // idle: nothing reached us for a while (maybe ShellUI sees no pad without focus); escape:
         // Circle held alone; core-stale: the core stopped feeding us. Close, whatever the app layer does.
         forced_close=true;
-        olog("FOCUS forced close (%s)",why);
+        olog("FOCUS forced close (%s) presses the panel ignored this hold: %u",why,ignored_presses);
         release_game(why);
         builder.set_recording(false); // discard queued gestures/input before app callbacks
         builder.set_capture(false);
@@ -1094,8 +1098,21 @@ void update_hook(Object* instance){
     if(capture.load(std::memory_order_acquire)){
         float x=0,y=0;std::uint32_t bx=stick_x.load(std::memory_order_relaxed),by=stick_y.load(std::memory_order_relaxed);
         std::memcpy(&x,&bx,4);std::memcpy(&y,&by,4);
-        {hook_diag::Scope callback(hook_diag::app_pad);
-         oui::app::on_pad(pending_down.exchange(0,std::memory_order_acq_rel),x,y,builder);}}
+        const std::uint32_t down=pending_down.exchange(0,std::memory_order_acq_rel);
+        pad_handled::Counting counting(builder);
+        {oui::Builder counted=counting.builder();
+         hook_diag::Scope callback(hook_diag::app_pad);
+         oui::app::on_pad(down,x,y,counted);}
+#ifndef OVERLAY_APP_LAB
+        // Only a press the panel handled restarts the hold's idle clock (pad_handled.hpp).
+        if(holding.load()){
+            const std::uint64_t now=now_ms();
+            if(pad_handled::extends_hold(counting.effects(),down,recording_buttons.load(std::memory_order_acquire),now,
+                   text_changed_ms.load(std::memory_order_relaxed)))
+                last_input_ms.store(now,std::memory_order_relaxed);
+            else if(down)++ignored_presses;}
+#endif
+    }
     hook_diag::stage(hook_diag::upd,16); // pad dispatch returned
 }
 void note_share(std::uint64_t at){
@@ -1201,7 +1218,8 @@ PadData pad_hook(int device){
              if(!held[d][i]){held[d][i]=last[d][i]=now;continue;}
              if(now-held[d][i]>=350&&now-last[d][i]>=60){last[d][i]=now;down|=bit|oui::app::kPadRepeat;}}}
         if(down){
-            last_input_ms.store(now_ms(),std::memory_order_relaxed);
+            // The hold's idle clock is not restarted here: the UI thread does, for presses the
+            // panel handled (pad_handled.hpp, update_hook).
             pending_down.fetch_or(down,std::memory_order_acq_rel);
             // Calibration evidence: which bit each button is (only Cross, L3, R3 are known).
             if(pad_logged.fetch_add(1,std::memory_order_relaxed)<200)note("PAD down=%x",down);}

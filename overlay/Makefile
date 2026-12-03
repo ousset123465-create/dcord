@@ -14,7 +14,7 @@ CC_PS5 := $(SDK)/bin/prospero-clang
 # the repository root /build (covers ../.deps/ps5-payload-sdk too).
 PREFIX_MAP := -ffile-prefix-map=$(abspath ..)=/build
 export LLVM_CONFIG
-HASH_SOURCES := src/core/hook_diagnostics.hpp src/core/worker.cpp src/core/relay_worker.inc src/core/relay_audio.hpp ../src/voice_relay.h src/core/protocol.hpp src/core/hook.hpp src/core/parent.cpp src/core/log_rotation.hpp \
+HASH_SOURCES := src/core/hook_diagnostics.hpp src/core/worker.cpp src/core/pad_handled.hpp src/core/relay_worker.inc src/core/relay_audio.hpp ../src/voice_relay.h src/core/protocol.hpp src/core/hook.hpp src/core/parent.cpp src/core/log_rotation.hpp \
              src/app/overlay_ui.hpp src/app/overlay_buttons.hpp ../src/settings_help.h ../src/settings_help_lookup.h src/app/overlay_app.cpp src/app/discord_app.inc src/app/live_pill.hpp vendor/shellui-loader/prologue.hpp
 LAB_SOURCES := $(filter-out src/app/discord_app.inc,$(HASH_SOURCES)) src/app/pill_lab.inc src/app/pill_lab_model.hpp
 LAB_BUILD_ID := $(shell cat $(LAB_SOURCES) | sha256sum | cut -c1-16)
@@ -104,7 +104,7 @@ inspect: build/dcord-overlay-worker.elf
 $(HOST_BUILD)/safety-test: tests/safety.cpp src/core/protocol.hpp src/core/hook.hpp
 	@mkdir -p $(@D)
 	$(CXX) $(HOST_CXXFLAGS) $(HOST_LDFLAGS) -std=c++20 -g -O1 -Wall -Wextra -Werror -Wno-misleading-indentation $(HOST_LEGACY_ASAN) $(HOST_FUNCTION_SAN) -fno-omit-frame-pointer tests/safety.cpp -o $@
-$(HOST_BUILD)/worker-test: src/core/hook_diagnostics.hpp src/core/focus_route.hpp src/core/relay_worker.inc src/core/relay_audio.hpp ../src/voice_relay.h tests/worker.cpp src/core/worker.cpp src/core/protocol.hpp src/core/hook.hpp src/core/log_rotation.hpp src/app/demo_app.inc
+$(HOST_BUILD)/worker-test: src/core/hook_diagnostics.hpp src/core/focus_route.hpp src/core/pad_handled.hpp src/core/relay_worker.inc src/core/relay_audio.hpp ../src/voice_relay.h tests/worker.cpp src/core/worker.cpp src/core/protocol.hpp src/core/hook.hpp src/core/log_rotation.hpp src/app/demo_app.inc
 	@mkdir -p $(@D)
 	$(CXX) $(HOST_CXXFLAGS) $(HOST_LDFLAGS) -std=c++20 -g -O1 -Wall -Wextra -Werror -Wno-misleading-indentation $(HOST_LEGACY_ASAN) $(HOST_FUNCTION_SAN) -fno-omit-frame-pointer -DOVERLAY_APP_DEMO tests/worker.cpp -o $@
 $(HOST_BUILD)/discord-app-test: src/core/hook_diagnostics.hpp tests/discord_app.cpp ../src/settings_help.h ../src/settings_help_lookup.h src/app/discord_app.inc src/app/overlay_ui.hpp src/app/overlay_buttons.hpp src/app/live_pill.hpp

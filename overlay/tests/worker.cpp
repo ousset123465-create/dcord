@@ -524,6 +524,50 @@ int main(){
             // Not holding: the watchdog never acts, however long Update is away.
             assert(!ui_stall_watchdog(t0+10*ui_stall_ms)&&!ui_stall_watchdog(t0+20*ui_stall_ms));
         }
+        // deliverables-29 change 1: only a press the panel handled restarts the hold's idle clock.
+        {
+            using overlay::pad_handled::extends_hold;using overlay::pad_handled::feed_fresh_ms;
+            // The rule on its own.
+            assert(!extends_hold(0,0x20,false,100000,99000)); // ignored press
+            assert(extends_hold(1,0x80,false,100000,99000));  // handled press
+            assert(extends_hold(2,0,false,100000,99000));     // the stick moved the focus
+            assert(extends_hold(0,0x20,true,100000,99000));   // the recorder takes every press
+            assert(!extends_hold(0,0,true,100000,99000));     // recorder on, nothing pressed
+            assert(!extends_hold(1,0x80,false,100000,100000-feed_fresh_ms-1)); // stale core feed
+            assert(extends_hold(1,0x80,false,100000,0));      // feed time not known yet
+            // Counting: changes count, reads and log lines do not; calls still reach the engine.
+            {const std::uint64_t hold_was=options_hold_ms.load();oui::Builder engine=ui_builder();overlay::pad_handled::Counting c(engine);oui::Builder b2=c.builder();
+             (void)b2.screen_width();(void)b2.held_buttons();(void)b2.now_ms();(void)b2.log("x");assert(c.effects()==0);
+             assert(b2.set_hold(700)&&options_hold_ms.load()==700&&c.effects()==1);options_hold_ms=hold_was;}
+            b.set_capture(true);oui::app::shown=true;text_changed_ms=now_ms();assert(holding.load());
+            const std::uint64_t old=now_ms()-20000; // 10 s of the 30 s left
+            // The pad thread no longer restarts the clock, whatever is pressed (it did before).
+            last_input_ms=old;pad_buttons_next=0x20;pad_down_next=0x20;pad_hook(0);
+            assert(last_input_ms.load()==old&&pending_down.load()==0x20);
+            // Triangle: the demo panel ignores it. Delivered, not handled: the clock stays.
+            update_hook(nullptr);assert(holding.load()&&last_input_ms.load()==old&&ignored_presses==1);
+            pad_buttons_next=0;pad_down_next=0;pad_hook(0);
+            // Cross: handled (the demo writes it on the bar). The clock restarts.
+            pad_buttons_next=0x80;pad_down_next=0x80;pad_hook(0);update_hook(nullptr);
+            assert(holding.load()&&last_input_ms.load()>old&&last_input_ms.load()+1000>now_ms());
+            pad_buttons_next=0;pad_down_next=0;pad_hook(0);
+            // A handled press while the core's feed is stale (5 s, before the 15 s close): no restart.
+            last_input_ms=old;text_changed_ms=now_ms()-feed_fresh_ms-1;
+            pending_down=0x80;update_hook(nullptr);assert(holding.load()&&last_input_ms.load()==old);
+            text_changed_ms=now_ms();
+            // The recorder on: any press counts (it is the recorder's).
+            b.set_recording(true);pending_down=0x20;update_hook(nullptr);assert(last_input_ms.load()>old);
+            b.set_recording(false);
+            // Someone keeps pressing what the panel ignores: the 30 s still run out and the
+            // controller goes back. Each update gets one more ignored press.
+            last_input_ms=now_ms()-hold_idle_ms+50;
+            for(int i=0;i<4;i++){pad_buttons_next=0x20;pad_down_next=0x20;pad_hook(0);update_hook(nullptr);
+                assert(holding.load());pad_buttons_next=0;pad_down_next=0;pad_hook(0);}
+            while(now_ms()-last_input_ms.load()<=hold_idle_ms){}
+            pad_buttons_next=0x20;pad_down_next=0x20;pad_hook(0);update_hook(nullptr);
+            assert(!holding.load()&&!capture.load()&&focus_now==0x60000001&&impose_now==0);
+            pad_buttons_next=0;pad_down_next=0;pad_hook(0);
+        }
         // Repeatable combo members also stay reserved until release.
         enabled=false;engine_set_open(nullptr,1,0x80|0x10);b.set_capture(true);
         pad_buttons_next=0;pad_down_next=0;pad_hook(0);
