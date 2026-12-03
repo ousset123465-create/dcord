@@ -24,6 +24,12 @@ typedef struct {
 // audio devices. NULL/0 queries the count.
 size_t usb_headset_devices(usb_headset_device *out, size_t capacity);
 
+// Asks the worker for one scan of the USB nodes now (src/usb_scan.h); returns at once. No audio port is
+// opened or closed, and nodes already read are not reopened.
+void usb_headset_rescan(void);
+// 1 while the list may be incomplete: no scan finished yet, or a new device is settling.
+int usb_headset_scanning(void);
+
 #ifdef __cplusplus
 }
 #endif

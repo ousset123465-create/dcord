@@ -1,6 +1,7 @@
 // SPDX-License-Identifier: AGPL-3.0-or-later
 // Supervisor owns discovery/policy; each stream owns its USB fd and teardown.
 #include "usb_headset.h"
+#include "usb_scan.h"
 #ifdef __PROSPERO__
 #include "usb_headset_audio.h"
 #include "call_mix.h"
@@ -1039,6 +1040,8 @@ class Stream {
     }
 };
 
+usb_scan g_scan{};
+
 void publish(const std::vector<Device>& devices)
 {
     std::lock_guard<std::mutex> lock(g_mutex);
@@ -1098,7 +1101,9 @@ void *worker(void *)
         if (!acquired) vau_ext_acquire(VAU_EXT_USB);
         acquired = true;
     };
-    uint64_t next_scan = now_ms() + 5000, next_policy = 0;
+    // The first look at the nodes is at once, and only reads their names: a node is opened when it has
+    // been there for USB_SCAN_SETTLE_MS. (The first look used to wait 5 s, so the list came after about 7 s.)
+    uint64_t next_policy = 0;
     int mode = -1, saved_vid = -1, saved_pid = -1;
     usb_audio_choices choices{-1, -1, -1, -1};
     auto retains_manual = [&](const Stream *stream) {
@@ -1182,7 +1187,7 @@ void *worker(void *)
             it = streams.erase(it);
             // Handback can rename a node. Reconcile discovery and policy immediately.
             previous.clear();
-            next_scan = next_policy = 0;
+            g_scan.next = next_policy = 0;
         }
     };
     while (!g_stop) {
@@ -1196,8 +1201,8 @@ void *worker(void *)
                 }
         }
         uint64_t now = now_ms();
-        if (now >= next_scan) {
-            next_scan = now + 1000;
+        if (usb_scan_due(&g_scan, now)) {
+            unsigned unread = 0;
             std::vector<std::string> names;
             // Only when the node set changes (a handback clears `previous`): opening a
             // ugen node is exclusive, so idle PS5-held headsets are not reopened every second.
@@ -1232,7 +1237,7 @@ void *worker(void *)
                         auto seen = std::find_if(first_seen.begin(), first_seen.end(),
                                                  [&](const auto& f) { return f.first == name; });
                         if (seen == first_seen.end()) seen = first_seen.insert(first_seen.end(), {name, now});
-                        if (now - seen->second < 2000) { retry.push_back(name); continue; }
+                        if (now - seen->second < USB_SCAN_SETTLE_MS) { retry.push_back(name); continue; }
                     }
                     Device d;
                     bool busy = false;
@@ -1307,8 +1312,10 @@ void *worker(void *)
                 previous = std::move(names);
                 for (const std::string& name : retry)
                     previous.erase(std::remove(previous.begin(), previous.end(), name), previous.end());
+                unread = unsigned(retry.size());
                 publish(devices);
             }
+            usb_scan_result(&g_scan, unread);
         }
         if (now >= next_policy) {
             next_policy = now + 500;
@@ -1455,6 +1462,8 @@ extern "C" void usb_headset_shutdown(void)
     if (g_started && !g_finished.wait_for(lock, std::chrono::seconds(14), [] { return g_done; }))
         LOG("USB audio: worker still stopping after 14 s");
 }
+extern "C" void usb_headset_rescan(void) { usb_scan_ask(&g_scan); }
+extern "C" int usb_headset_scanning(void) { return usb_scan_busy(&g_scan); }
 extern "C" size_t usb_headset_devices(usb_headset_device *out, size_t capacity)
 {
     std::lock_guard<std::mutex> lock(g_mutex);

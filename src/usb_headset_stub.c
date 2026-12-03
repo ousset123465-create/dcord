@@ -9,3 +9,5 @@ size_t usb_headset_devices(usb_headset_device *out, size_t capacity)
     (void)capacity;
     return 0;
 }
+void usb_headset_rescan(void) {}
+int usb_headset_scanning(void) { return 0; }

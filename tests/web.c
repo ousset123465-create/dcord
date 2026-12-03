@@ -3,9 +3,11 @@
 // strings, %-decoding, the image proxy's allowlist, the REST reply wrapper and the core key.
 #define vau_routes web_routes
 #define usb_headset_devices web_usb_devices
+#define usb_headset_rescan web_usb_rescan
 #include "../src/web.c"
 #undef vau_routes
 #undef usb_headset_devices
+#undef usb_headset_rescan
 
 #include <assert.h>
 #include <sys/stat.h>
@@ -27,6 +29,8 @@ static usb_headset_device usb_fixture[] = {
     {.vid = 2, .pid = 3, .name = "USB DAC", .can_play = 1, .reason = "Replug to use again"},
 };
 static size_t usb_count;
+static int usb_rescans;
+void web_usb_rescan(void) { usb_rescans++; }
 size_t web_usb_devices(usb_headset_device *out, size_t capacity)
 {
     for (size_t i = 0; out && i < capacity && i < usb_count; i++) out[i] = usb_fixture[i];
@@ -120,6 +124,18 @@ static void relay_api(const char *key)
         char response[2048]; ssize_t n = read(sv[1], response, sizeof response - 1); close(sv[1]);
         assert(n > 0); response[n] = 0;
         assert(strstr(response, i < 2 ? "403 Forbidden" : i < 4 ? "400 Bad Request" : "202 Accepted"));
+    }
+    // A device screen was entered, or Refresh: one request, one scan asked for; not without the key.
+    for (int keyed = 0; keyed < 2; keyed++) {
+        int sv[2]; assert(socketpair(AF_UNIX, SOCK_STREAM, 0, sv) == 0);
+        char request[512];
+        int length = snprintf(request, sizeof request, "POST /api/voice/usb_scan HTTP/1.0\r\nHost: localhost\r\n"
+            "X-Discord-Native: 1\r\nX-Core-Key: %s\r\nContent-Length: 2\r\n\r\n{}", keyed ? key : "wrong");
+        assert(write(sv[1], request, (size_t)length) == length);
+        handle(sv[0], 1); close(sv[0]);
+        char response[2048]; ssize_t n = read(sv[1], response, sizeof response - 1); close(sv[1]);
+        assert(n > 0); response[n] = 0;
+        assert(strstr(response, keyed ? "202 Accepted" : "403 Forbidden") && usb_rescans == keyed);
     }
     chat_reset();
     text = voice_json(); json = cJSON_Parse(text); free(text);

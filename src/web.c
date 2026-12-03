@@ -1172,6 +1172,7 @@ static char *voice_json(void)
     cJSON_AddStringToObject(bc, "controller", bc_controller());
     cJSON_AddItemToObject(o, "prefs", prefs_json());
     cJSON_AddItemToObject(o, "bt", hs_state_json());
+    cJSON_AddBoolToObject(o, "usb_scanning", usb_headset_scanning());
     cJSON *usb = cJSON_AddArrayToObject(o, "usb_devices");
     size_t capacity = usb_headset_devices(NULL, 0);
     usb_headset_device *devices = capacity ? calloc(capacity, sizeof *devices) : NULL;
@@ -1433,6 +1434,9 @@ static void handle(int c, int local)
             reply_json(c, cJSON_PrintUnformatted(json)); // echo: the app logs what the core took
         }
         cJSON_Delete(json);
+    } else if (post && strcmp(path, "/api/voice/usb_scan") == 0) { // a device screen was entered, or Refresh
+        usb_headset_rescan();
+        reply_ok(c);
     } else if (post && strcmp(path, "/api/voice/relay_pick") == 0) { // before the /api/voice/ prefix
         cJSON *json = cJSON_Parse(body);
         const cJSON *dir = cJSON_GetObjectItemCaseSensitive(json, "dir");
