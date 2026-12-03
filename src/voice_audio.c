@@ -3,6 +3,7 @@
 #include <arpa/inet.h>
 #include <errno.h>
 #include <fcntl.h>
+#include <limits.h>
 #include <math.h>
 #include <netinet/in.h>
 #include <netinet/tcp.h>
@@ -61,6 +62,10 @@ int sceUserServiceGetForegroundUser(int32_t *user);
 #define REQ_CAP 8
 #define TICK_MS 20
 #define VMAP_MAX 64       // video/RTX SSRCs we know a user for
+#define CONCEAL_MAX 3     // frames (60 ms) made up for a speaker whose next packet is missing, then silence
+#define EXT_TAIL_TICKS 25 // a USB or Bluetooth headset gets silence this long (500 ms) after the last voice
+#define EXT_LOW (VAU_RATE * 30 / 1000)  // its queue (ext_out), nominally 40 to 60 ms: below this it is stretched,
+#define EXT_HIGH (VAU_RATE * 80 / 1000) // above this it is squeezed, one sample in 960 (ext_push)
 #define RX_AUDIO_BUDGET 64 // audio datagrams rx() opens per tick: 64 speakers at 50 pps (video is outside it)
 
 // ---- pure pieces ---------------------------------------------------------------
@@ -262,6 +267,9 @@ typedef struct {
     DAVEDecryptorHandle vdave;
     int vkeyed;
     vau_fifo fifo;
+    uint16_t seq;  // the RTP sequence number decoded last
+    int seq_ok;    // seq is set
+    int concealed; // frames made up since then because the queue was dry (peer_pop)
 } peer;
 
 typedef struct {
@@ -367,6 +375,10 @@ static int64_t mic_last_ms; // when mic data last arrived from the app
 static unsigned st_rx, st_nopeer, st_nokey, st_open_fail, st_decoded, st_mixed, st_out_bytes, st_mic_bytes,
     st_sent, st_seal_fail;
 static unsigned st_budget_hits, st_late_ticks; // rx() left audio for the next tick; the engine ran late
+// Why a voice could have a hole: packets missing in the sequence and late ones, frames made up by Opus, a
+// speaker's queue that was full, and the headset's queue (ext_mu): times it ran dry, its range at a push, stretches.
+static unsigned st_lost, st_late_pkts, st_concealed, st_fifo_full;
+static struct { unsigned dry, min, max, adjusted; int running; } st_ext = {.min = UINT_MAX};
 static uint32_t st_fail_ssrc;                  // the last sender whose audio would not open
 static char st_fail_user[VAU_ID];
 static int st_join_logged;                     // the join line, once per vau_attach
@@ -818,6 +830,7 @@ static void external_buffers_reset(void)
     out_len = socket ? pcm_clients_playback_padding(socket) : 0;
     memset(out_buf, 0, out_len);
     memset(&ext_out, 0, sizeof ext_out);
+    st_ext.running = 0;
     relay_output_reset();
     controller_volume = (headset_volume){0};
 }
@@ -1300,6 +1313,15 @@ static void stats(int64_t now)
         if (st_open_fail) // whose audio is refused: the stats line alone could not tell
             LOG("voice audio: 5 s open failed: last ssrc %u user %s, DAVE v%d", st_fail_ssrc,
                 st_fail_user[0] ? st_fail_user : "?", dave_version);
+        pthread_mutex_lock(&ext_mu);
+        const unsigned dry = st_ext.dry, lo = st_ext.min, hi = st_ext.max, adjusted = st_ext.adjusted;
+        st_ext.dry = st_ext.max = st_ext.adjusted = 0;
+        st_ext.min = UINT_MAX;
+        pthread_mutex_unlock(&ext_mu);
+        if (st_lost || st_late_pkts || st_concealed || st_fifo_full || hi || dry)
+            LOG("voice audio: 5 s lost %u late %u concealed %u queue full %u; headset queue ran dry %u times, "
+                "%.1f to %.1f ms, adjusted %u times", st_lost, st_late_pkts, st_concealed, st_fifo_full, dry,
+                lo == UINT_MAX ? 0 : lo / 48.0, hi / 48.0, adjusted);
         if (st_budget_hits || st_late_ticks)
             LOG("voice audio: 5 s mixer budget hit %u times (%d audio packets per %d ms tick), %u late ticks",
                 st_budget_hits, RX_AUDIO_BUDGET, TICK_MS, st_late_ticks);
@@ -1318,6 +1340,7 @@ static void stats(int64_t now)
     }
     st_rx = st_nopeer = st_nokey = st_open_fail = st_decoded = st_mixed = st_out_bytes = st_mic_bytes = st_sent = 0;
     st_seal_fail = st_budget_hits = st_late_ticks = 0;
+    st_lost = st_late_pkts = st_concealed = st_fifo_full = 0;
     if (attached && st_mic.frames)
         LOG("voice mic: 5 s raw RMS mean %.1f max %.1f peak %u, clipped %u, gate %u/%u, threshold %.1f gain %d agc %+.1f dB source %s",
             st_mic.rms_sum / st_mic.frames, st_mic.rms_max, st_mic.peak, st_mic.clipped,
@@ -2823,6 +2846,54 @@ int vau_video_send_rtcp(const uint8_t *plain_rtcp, size_t len)
     return r;
 }
 
+static void peer_push(peer *p, const int16_t *stereo)
+{
+    st_fifo_full += p->fifo.count == VAU_FIFO;
+    vau_fifo_push(&p->fifo, stereo);
+}
+
+// The packet's place in its sender's sequence. 0: late or a copy, its place was already played or filled. A hole of a
+// few packets in running speech is filled first (Opus's in-band FEC for the last one, else its concealment): each lost
+// packet used to take 20 ms out of the speaker's queue for good, until it was dry and stayed silent for two frames.
+static int peer_order(peer *p, uint16_t sq, const uint8_t *opus, size_t m)
+{
+    const int d = (int16_t)(sq - p->seq);
+    if (p->seq_ok && d <= 0 && d > -50 && now_ms() - p->heard_ms < 1000) {
+        st_late_pkts++;
+        return 0;
+    }
+    int lost = p->seq_ok && d > 1 && d <= 1 + 5 && p->fifo.primed ? d - 1 : 0;
+    st_lost += (unsigned)lost;
+    lost -= p->concealed < lost ? p->concealed : lost; // peer_pop made these up already
+    int16_t pcm[2 * VAU_FRAME];
+    for (; lost > 0 && p->fifo.count < VAU_FIFO - 1; lost--) {
+        const int fec = lost == 1;
+        if (opus_decode(p->dec, fec ? opus : NULL, fec ? (opus_int32)m : 0, pcm, VAU_FRAME, fec) != VAU_FRAME)
+            break;
+        peer_push(p, pcm);
+        st_concealed++;
+    }
+    p->seq = sq;
+    p->seq_ok = 1;
+    p->concealed = 0;
+    return 1;
+}
+
+// A speaker's next frame. In running speech a dry queue means a late packet: Opus continues the voice for up to
+// CONCEAL_MAX frames (the last one fades out). When the packets come after all, the queue is that much longer.
+static int peer_pop(peer *p, int16_t *stereo)
+{
+    if (p->fifo.primed && !p->fifo.count && p->dec && p->concealed < CONCEAL_MAX &&
+        opus_decode(p->dec, NULL, 0, stereo, VAU_FRAME, 0) == VAU_FRAME) {
+        if (++p->concealed == CONCEAL_MAX)
+            for (int i = 0; i < 2 * VAU_FRAME; i++)
+                stereo[i] = (int16_t)(stereo[i] * (VAU_FRAME - i / 2) / VAU_FRAME);
+        st_concealed++;
+        return 1;
+    }
+    return vau_fifo_pop(&p->fifo, stereo);
+}
+
 // Every UDP datagram waiting: transport open, decrypt, decode, queue for the mixer.
 static void rx(void)
 {
@@ -2881,14 +2952,50 @@ static void rx(void)
         media.audio_ok += is_audio && !is_silence(opus, m); // silence opens even with a broken DAVE group
         if (!p->dec && !(p->dec = vau_decoder_new()))
             continue;
+        if (is_audio && !peer_order(p, (uint16_t)(pkt[2] << 8 | pkt[3]), opus, m))
+            continue;
         if (opus_decode(p->dec, opus, (opus_int32)m, pcm, VAU_FRAME, 0) != VAU_FRAME)
             continue;
-        vau_fifo_push(&p->fifo, pcm);
+        peer_push(p, pcm);
         st_decoded++;
         p->heard_ms = now_ms();
     }
     if (i >= RX_AUDIO_BUDGET)
         st_budget_hits++; // more waits: the next tick (20 ms) takes it, the socket keeps it meanwhile
+}
+
+// One mixed frame for a USB or Bluetooth headset, whose clock is not ours: one sample more or less in 960 (linear)
+// when its queue has drifted low or high. Without it a fast headset empties the queue and the voice stops until
+// 60 ms are there again; a slow one fills it, and then samples go at every push (a crackle).
+// A tick without a voice still takes 20 ms from the queue: for `tail` ticks silence keeps it at its 60 ms, or the
+// next words would start by waiting for it to fill. After the tail it runs empty (call_mix.h wants that).
+static void ext_push(const int16_t *stereo, int voice, int tail)
+{
+    int16_t b[2 * (VAU_FRAME + 1)];
+    int n = VAU_FRAME;
+    pthread_mutex_lock(&ext_mu);
+    const unsigned queued = ext_out.count;
+    st_ext.dry += tail && st_ext.running && !ext_out.primed;
+    st_ext.running = tail && ext_out.primed;
+    if (!voice && (!tail || queued >= DS5_PCM_PREFILL)) {
+        pthread_mutex_unlock(&ext_mu);
+        return;
+    }
+    if (ext_out.primed) {
+        n += queued < EXT_LOW ? 1 : queued > EXT_HIGH ? -1 : 0;
+        st_ext.adjusted += n != VAU_FRAME;
+        st_ext.min = queued < st_ext.min ? queued : st_ext.min;
+        st_ext.max = queued > st_ext.max ? queued : st_ext.max;
+    }
+    for (int i = 0; i < n && n != VAU_FRAME; i++) {
+        const int at = i * (VAU_FRAME - 1), k = at / (n - 1), f = at % (n - 1);
+        for (int ch = 0; ch < 2; ch++) {
+            const int a = stereo[2 * k + ch], z = k + 1 < VAU_FRAME ? stereo[2 * k + 2 + ch] : a;
+            b[2 * i + ch] = (int16_t)(a + (z - a) * f / (n - 1));
+        }
+    }
+    ds5_pcm_receive(&ext_out, (const uint8_t *)(n == VAU_FRAME ? stereo : b), (size_t)n * 4); // little endian
+    pthread_mutex_unlock(&ext_mu);
 }
 
 // Mix every speaker's next frame at the call volume (prefs call_volume) and the Discord volume
@@ -2904,7 +3011,7 @@ static void play(void)
     // per-user volume and "mute for me" (user_audio.h) apply here, before the sum. A muted
     // user's frame is still popped, so their queue does not back up while muted.
     for (int i = 0; i < MAX_PEERS; i++)
-        if (peers[i].used && vau_fifo_pop(&peers[i].fifo, f)) {
+        if (peers[i].used && peer_pop(&peers[i], f)) {
             const int gain = ua_gain_q8(peers[i].user);
             if (gain > 0) {
                 ua_mix_add(acc, f, 2 * VAU_FRAME, gain);
@@ -2925,12 +3032,14 @@ static void play(void)
     if (any)
         ovl_gain_block(acc, 2 * VAU_FRAME, prefs_get("discord_volume")); // 100: unchanged (int64 math)
     vau_mix_out(acc, out); // silence also releases the limiter
-    if (any && (output_owner & (VAU_EXT_BT | VAU_EXT_REMOTE_PLAY | VAU_EXT_USB))) {
-        pthread_mutex_lock(&ext_mu);
-        ds5_pcm_receive(&ext_out, (const uint8_t *)out, sizeof out); // little endian
-        pthread_mutex_unlock(&ext_mu);
-        st_out_bytes += sizeof out;
-        st_mixed++;
+    static int tail;
+    tail = any ? EXT_TAIL_TICKS : tail > 0 ? tail - 1 : 0;
+    if (output_owner & (VAU_EXT_BT | VAU_EXT_REMOTE_PLAY | VAU_EXT_USB)) {
+        ext_push(out, any, tail);
+        if (any) {
+            st_out_bytes += sizeof out;
+            st_mixed++;
+        }
     } else if (any && output_fd >= 0) {
         if (output_owner == ROUTE_CONTROLLER) // Only the controller worker; PS5 app output uses system volume.
             headset_volume_apply(&controller_volume, out, VAU_FRAME, 2, prefs_get("headset_volume"));
@@ -3299,6 +3408,8 @@ void vau_map_ssrc(uint32_t ssrc, const char *user_id)
             if (!p->used)
                 memset(&p->fifo, 0, sizeof p->fifo);
             p->used = 1;
+            if (p->ssrc != ssrc)
+                p->seq_ok = p->concealed = 0; // they reconnected: a new sequence (peer_order)
             p->ssrc = ssrc;
             snprintf(p->user, sizeof p->user, "%s", user_id);
         }
