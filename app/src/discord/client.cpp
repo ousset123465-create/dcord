@@ -9,6 +9,7 @@
 #include "third_party/stb/stb_image.h"
 #include "../../../src/video_frame.h"
 #include "discord/vdec_hw.hpp"
+#include "gfx/yuv_video.hpp"
 #include "../../../src/audio_route.h"
 
 #include <arpa/inet.h>
@@ -1576,7 +1577,7 @@ std::vector<std::string> Client::thumb_users()
 // read from the snapshot each pass; Off drops every tile at once and asks the core for nothing.
 void Client::run_video()
 {
-    std::vector<std::uint8_t> rgba;
+    std::vector<std::uint8_t> rgba, nv12;
     vthumbs_init(&thumbs_);
     while (!stop_)
     {
@@ -1773,16 +1774,21 @@ void Client::run_video()
                  {}, VFRAME_HEADER + VFRAME_MAX_PAYLOAD + 4096, 2000);
         VideoViewer::Result result = VideoViewer::Result::failed;
         vframe_header h{};
+        bool yuv = false;          // prefs video_yuv_shader: this frame is packed NV12
+        std::uint64_t prep_us = 0; // the conversion (or the pack)
         if (reply.status == 200)
         {
             const auto *body = reinterpret_cast<const std::uint8_t *>(reply.body.data());
             const int rc = vframe_header_decode(body, reply.body.size(), VFRAME_MAX_PAYLOAD, &h);
             if (rc == VFRAME_OK)
             {
-                rgba.resize(static_cast<std::size_t>(h.width) * h.height * 4);
+                // video_yuv_shader 0: rgba, exactly as before (gfx/yuv_video.hpp fill_frame); 1: packed NV12.
+                yuv = yuv_frames();
                 const std::uint8_t *y = body + VFRAME_HEADER;
-                vframe_nv12_to_rgba(y, h.y_stride, y + static_cast<std::size_t>(h.y_stride) * h.height, h.uv_stride,
-                                    h.width, h.height, rgba.data());
+                const std::uint64_t p0 = hui::vdec::hw_now_us();
+                hui::gfx::yuv::fill_frame(yuv, y, h.y_stride, y + static_cast<std::size_t>(h.y_stride) * h.height,
+                                          h.uv_stride, h.width, h.height, rgba, nv12);
+                prep_us = hui::vdec::hw_now_us() - p0;
                 result = VideoViewer::Result::frame;
             }
             else
@@ -1809,7 +1815,12 @@ void Client::run_video()
             video_frame_.src_width = h.src_width;
             video_frame_.src_height = h.src_height;
             video_frame_.seq = h.seq;
-            std::swap(video_frame_.rgba, rgba);
+            video_frame_.yuv = yuv;
+            video_frame_.prep_us = prep_us;
+            if (yuv)
+                std::swap(video_frame_.nv12, nv12);
+            else
+                std::swap(video_frame_.rgba, rgba);
             video_fresh_ = true;
         }
     }
@@ -1854,7 +1865,7 @@ void Client::run_hw()
     std::vector<std::uint8_t> au(VFWD_MAX_AU);
     vfwd_reader reader;
     vfwd_reader_init(&reader, au.data(), au.size());
-    std::vector<std::uint8_t> rgba;
+    std::vector<std::uint8_t> rgba, nv12;
     std::string user;              // subscribed now
     std::uint64_t after = 0;
     std::uint64_t pic_seq = 0;     // the viewer's seq for hardware frames (never goes back)
@@ -1909,8 +1920,10 @@ void Client::run_hw()
         const unsigned w = m.width && m.width <= pic.width ? m.width : pic.width;
         const unsigned h = m.height && m.height <= pic.height ? m.height : pic.height;
         const std::uint64_t t0 = hw_now_us();
-        rgba.resize(static_cast<std::size_t>(w) * h * 4);
-        vframe_nv12_to_rgba(pic.y, pic.pitch, pic.uv, pic.pitch, w, h, rgba.data());
+        // video_yuv_shader 0: rgba, exactly as before (gfx/yuv_video.hpp fill_frame); 1: the visible w x h
+        // packed as NV12 (the decoder's pitch and padded rows dropped), converted on the GPU by main.cpp.
+        const bool yuv = yuv_frames();
+        hui::gfx::yuv::fill_frame(yuv, pic.y, pic.pitch, pic.uv, pic.pitch, w, h, rgba, nv12);
         const std::uint64_t t1 = hw_now_us();
         convert_us.push_back(t1 - t0);
         if (m.at_us && t1 > m.at_us)
@@ -1926,18 +1939,20 @@ void Client::run_hw()
         f.hw = true;
         f.core_at_us = m.at_us;
         f.ready_us = t1;
+        f.yuv = yuv;
+        f.prep_us = t1 - t0;
         std::lock_guard<std::mutex> lock(video_mutex_);
         if (viewer_.user() == user && viewer_.push_frame(f.seq, steady_ms()))
         {
             if (video_fresh_ && video_frame_.user_id == user)
                 ++shown_[user].stale;
-            std::swap(f.rgba, rgba);
+            std::swap(yuv ? f.nv12 : f.rgba, yuv ? nv12 : rgba);
             video_frame_ = std::move(f);
             video_fresh_ = true;
         }
         else if (user == VFWD_SYNTH_USER)
         {
-            std::swap(f.rgba, rgba);
+            std::swap(yuv ? f.nv12 : f.rgba, yuv ? nv12 : rgba);
             hw_test_frame_ = std::move(f);
             hw_test_fresh_ = true;
         }
@@ -2555,6 +2570,8 @@ void Client::poll_voice()
             prefs.video_mode = clamp_num(num(p, "video_mode", 1.0), 1, 0, 2);
             prefs.video_hwdec = clamp_num(num(p, "video_hwdec", 0.0), 0, 0, 2);
             prefs.video_hwdec_synth = clamp_num(num(p, "video_hwdec_synth", 0.0), 0, 0, 1);
+            prefs.video_yuv_shader = clamp_num(num(p, "video_yuv_shader", 0.0), 0, 0, 1);
+            yuv_pref_ = prefs.video_yuv_shader;
             prefs.overlay_glance = clamp_num(num(p, "overlay_glance", 1.0), 1, 0, 2);
             prefs.overlay_pill_corner = clamp_num(num(p, "overlay_pill_corner", 1.0), 1, 0, 3);
             prefs.overlay_card_corner = clamp_num(num(p, "overlay_card_corner", 1.0), 1, 0, 3);

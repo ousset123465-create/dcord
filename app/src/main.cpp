@@ -25,6 +25,8 @@
 #include "discord/sample.hpp"
 #include "gfx/canvas.hpp"
 #include "gfx/renderer.hpp"
+#include "gfx/yuv_pass.hpp"
+#include "gfx/yuv_video.hpp"
 #include "platform/ps5/audio_out.hpp"
 #include "platform/ps5/display_egl.hpp"
 #include "platform/ps5/ime.hpp"
@@ -445,20 +447,30 @@ int main()
         bool live = false; // a tile's: frames are coming (else it is the last picture)
     } video_tex;
     discord::Client::VideoFrame video_frame;
+    // prefs video_yuv_shader (deliverables-34): the planes of the newest NV12 frames, one pair per
+    // texture of video_tex (the pass writes video_tex.tex[front] from planes[front]). Empty at pref 0.
+    gfx::YuvPass yuv_pass;
+    int yuv_probed = -1; // -1: the GL probe has not run (it runs the first time the pref is on)
+    gfx::YuvPass::Planes video_planes[2];
     const auto drop_video = [&] {
         for (std::uint32_t &t : video_tex.tex)
             if (t)
                 renderer.batch().destroy_texture(t), t = 0;
         video_tex = VideoTextures{};
+        for (gfx::YuvPass::Planes &p : video_planes)
+            yuv_pass.release(p);
     };
     // prefs video_hwdec: frames the hardware decoder made, measured where they reach a texture (the
     // upload call, and the latency from the core's forward of the unit). hw_test_tex holds the
     // synthetic stream's frames (video_hwdec_synth): uploaded, never drawn.
+    // video_yuv_shader: upload_us is the planes' upload plus the conversion pass (planes_us + pass_us);
+    // prep_us the client's CPU work per frame (the RGBA conversion, or the NV12 pack); ui_frame_us the
+    // UI loop's frame times in the window.
     struct HwUploads
     {
         std::int64_t window_us = 0;
-        unsigned frames = 0, synthetic = 0;
-        std::vector<std::uint64_t> upload_us, latency_us;
+        unsigned frames = 0, synthetic = 0, yuv = 0;
+        std::vector<std::uint64_t> upload_us, latency_us, planes_us, pass_us, prep_us, ui_frame_us;
     } hw_up;
     std::uint32_t hw_test_tex = 0;
     int hw_test_w = 0, hw_test_h = 0;
@@ -466,6 +478,8 @@ int main()
     const auto hw_uploaded = [&](const discord::Client::VideoFrame &f, std::int64_t t0, std::int64_t t1, bool synthetic) {
         hw_up.frames++;
         hw_up.synthetic += synthetic ? 1u : 0u;
+        hw_up.yuv += f.yuv ? 1u : 0u;
+        hw_up.prep_us.push_back(f.prep_us);
         hw_up.upload_us.push_back(static_cast<std::uint64_t>(t1 - t0));
         if (f.core_at_us && static_cast<std::uint64_t>(t1) > f.core_at_us)
             hw_up.latency_us.push_back(static_cast<std::uint64_t>(t1) - f.core_at_us);
@@ -485,8 +499,90 @@ int main()
                  hw_up.frames, hw_up.synthetic, hw_up.frames / secs, f.width, f.height, at(hw_up.upload_us, 50),
                  at(hw_up.upload_us, 100), at(hw_up.latency_us, 0) / 1000.0, at(hw_up.latency_us, 50) / 1000.0,
                  at(hw_up.latency_us, 95) / 1000.0, at(hw_up.latency_us, 100) / 1000.0);
+        // deliverables-34: the cost per frame in both modes (yuv=0 today's path, yuv=N the GPU conversion).
+        sys::log("[HWDEC] cost yuv=%u/%u prep_us med=%.0f max=%.0f upload_us med=%.0f p95=%.0f planes_us med=%.0f "
+                 "pass_us med=%.0f total_us med=%.0f ui_frame_ms med=%.2f p95=%.2f max=%.2f ui_fps=%.1f",
+                 hw_up.yuv, hw_up.frames, at(hw_up.prep_us, 50), at(hw_up.prep_us, 100), at(hw_up.upload_us, 50),
+                 at(hw_up.upload_us, 95), at(hw_up.planes_us, 50), at(hw_up.pass_us, 50),
+                 at(hw_up.prep_us, 50) + at(hw_up.upload_us, 50), at(hw_up.ui_frame_us, 50) / 1000.0,
+                 at(hw_up.ui_frame_us, 95) / 1000.0, at(hw_up.ui_frame_us, 100) / 1000.0,
+                 hw_up.ui_frame_us.empty() ? 0.0 : hw_up.ui_frame_us.size() / secs);
         hw_up = HwUploads{};
     };
+    // prefs video_yuv_shader: a packed NV12 frame into tex[front ^ 1] (two RGBA8 textures, as today's
+    // path, so a frame in flight never has its texture rewritten): its planes into planes[front], then
+    // the pass. A failing upload or pass converts that frame on the CPU (today's conversion, into the
+    // same texture) and turns the GPU conversion off for this launch. Some frames are read back and
+    // compared with the CPU's conversion of the same bytes: the [YUV] check lines.
+    unsigned yuv_frames_done = 0;
+    const auto yuv_frame_ok = [](const discord::Client::VideoFrame &f) {
+        return f.width > 0 && f.height > 0 &&
+               f.nv12.size() == gfx::yuv::packed_size(static_cast<unsigned>(f.width), static_cast<unsigned>(f.height));
+    };
+    const auto yuv_into = [&](const discord::Client::VideoFrame &f, std::uint32_t (&tex)[2], int &front, int &tw, int &th,
+                              gfx::YuvPass::Planes (&planes)[2]) {
+        const unsigned w = static_cast<unsigned>(f.width), h = static_cast<unsigned>(f.height);
+        if (f.width != tw || f.height != th || !tex[0])
+        {
+            for (std::uint32_t &t : tex)
+            {
+                if (t)
+                    renderer.batch().destroy_texture(t);
+                t = renderer.batch().create_texture(f.width, f.height, nullptr);
+            }
+            for (gfx::YuvPass::Planes &p : planes)
+                yuv_pass.release(p);
+            tw = f.width;
+            th = f.height;
+        }
+        else
+            front ^= 1;
+        const std::int64_t a = sys::monotonic_us();
+        GLenum e = yuv_pass.upload(planes[front], f.nv12.data(), f.width, f.height);
+        const std::int64_t b = sys::monotonic_us();
+        if (e == GL_NO_ERROR)
+            e = yuv_pass.convert(planes[front], tex[front]);
+        const std::int64_t c = sys::monotonic_us();
+        hw_up.planes_us.push_back(static_cast<std::uint64_t>(b - a));
+        hw_up.pass_us.push_back(static_cast<std::uint64_t>(c - b));
+        if (e != GL_NO_ERROR)
+        {
+            sys::log("[YUV] frame %ux%u: GL error 0x%04x, converting on the CPU; GPU conversion off for this launch", w, h,
+                     e);
+            client.set_yuv_supported(false);
+            std::vector<std::uint8_t> rgba(static_cast<std::size_t>(w) * h * 4);
+            vframe_nv12_to_rgba(f.nv12.data(), w, f.nv12.data() + gfx::yuv::packed_uv_offset(w, h),
+                                2 * gfx::yuv::chroma_width(w), w, h, rgba.data());
+            renderer.batch().update_texture(tex[front], f.width, f.height, rgba.data());
+            return;
+        }
+        ++yuv_frames_done;
+        if (yuv_frames_done <= 3 || yuv_frames_done % 150 == 0)
+        {
+            // The colour check: the GPU's pixels against today's CPU conversion of the same NV12 bytes.
+            std::vector<std::uint8_t> gpu, cpu(static_cast<std::size_t>(w) * h * 4);
+            const std::int64_t r0 = sys::monotonic_us();
+            const bool read = yuv_pass.read_back(tex[front], f.width, f.height, gpu);
+            const std::int64_t r1 = sys::monotonic_us();
+            vframe_nv12_to_rgba(f.nv12.data(), w, f.nv12.data() + gfx::yuv::packed_uv_offset(w, h),
+                                2 * gfx::yuv::chroma_width(w), w, h, cpu.data());
+            const gfx::yuv::Diff d = read ? gfx::yuv::compare(gpu.data(), cpu.data(), static_cast<std::size_t>(w) * h)
+                                          : gfx::yuv::Diff{};
+            sys::log("[YUV] check frame=%u %ux%u read=%d differing_bytes=%zu differing_pixels=%zu max_diff=%d first=%ld "
+                     "gpu_fnv=%016llx cpu_fnv=%016llx nv12_fnv=%016llx readback_us=%lld",
+                     yuv_frames_done, w, h, read ? 1 : 0, d.bytes, d.pixels, d.max, d.first,
+                     static_cast<unsigned long long>(read ? gfx::yuv::fnv1a(gpu.data(), gpu.size()) : 0),
+                     static_cast<unsigned long long>(gfx::yuv::fnv1a(cpu.data(), cpu.size())),
+                     static_cast<unsigned long long>(gfx::yuv::fnv1a(f.nv12.data(), f.nv12.size())),
+                     static_cast<long long>(r1 - r0));
+        }
+    };
+    struct
+    {
+        std::uint32_t tex[2] = {0, 0};
+        int front = 0, w = 0, h = 0;
+        gfx::YuvPass::Planes planes[2];
+    } hw_test_yuv; // the synthetic stream's frames at video_yuv_shader 1 (uploaded, never drawn)
     // Live camera tiles (src/video_policy.h): two textures per tile like the viewer (an upload
     // never rewrites the one a frame in flight may read), freed when the tile goes.
     std::map<std::string, VideoTextures> thumb_tex;
@@ -761,6 +857,13 @@ int main()
         }
         note_player.pump(note_ring);
         snapshot.note_playing = note_player.playing();
+        // prefs video_yuv_shader: the GL probe once, the first time the pref is on (never at 0).
+        if (yuv_probed < 0 && client.yuv_wanted() > 0)
+        {
+            const gfx::YuvPass::ProbeResult probe = yuv_pass.probe();
+            yuv_probed = probe.r8 && probe.rg8 && probe.pass_ok ? 1 : 0;
+            client.set_yuv_supported(yuv_probed == 1);
+        }
         {
             std::string watched;
             const discord::VideoViewer::State vs = client.video_state(watched);
@@ -770,10 +873,14 @@ int main()
                     drop_video();
             }
             else if (client.take_video_frame(video_frame) && video_frame.width > 0 &&
-                     video_frame.rgba.size() >= static_cast<std::size_t>(video_frame.width) * video_frame.height * 4)
+                     (video_frame.yuv ? yuv_frame_ok(video_frame)
+                                      : video_frame.rgba.size() >=
+                                            static_cast<std::size_t>(video_frame.width) * video_frame.height * 4))
             {
                 const std::int64_t up0 = video_frame.hw ? sys::monotonic_us() : 0;
-                if (video_frame.width != video_tex.w || video_frame.height != video_tex.h || !video_tex.tex[0])
+                if (video_frame.yuv) // prefs video_yuv_shader: planes + the GPU pass into the same two textures
+                    yuv_into(video_frame, video_tex.tex, video_tex.front, video_tex.w, video_tex.h, video_planes);
+                else if (video_frame.width != video_tex.w || video_frame.height != video_tex.h || !video_tex.tex[0])
                 {
                     drop_video();
                     for (std::uint32_t &t : video_tex.tex)
@@ -804,10 +911,15 @@ int main()
         }
         // prefs video_hwdec_synth (debug): the synthetic stream's newest frame into its own texture.
         if (client.take_hw_test_frame(hw_test_frame) && hw_test_frame.width > 0 &&
-            hw_test_frame.rgba.size() >= static_cast<std::size_t>(hw_test_frame.width) * hw_test_frame.height * 4)
+            (hw_test_frame.yuv ? yuv_frame_ok(hw_test_frame)
+                               : hw_test_frame.rgba.size() >=
+                                     static_cast<std::size_t>(hw_test_frame.width) * hw_test_frame.height * 4))
         {
             const std::int64_t up0 = sys::monotonic_us();
-            if (!hw_test_tex || hw_test_frame.width != hw_test_w || hw_test_frame.height != hw_test_h)
+            if (hw_test_frame.yuv) // prefs video_yuv_shader: planes + the GPU pass
+                yuv_into(hw_test_frame, hw_test_yuv.tex, hw_test_yuv.front, hw_test_yuv.w, hw_test_yuv.h,
+                         hw_test_yuv.planes);
+            else if (!hw_test_tex || hw_test_frame.width != hw_test_w || hw_test_frame.height != hw_test_h)
             {
                 if (hw_test_tex)
                     renderer.batch().destroy_texture(hw_test_tex);
@@ -993,6 +1105,8 @@ int main()
                 tour->record_frame(frame_ms, renderer.last_draw_calls(), renderer.last_instances());
         }
         previous = presented;
+        if (hw_up.window_us) // a hardware-decoded frame was uploaded in this window: the UI's frame times too
+            hw_up.ui_frame_us.push_back(static_cast<std::uint64_t>(frame_ms * 1000.0f));
         telemetry.draw_calls = renderer.last_draw_calls();
         telemetry.instances = renderer.last_instances();
         telemetry.voices = mixer.active_voices();

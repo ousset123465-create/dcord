@@ -512,6 +512,7 @@ struct Prefs
     int video_mode = 1;
     int video_hwdec = 0;       // deliverables-33: 0 off (default), 1/2 the app decodes the watched stream in hardware
     int video_hwdec_synth = 0; // debug: the core's synthetic stream (user "1") is decoded too
+    int video_yuv_shader = 0;  // deliverables-34: 0 off (default, RGBA from the CPU), 1 NV12 planes + GPU conversion
 
     void set(const std::string &key, int value) // a set_pref request, applied here
     {
@@ -599,6 +600,8 @@ struct Prefs
             video_hwdec = value;
         else if (key == "video_hwdec_synth")
             video_hwdec_synth = value;
+        else if (key == "video_yuv_shader")
+            video_yuv_shader = value;
         else if (key == "video_mode") // the core derives the old pair: mirror it until the next poll
         {
             video_mode = value;

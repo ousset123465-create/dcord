@@ -86,6 +86,11 @@ static pref prefs[] = {
     // Debug only, with video_hwdec on: the core serves a synthetic stream as user "1" (VFWD_SYNTH_USER)
     // from /data/dcord/hwdec-synth.h264, looped at 30 fps, so the path can be measured without a call.
     {"video_hwdec_synth", 0, 1, 0, 0},
+    // The app's video textures (app/src/gfx/yuv_video.hpp, deliverables-34). 0 (default): the app converts
+    // each NV12 picture to RGBA on the CPU and uploads 4 bytes a pixel, as before. 1: it uploads the NV12
+    // planes (R8 + RG8, 1.5 bytes a pixel) and a fragment shader converts them, when the GL probe passed.
+    // The core only stores it.
+    {"video_yuv_shader", 0, 1, 0, 0},
 };
 #define COUNT ((int)(sizeof prefs / sizeof *prefs))
 

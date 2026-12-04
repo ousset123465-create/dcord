@@ -91,6 +91,11 @@ class Client
         bool hw = false;                // decoded by the app's hardware decoder (prefs video_hwdec)
         std::uint64_t core_at_us = 0;   // hw: the core's CLOCK_MONOTONIC when it forwarded the unit
         std::uint64_t ready_us = 0;     // hw: when the RGBA was ready here (same clock)
+        // prefs video_yuv_shader (deliverables-34): the picture as packed NV12 (gfx/yuv_video.hpp) in nv12
+        // instead of RGBA in rgba; main.cpp uploads the planes and converts them on the GPU.
+        bool yuv = false;
+        std::vector<std::uint8_t> nv12;
+        std::uint64_t prep_us = 0;      // the client's per-frame CPU work: the RGBA conversion, or the NV12 pack
     };
     // Request::video_watch lands here (submit): the call view asks every frame while it shows
     // user_id's stream; "" (or no ask for VideoViewer::kKeepAliveMs) stops all fetching.
@@ -110,6 +115,12 @@ class Client
     // The synthetic stream's newest frame (prefs video_hwdec_synth, debug): no screen shows it,
     // main.cpp uploads it to a texture of its own to measure that step.
     bool take_hw_test_frame(VideoFrame &out);
+    // prefs video_yuv_shader: the pref as last read from the core (main.cpp runs the GL probe the first
+    // time it is on), and the probe's answer (1 R8/RG8 and the pass work, 0 not). Frames come as NV12
+    // only when both are 1; otherwise they are today's RGBA.
+    int yuv_wanted() const { return yuv_pref_.load(); }
+    void set_yuv_supported(bool ok) { yuv_ok_ = ok ? 1 : 0; }
+    bool yuv_frames() const { return yuv_pref_.load() > 0 && yuv_ok_.load() == 1; }
     // The on-disk avatar cache (before start()): avatars and server icons fetched once are kept
     // there as PNGs named by user id + avatar hash, and the people last seen (id, name, avatar
     // URL) beside them, so a relaunch draws faces at once instead of blank placeholders.
@@ -164,6 +175,8 @@ class Client
     bool hw_failed_ = false;        // guarded by video_mutex_: the decoder failed: software for this launch
     VideoFrame hw_test_frame_;      // guarded by video_mutex_
     bool hw_test_fresh_ = false;    // guarded by video_mutex_
+    std::atomic<int> yuv_pref_{0};  // prefs video_yuv_shader as last parsed
+    std::atomic<int> yuv_ok_{-1};   // main.cpp's GL probe: -1 not run, 0 failed, 1 passed
     std::mutex video_mutex_;
     std::condition_variable video_cv_;
     VideoViewer viewer_;       // guarded by video_mutex_
