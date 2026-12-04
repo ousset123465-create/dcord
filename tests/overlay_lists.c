@@ -64,7 +64,8 @@ static void round_trip(void)
     assert(strstr(feed, "V\t222\t2\t10\t64000\tGeneral\tMira, Theo\n"));
     assert(strstr(feed, "V\t223\t0\t0\t0\tRaid night late\t\n"));
     assert(strstr(feed, "G\t111\ta_abc\t3\tNight Shift\n"));
-    assert(strstr(feed, "F\t901\t0\t777\t\tTheo\tDirect call\n"));
+    assert(strstr(feed, "F\t901\t0\t777\t\tTheo\tDirect call\td\t\t\n")); // ovl35: kind, server, channel name
+    assert(strstr(feed, "F\t900\t111\t222\t900_hash\tMira\tNight Shift \xc2\xb7 General\tg\t\t\n"));
     assert(strstr(feed, "U\t222\t900\tmC\tMira\n") && strstr(feed, "U\t222\t902\t-\tTh\xc3\xa9o x\n"));
     // Order: header, channels, their people, servers, friends.
     assert(strstr(feed, "\nV\t") < strstr(feed, "\nU\t") && strstr(feed, "\nU\t") < strstr(feed, "\nG\t") &&
@@ -87,6 +88,74 @@ static void round_trip(void)
     snprintf(in.status, sizeof in.status, "error:Channel is full");
     ovl_lists_encode(feed, sizeof feed, &in);
     assert(ovl_lists_decode(feed, &out) && !strcmp(out.status, "error:Channel is full"));
+}
+
+// ovl35: the friends in voice with their kind (a hidden channel), the friends list and its total.
+static void friends_records(void)
+{
+    sample(&in);
+    in.friends = 3;
+    ovl_friend *h = &in.f[in.nf++];
+    memset(h, 0, sizeof *h);
+    snprintf(h->user, sizeof h->user, "903");
+    snprintf(h->guild, sizeof h->guild, "111");
+    snprintf(h->channel, sizeof h->channel, "999"); // the core sends none; the encoder never does either
+    snprintf(h->name, sizeof h->name, "Sam");
+    snprintf(h->where, sizeof h->where, "Night Shift \xc2\xb7 In a voice channel");
+    snprintf(h->server, sizeof h->server, "Night Shift");
+    snprintf(h->chan_name, sizeof h->chan_name, "secret");
+    h->kind = 'h';
+    in.f[0].kind = 'g';
+    snprintf(in.f[0].server, sizeof in.f[0].server, "Night Shift");
+    snprintf(in.f[0].chan_name, sizeof in.f[0].chan_name, "General");
+    in.np = 2;
+    memset(in.p, 0, sizeof in.p[0] * 2);
+    snprintf(in.p[0].user, sizeof in.p[0].user, "900");
+    in.p[0].status = 'o';
+    snprintf(in.p[0].flags, sizeof in.p[0].flags, "rv");
+    snprintf(in.p[0].dm, sizeof in.p[0].dm, "555");
+    snprintf(in.p[0].avatar, sizeof in.p[0].avatar, "900_hash");
+    snprintf(in.p[0].name, sizeof in.p[0].name, "Mira");
+    snprintf(in.p[0].activity, sizeof in.p[0].activity, "Playing Hades");
+    snprintf(in.p[0].custom, sizeof in.p[0].custom, "brb\tdinner");
+    snprintf(in.p[1].user, sizeof in.p[1].user, "904");
+    in.p[1].status = 0; // anything else is offline
+    snprintf(in.p[1].name, sizeof in.p[1].name, "\xe5\xb1\xb1\xe7\x94\xb0");
+    const int n = ovl_lists_encode(feed, sizeof feed, &in);
+    assert(n > 0 && !strncmp(feed, "L\t1\t7\t111\t222\tok\t3\n", 19));
+    assert(strstr(feed, "F\t903\t111\t\t\tSam\tNight Shift \xc2\xb7 In a voice channel\th\tNight Shift\t\n")); // no id, no name
+    assert(!strstr(feed, "secret") && !strstr(feed, "999"));
+    assert(strstr(feed, "F\t900\t111\t222\t900_hash\tMira\tNight Shift \xc2\xb7 General\tg\tNight Shift\tGeneral\n"));
+    assert(strstr(feed, "P\t900\to\trv\t555\t900_hash\tMira\tPlaying Hades\tbrb dinner\n"));
+    assert(strstr(feed, "P\t904\tf\t\t0\t\t\xe5\xb1\xb1\xe7\x94\xb0\t\t\n"));
+    assert(strstr(feed, "\nF\t") < strstr(feed, "\nP\t")); // the friends list last
+    assert(ovl_lists_decode(feed, &out) && out.friends == 3 && out.nf == 3 && out.np == 2);
+    assert(out.f[2].kind == 'h' && !out.f[2].channel[0] && !strcmp(out.f[2].guild, "111") && !strcmp(out.f[2].server, "Night Shift"));
+    assert(out.f[1].kind == 'd' && out.f[0].kind == 'g' && !strcmp(out.f[0].chan_name, "General"));
+    assert(out.p[0].status == 'o' && !strcmp(out.p[0].dm, "555") && !strcmp(out.p[0].custom, "brb dinner"));
+    assert(out.p[1].status == 'f' && !out.p[1].dm[0] && !strcmp(out.p[1].name, "\xe5\xb1\xb1\xe7\x94\xb0"));
+    // An older core's F record (six fields): the kind follows the guild; an h record without a user is dropped,
+    // a g record without a channel too; a P record without a user too; a junk status is offline.
+    assert(ovl_lists_decode("L\t1\t1\t5\t\tok\nF\t1\t0\t777\t\tTheo\tDirect call\nF\t2\t5\t6\t\tA\tS \xc2\xb7 C\n"
+                            "F\t\t5\t\t\tX\tY\th\t\t\nF\t3\t5\t\t\tZ\tW\tg\t\t\nF\t4\t5\t77\t\tH\tW\th\tS\tC\n"
+                            "P\t\to\nP\t8\tz\t\t\t\tN\t\t\n", &out));
+    assert(out.friends == 0 && out.nf == 3 && out.f[0].kind == 'd' && out.f[1].kind == 'g' && out.f[2].kind == 'h' &&
+           !out.f[2].channel[0] && out.np == 1 && out.p[0].status == 'f');
+    // A big friends list is cut, never the rest: whole records, under the cap.
+    memset(&in, 0, sizeof in);
+    in.nv = 1;
+    snprintf(in.v[0].id, sizeof in.v[0].id, "1");
+    in.np = OVL_MAX_ROSTER;
+    in.friends = 900;
+    for (int i = 0; i < OVL_MAX_ROSTER; i++) {
+        snprintf(in.p[i].user, sizeof in.p[i].user, "%d", 5000 + i);
+        memset(in.p[i].name, 'n', 47);
+        memset(in.p[i].activity, 'a', 63);
+        memset(in.p[i].custom, 'c', 63);
+        memset(in.p[i].avatar, 'k', 63);
+    }
+    const int m = ovl_lists_encode(feed, 9000, &in);
+    assert(m > 0 && m < 9000 && ovl_lists_decode(feed, &out) && out.nv == 1 && out.np > 0 && out.np < OVL_MAX_ROSTER && out.friends == 900);
 }
 
 static void limits(void)
@@ -117,6 +186,7 @@ static void limits(void)
     }
     for (int i = 0; i < OVL_MAX_FRIENDS; i++) {
         snprintf(in.f[i].channel, sizeof in.f[i].channel, "%d", 3000 + i);
+        snprintf(in.f[i].user, sizeof in.f[i].user, "%d", 4000 + i); // ovl35: a friend record needs its user
         memset(in.f[i].name, 'f', 63);
         memset(in.f[i].where, 'x', 79);
     }
@@ -250,6 +320,7 @@ static void gain(void)
 int main(void)
 {
     round_trip();
+    friends_records();
     limits();
     commands();
     join_machine();

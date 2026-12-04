@@ -187,7 +187,7 @@ int main(){
         FILE* f=std::fopen(path,"wb");assert(f);std::fputs("sentinel",f);assert(std::fclose(f)==0);};
     reset();
     assert(build(b));
-    assert(used==220&&used<=224); // 209 + the status strip (3) + the Voice tab's label (1) + call media status (7)
+    assert(used==221&&used<=224); // 209 + the status strip (3) + the Voice tab's label (1) + call media status (7) + Activity's label (1, ovl35)
     for(int i=0;i<used;i++)assert(!widgets[i].visible); // nothing before the core says anything
 
     // In a call, only talkers appear: no call title, self row, header or hints.
@@ -606,17 +606,17 @@ int main(){
     padx(0x800);assert(page==1&&w(tab_on)->r.x==1347+3+kSegW&&w(head_title)->visible&&!w(tile[0])->visible&&!w(row_bg[0])->visible);
     step(40);padx(0x800);assert(page==2&&w(tab_on)->r.x==1347+3+2*kSegW);
     step(40);padx(0x800);assert(page==3&&w(tab_on)->r.x==1347+3+3*kSegW); // Voice, the fourth
+    for(int p=4;p<kPages;p++){step(40);padx(0x800);assert(page==p&&w(tab_on)->r.x==1347+3+p*kSegW);} // ovl35's tabs
     step(40);padx(0x800);assert(page==0&&w(tile[0])->visible);
-    step(40);padx(0x400);assert(page==3); // L1 from Call wraps to Voice
-    step(40);padx(0x400);assert(page==2);
-    step(40);padx(0x400);assert(page==1);
+    step(40);padx(0x400);assert(page==kPages-1); // L1 from Call wraps to the last tab
+    for(int p=kPages-2;p>=1;p--){step(40);padx(0x400);assert(page==p);}
     step(40);padx(0x400);step(0);assert(page==0);
     // Held R1: the press switches once; the engine's repeats (kPadRepeat) do not.
     step(40);padx(0x800);assert(page==1);
     for(int i=0;i<8;i++){step(4);padx(0x800|kPadRepeat);}
     assert(page==1);
     padx(0x800);assert(page==2); // quick new presses always switch (no gate)
-    padx(0x800);assert(page==3);
+    for(int p=3;p<kPages;p++){padx(0x800);assert(page==p);}
     padx(0x800);assert(page==0);
     padx(0x8|kPadRepeat);assert(page==0&&focus==1);padx(0x2);assert(focus==0); // repeats still move the focus
     // Not while the settings are open: L1/R1 are the settings' tabs there.
@@ -743,7 +743,7 @@ int main(){
     chat_feed("H\td\t777\tTheo\tDirect message\t14_ef\t0\t902\n",("M\t900\t\tTheo\t5:00 PM\t0\tfirst\nM\t901\t\tYou\t5:01 PM\t0\tmine\nM\t902\t\tTheo\t5:02 PM\t1\tcan you stream it later?\nM\t903\t\tTheo\t5:03 PM\t0\tafter\n"+men2).c_str());
     assert(scroll==0);
     // Back to Mentions and open a channel one whose messages are many: the mentioned one is third of four.
-    step(40);padx(0x400);assert(page==0);step(40);padx(0x400);assert(page==3);step(40);padx(0x400);assert(page==2);
+    step(40);padx(0x400);assert(page==0);do{step(40);padx(0x400);}while(page!=2); // L1 wraps round to Mentions
     assert(men_sel==2);
     {std::string many="";for(int i=1;i<=20;i++){char one[96];std::snprintf(one,sizeof one,"M\t%d\t\tP%d\t5:%02d PM\t0\tmessage %d\n",100+i,i,i,i);many+=one;}
      sent[0]=0;padx(0x2);assert(men_sel==1);padx(0x80);assert(!std::strcmp(sent,"chat 555 901")&&pend_chan[0]);
@@ -753,12 +753,12 @@ int main(){
      padx(0x2);assert(scroll==10);
      chat_feed("H\tc\t555\t#raid-night\tNight Shift\t\t0\t110\n",(many+men2).c_str());assert(scroll==10);} // the same focus does not pull it back
     // Open chat with the Chat tab not answering: after a few seconds it shows what the core has.
-    step(40);padx(0x400);step(40);padx(0x400);step(40);padx(0x400);assert(page==2);padx(0x80);assert(pend_chan[0]&&page==1);
+    do{step(40);padx(0x400);}while(page!=2);padx(0x80);assert(pend_chan[0]&&page==1);
     chat_feed("H\tc\t556\t#other\tSomewhere\t\t0\t\n",men2.c_str()); // the core still has another chat
     assert(!std::strcmp(w(empty_text)->text,"Loading\xe2\x80\xa6")&&!std::strcmp(w(head_title)->text,"#raid-night"));
     step(60*4+1);assert(!pend_chan[0]&&!std::strcmp(w(empty_text)->text,"No messages yet")&&!std::strcmp(w(head_title)->text,"#other"));
     // An oversized command is not sent (cmd.bin holds 47 bytes).
-    padx(0x400);step(40);padx(0x400);step(40);padx(0x400);
+    padx(0x400);do{step(40);padx(0x400);}while(page!=2);
     chat_feed("H\tc\t555\t#raid-night\tNight Shift\t\t0\t\n","N\t12345678901234567890123\t12345678901234567890123\tX\t\tA\t1m\tt\n");
     sent[0]=0;padx(0x80);assert(!sent[0]&&page==2);
     // No mentions.
@@ -888,7 +888,7 @@ int main(){
       vsel[1]=0;}
      // Servers: Square, the shown one marked; Cross shows another server's channels.
      padx(kSquare);assert(vmode==1);assert(shows("Servers"));assert(shows("Co-op Club"));assert(shows("Shown"));assert(shows("3 in voice"));assert(shows("No one in voice"));
-     assert(!std::strcmp(w(hint_text[0])->text,"Show")&&!std::strcmp(w(hint_text[3])->text,"Friends")&&ends(w(mrow[0].avatar)->path,"hash_icon.png"));
+     assert(!std::strcmp(w(hint_text[0])->text,"Show")&&!std::strcmp(w(hint_text[3])->text,"Channels")&&ends(w(mrow[0].avatar)->path,"hash_icon.png"));
      padx(kDown);sent[0]=0;padx(kCross);
      assert(!std::strcmp(sent,"guild 112")&&vmode==0&&vsel[0]==0&&!std::strcmp(gpend,"112"));
      assert(!std::strcmp(w(empty_text)->text,"Loading\xe2\x80\xa6")&&w(empty_text)->visible&&shows("Co-op Club"));
@@ -898,20 +898,47 @@ int main(){
      // A server that never comes: after a few seconds, what the core shows.
      padx(kSquare);assert(vsel[1]==1);padx(kUp);padx(kCross);assert(!std::strcmp(sent,"guild 111")&&gpend[0]); // the selection was kept
      step(60*4+1);assert(!gpend[0]&&shows("Lobby"));
-     // Friends in a call: avatar, where; Cross joins their channel, a DM call with guild 0.
-     lists_feed(kLists);vpend[0]=0;
-     padx(kSquare);padx(kSquare);assert(vmode==2&&shows("Friends in a call")&&shows("2 friends")&&shows("Mira")&&shows("Direct call"));
+     // ovl35, Friend Activity (its own tab now): avatar, where; Cross joins their channel, a DM call with
+     // guild 0; a friend in a channel this account cannot see reads "In a voice channel" and is not joinable.
+     const std::string act=kLists+"F\t902\t111\t\t\tSam\tNight Shift \xc2\xb7 In a voice channel\th\tNight Shift\t\n"
+         "P\t900\to\tv\t0\t900_ab\tMira\tPlaying Hades\tbrb\nP\t901\ti\trc\t777\t\tTheo\t\t\n";
+     lists_feed(act);vpend[0]=0;
+     assert(vlists.nf==3&&vlists.f[2].kind=='h'&&!vlists.f[2].channel[0]&&vlists.np==2);
+     padx(0x800);assert(page==kActivityPage&&shows("Friend Activity")&&shows("3 friends in voice \xc2\xb7 Triangle: profile"));
+     assert(shows("Mira")&&shows("Direct call")&&shows("Night Shift \xc2\xb7 In a voice channel")&&shows("Private")&&shows("DM call"));
      assert(ends(w(mrow[0].avatar)->path,"/av/900_ab.png")&&ends(w(mrow[1].avatar)->path,"avatar_none.png")&&shows("Night Shift \xc2\xb7 General"));
-     sent[0]=0;padx(kCross);assert(!sent[0]); // Mira is in our call
-     padx(kDown);padx(kCross);assert(!std::strcmp(sent,"join 0 777"));
-     padx(kSquare);assert(vmode==0&&!std::strcmp(w(hint_text[3])->text,"Servers"));
+     assert(!std::strcmp(w(mrow[0].time)->text,"In call")&&ends(w(mrow[0].bg)->path,"msg_row_me.png")&&w(men_focus)->visible);
+     assert(!std::strcmp(w(hint_text[3])->text,"Profile")&&w(hint_icon[3])->visible&&ends(w(hint_icon[3])->path,"glyph_triangle.png"));
+     sent[0]=0;padx(kCross);assert(!sent[0]&&!w(hint_icon[0])->visible); // Mira is in our call
+     padx(kDown);assert(w(hint_icon[0])->visible&&!std::strcmp(w(hint_text[0])->text,"Join"));
+     padx(kCross);assert(!std::strcmp(sent,"join 0 777")&&!std::strcmp(vpend,"777"));
+     padx(kDown);assert(!w(hint_icon[0])->visible);sent[0]=0;padx(kCross);assert(!sent[0]); // hidden: never joined
+     // Triangle: the profile card; Circle goes back to the list, on the same friend.
+     padx(kUp);padx(kUp);padx(kTriangle);
+     assert(!std::strcmp(prof,"900")&&shows("Mira")&&shows("Online \xc2\xb7 Circle: back")&&shows("brb")&&shows("Playing Hades"));
+     assert(shows("Night Shift \xc2\xb7 General")&&!w(men_focus)->visible&&!std::strcmp(w(hint_text[1])->text,"Back")&&!w(hint_icon[3])->visible);
+     padx(kCircle);assert(open&&!prof[0]&&asel==0&&shows("Friend Activity"));
+     // Theo's card: idle, no custom status, a DM call; Cross joins it from the card too.
+     padx(kDown);padx(kTriangle);assert(shows("Idle \xc2\xb7 Circle: back")&&shows("No custom status")&&shows("Nothing right now"));
+     padx(kCircle);
+     // A friend gone from voice: the cursor goes to the row now in their place.
+     assert(!std::strcmp(asel_id,"901"));
+     const std::string theo="F\t901\t0\t777\t\tTheo\tDirect call\n";
+     std::string theo_left=act;theo_left.erase(theo_left.find(theo),theo.size());
+     lists_feed(theo_left);assert(vlists.nf==2&&asel==1&&!std::strcmp(asel_id,"902"));
+     // Leaving the tab closes a card.
+     padx(kTriangle);assert(prof[0]);
+     do{step(40);padx(0x400);}while(page!=3);
+     assert(!prof[0]&&vmode==0&&!std::strcmp(w(hint_text[3])->text,"Servers"));
      // No friends, no channels: the empty states.
      lists_feed("L\t1\t3\t111\t\tok\n");
      assert(w(empty_text)->visible&&!std::strcmp(w(empty_text)->text,"No voice channels")&&!w(men_focus)->visible&&!w(hint_icon[0])->visible);
      assert(shows("Joining\xe2\x80\xa6")); // the friend's call asked for above has not answered yet
      vpend[0]=0;
-     padx(kSquare);padx(kSquare);assert(vmode==2&&!std::strcmp(w(empty_text)->text,"No friends in a call")&&shows("0 friends"));
-     padx(kSquare);
+     padx(0x800);assert(page==kActivityPage&&!std::strcmp(w(empty_text)->text,"No friends in voice")&&shows("0 friends in voice \xc2\xb7 Triangle: profile"));
+     assert(!w(men_focus)->visible&&!w(hint_icon[3])->visible);
+     padx(kTriangle);assert(!prof[0]); // nobody to show
+     do{step(40);padx(0x400);}while(page!=3);
      // cmd.bin holds 47 characters: a join that would not fit is not sent.
      lists_feed("L\t1\t4\t12345678901234567890123\t\tok\nV\t12345678901234567890123\t0\t0\t0\tLong\t\n");
      sent[0]=0;padx(kCross);assert(!sent[0]&&!vpend[0]);
@@ -922,8 +949,8 @@ int main(){
      on_lists("L\t1\t9\t111\t\tok\nV\nV\t\nG\t\t\t\t\nF\t1\t0\t\t\t\t\nV\t5\tx\ty\tz\tOdd\t\n",b);
      assert(vlists.nv==1&&vlists.v[0].users==0&&vlists.ng==0&&vlists.nf==0&&shows("Odd"));
      // L1/R1 leave it like any tab: the call page has none of its rows.
-     step(40);padx(0x800);assert(page==0&&w(tile[0])->visible&&!w(mrow[0].bg)->visible&&!w(men_focus)->visible&&!shows("Odd"));
-     sent[0]=0;step(40);padx(0x400);assert(page==3&&shows("Odd")&&!sent[0]); // lists came: not asked again
+     do{step(40);padx(0x800);}while(page!=0);assert(w(tile[0])->visible&&!w(mrow[0].bg)->visible&&!w(men_focus)->visible&&!shows("Odd"));
+     sent[0]=0;do{step(40);padx(0x400);}while(page!=3);assert(shows("Odd")&&!sent[0]); // lists came: not asked again
      step(40);padx(0x400);step(40);padx(0x400);assert(page==1);} // on Chat, as the next part expects
 
     // The core quits: everything closes, the keyboard too, wherever it was.
@@ -937,7 +964,7 @@ int main(){
     // Not beating for ten seconds: inert too, from the Mentions tab.
     on_text(kCall,b);
     chat_feed(kHead,kMentions);
-    on_gesture(oui::Gesture::Chord,b);assert(page==0);step(40);padx(0x400);assert(page==3);step(40);padx(0x400);assert(page==2&&w(men_focus)->visible);
+    on_gesture(oui::Gesture::Chord,b);assert(page==0);do{step(40);padx(0x400);}while(page!=2);assert(w(men_focus)->visible);
     on_tick(frame+1000,b);
     assert(!capturing&&!w(dock)->visible&&!strip_on()&&!w(men_focus)->visible&&!w(mrow[0].bg)->visible);
     on_text(kCall,b);
@@ -1202,7 +1229,7 @@ int main(){
     // line, never a command), and the experimental frame only with the pref on and a fresh file.
     {
         reset();used=0;fake_held=0;assert(build(b));
-        assert(used==220&&used<=224);
+        assert(used==221&&used<=224);
         frame_stat=fake_stat;frame_wall=fake_wall_s;fake_stats=0;fake_frame_exists=false;fake_wall=1'800'000'000;
         std::uint64_t fr_no=10;
         const char* call="3|c|o|1||0|Raid|1:00|720p|0.5.5.1.0.3.1.1.1.0.0.1.1|1~~|11~~Mira~tL,12~~Kenji~-C,13~~Ana~m";

@@ -81,6 +81,10 @@ int ovl_lists_encode(char *out, int cap, const ovl_lists *l)
     n = put_text(one, oc, n, l->current, 23);
     n = put_char(one, oc, n, '\t');
     n = put_text(one, oc, n, l->status[0] ? l->status : "ok", 63);
+    if (l->friends > 0) { // ovl35: how many friends there are (the P records may stop short)
+        n = put_char(one, oc, n, '\t');
+        n = put_int(one, oc, n, l->friends);
+    }
     int full = 0;
     int at = append(out, cap, 0, one, n, &full);
     if (full) {
@@ -130,18 +134,49 @@ int ovl_lists_encode(char *out, int cap, const ovl_lists *l)
     }
     for (int i = 0; !full && i < l->nf && i < OVL_MAX_FRIENDS; i++) {
         const ovl_friend *f = &l->f[i];
+        const char kind = f->kind == 'g' || f->kind == 'd' || f->kind == 'h' ? f->kind : f->guild[0] ? 'g' : 'd';
         n = put_kind(one, oc, 'F');
         n = put_text(one, oc, n, f->user, 23);
         n = put_char(one, oc, n, '\t');
         n = put_text(one, oc, n, f->guild[0] ? f->guild : "0", 23);
         n = put_char(one, oc, n, '\t');
-        n = put_text(one, oc, n, f->channel, 23);
+        n = put_text(one, oc, n, kind == 'h' ? "" : f->channel, 23); // a hidden channel's id never goes out
         n = put_char(one, oc, n, '\t');
         n = put_text(one, oc, n, f->avatar, 63);
         n = put_char(one, oc, n, '\t');
         n = put_text(one, oc, n, f->name, 48);
         n = put_char(one, oc, n, '\t');
         n = put_text(one, oc, n, f->where, 64);
+        // ovl35: the kind, the server and the channel's name (older panels stop reading at where).
+        const char kinds[2] = {kind, 0};
+        n = put_char(one, oc, n, '\t');
+        n = put_text(one, oc, n, kinds, 1);
+        n = put_char(one, oc, n, '\t');
+        n = put_text(one, oc, n, f->server, 48);
+        n = put_char(one, oc, n, '\t');
+        n = put_text(one, oc, n, kind == 'h' ? "" : f->chan_name, 48); // a hidden channel's name never goes out
+        at = append(out, cap, at, one, n, &full);
+    }
+    // The friends list (ovl35): last, so a big one is what gets cut, never the rest.
+    for (int i = 0; !full && i < l->np && i < OVL_MAX_ROSTER; i++) {
+        const ovl_person *p = &l->p[i];
+        const char status[2] = {p->status == 'o' || p->status == 'i' || p->status == 'd' ? p->status : 'f', 0};
+        n = put_kind(one, oc, 'P');
+        n = put_text(one, oc, n, p->user, 23);
+        n = put_char(one, oc, n, '\t');
+        n = put_text(one, oc, n, status, 1);
+        n = put_char(one, oc, n, '\t');
+        n = put_text(one, oc, n, p->flags, 7);
+        n = put_char(one, oc, n, '\t');
+        n = put_text(one, oc, n, p->dm[0] ? p->dm : "0", 23);
+        n = put_char(one, oc, n, '\t');
+        n = put_text(one, oc, n, p->avatar, 63);
+        n = put_char(one, oc, n, '\t');
+        n = put_text(one, oc, n, p->name, 47);
+        n = put_char(one, oc, n, '\t');
+        n = put_text(one, oc, n, p->activity, 63);
+        n = put_char(one, oc, n, '\t');
+        n = put_text(one, oc, n, p->custom, 63);
         at = append(out, cap, at, one, n, &full);
     }
     return at;

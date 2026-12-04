@@ -11,6 +11,7 @@
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
+#include <time.h>
 #include <unistd.h>
 
 #include <cJSON.h>
@@ -380,6 +381,55 @@ static void test_chat(void)
     assert(cJSON_GetObjectItem(p, "activity_type")->valueint == 2);
     assert(strcmp(cJSON_GetStringValue(cJSON_GetObjectItem(p, "activity_details")), "Some Song") == 0);
     cJSON_Delete(t);
+
+    // ovl35, the overlay's friends: every friend, online and recently messaged first (newest DM
+    // first), then the other online ones, then offline, each in Discord's order; and the friends in
+    // voice, a channel this account cannot see too (named only by its server).
+    {
+        dispatch("RELATIONSHIP_ADD", "{\"id\":\"15\",\"type\":1,\"user\":{\"id\":\"15\",\"username\":\"eve\"}}");
+        dispatch("RELATIONSHIP_ADD", "{\"id\":\"16\",\"type\":1,\"user\":{\"id\":\"16\",\"username\":\"fay\"}}");
+        dispatch("RELATIONSHIP_ADD", "{\"id\":\"17\",\"type\":1,\"user\":{\"id\":\"17\",\"username\":\"gus\"}}");
+        dispatch("PRESENCE_UPDATE", "{\"user\":{\"id\":\"15\"},\"status\":\"online\",\"activities\":[{\"type\":0,\"name\":\"Hades\"}]}");
+        dispatch("PRESENCE_UPDATE", "{\"user\":{\"id\":\"16\"},\"status\":\"idle\",\"activities\":[]}");
+        const long long now_ms = (long long)time(NULL) * 1000;
+        char ev[300];
+        const long long ago[3] = {86400000LL, 30LL * 86400000, 7200000LL}; // eve 1 day, fay 30 days, ana 2 hours
+        const char *who[3] = {"15", "16", "10"};
+        for (int i = 0; i < 3; i++) {
+            snprintf(ev, sizeof ev, "{\"id\":\"%d\",\"type\":1,\"last_message_id\":\"%llu\",\"recipients\":[{\"id\":\"%s\"}]}", 700 + i,
+                     (unsigned long long)(now_ms - ago[i] - 1420070400000LL) << 22, who[i]);
+            dispatch("CHANNEL_CREATE", ev);
+        }
+        dispatch("CALL_CREATE", "{\"channel_id\":\"701\",\"ringing\":[]}");
+        dispatch("VOICE_STATE_UPDATE", "{\"user_id\":\"15\",\"guild_id\":\"900\",\"channel_id\":\"58\"}"); // not one of ours
+        static ovl_lists lists;
+        assert(chat_lists_snapshot("900", &lists) == 1);
+        assert(lists.friends == 5 && lists.np == 5);
+        const char *order[5] = {"10", "15", "16", "12", "17"};
+        for (int i = 0; i < 5; i++)
+            assert(!strcmp(lists.p[i].user, order[i]));
+        assert(lists.p[0].status == 'd' && !strcmp(lists.p[0].flags, "rv") && !strcmp(lists.p[0].dm, "702"));
+        assert(!strcmp(lists.p[0].activity, "Listening to Spotify: Some Song") && !strcmp(lists.p[0].custom, "brb dinner"));
+        assert(lists.p[1].status == 'o' && !strcmp(lists.p[1].flags, "rv") && !strcmp(lists.p[1].activity, "Playing Hades"));
+        assert(lists.p[2].status == 'i' && !strcmp(lists.p[2].flags, "c") && !strcmp(lists.p[2].dm, "701"));
+        assert(lists.p[3].status == 'f' && !lists.p[3].dm[0] && !strcmp(lists.p[3].name, "cy") && lists.p[4].status == 'f');
+        int hidden = -1, seen = -1;
+        for (int i = 0; i < lists.nf; i++) {
+            if (!strcmp(lists.f[i].user, "15"))
+                hidden = i;
+            if (!strcmp(lists.f[i].user, "10"))
+                seen = i;
+        }
+        assert(hidden >= 0 && lists.f[hidden].kind == 'h' && !lists.f[hidden].channel[0] && !strcmp(lists.f[hidden].guild, "900"));
+        assert(!strcmp(lists.f[hidden].where, "Night \xc2\xb7 In a voice channel") && !lists.f[hidden].chan_name[0]);
+        assert(seen >= 0 && lists.f[seen].kind == 'g' && !strcmp(lists.f[seen].channel, "52") &&
+               !strcmp(lists.f[seen].where, "Night \xc2\xb7 Busy room") && !strcmp(lists.f[seen].chan_name, "Busy room"));
+        static char feed[OVL_LISTS_MAX];
+        static ovl_lists back;
+        assert(ovl_lists_encode(feed, sizeof feed, &lists) > 0 && ovl_lists_decode(feed, &back) && !strstr(feed, "\t58\t"));
+        assert(back.np == 5 && back.friends == 5 && back.f[hidden].kind == 'h');
+        dispatch("VOICE_STATE_UPDATE", "{\"user_id\":\"15\",\"guild_id\":\"900\",\"channel_id\":null}");
+    }
 
     // A settings update about something else keeps the folders; one with folders replaces them.
     const long before = chat_tree_version();

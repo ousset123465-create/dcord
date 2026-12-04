@@ -642,14 +642,17 @@ static int avatar_count;
 #define EXTRA_PEOPLE (OVERLAY_MSGS + OVERLAY_MENTIONS + 2)
 static chat_person extra_want[EXTRA_PEOPLE];
 static int extra_count;
-// The Voice tab's friends in calls (lists_tick).
-static chat_person lists_want[OVL_MAX_FRIENDS];
+// The friends in voice and the top of the friends list (lists_tick): their avatars. The rest of the
+// friends list shows the default picture (a few hundred downloads for one tab would crowd the queue).
+#define ROSTER_AVATARS 24
+#define LISTS_AVATARS (OVL_MAX_FRIENDS + ROSTER_AVATARS)
+static chat_person lists_want[LISTS_AVATARS];
 static int lists_count;
 
 static void *avatar_thread(void *arg)
 {
     (void)arg;
-    static chat_person people[MAX_PEOPLE], extra[EXTRA_PEOPLE], friends[OVL_MAX_FRIENDS];
+    static chat_person people[MAX_PEOPLE], extra[EXTRA_PEOPLE], friends[LISTS_AVATARS];
     for (;;) {
         pthread_mutex_lock(&avatar_mu);
         const int count = avatar_count, more = extra_count, nfriends = lists_count;
@@ -1274,20 +1277,23 @@ static void lists_tick(void)
     snap.rev = lists_rev;
     snprintf(snap.current, sizeof snap.current, "%s", current);
     snprintf(snap.status, sizeof snap.status, "%s", status);
-    // The friends' avatars: shown once fetched, wanted until then.
-    chat_person want[OVL_MAX_FRIENDS];
+    // The friends' avatars: shown once fetched, wanted until then (the friends in voice, then the
+    // first ROSTER_AVATARS of the friends list; further down, whatever is already on disk).
+    chat_person want[LISTS_AVATARS];
     int nwant = 0;
-    for (int i = 0; i < snap.nf && i < OVL_MAX_FRIENDS; i++) {
+    for (int i = 0; i < snap.nf + snap.np; i++) {
+        const int voice = i < snap.nf;
         chat_person who = {0};
-        snprintf(who.id, sizeof who.id, "%s", snap.f[i].user);
-        snprintf(who.avatar, sizeof who.avatar, "%s", snap.f[i].ahash);
+        snprintf(who.id, sizeof who.id, "%s", voice ? snap.f[i].user : snap.p[i - snap.nf].user);
+        snprintf(who.avatar, sizeof who.avatar, "%s", voice ? snap.f[i].ahash : snap.p[i - snap.nf].ahash);
         char key[64], path[160];
         struct stat sb;
         avatar_key(&who, key, sizeof key);
         snprintf(path, sizeof path, OVERLAY_DIR "/av/%s.png", key);
         const int have = stat(path, &sb) == 0;
-        snprintf(snap.f[i].avatar, sizeof snap.f[i].avatar, "%s", have ? key : "");
-        if (!have)
+        char *shown = voice ? snap.f[i].avatar : snap.p[i - snap.nf].avatar;
+        snprintf(shown, 64, "%s", have ? key : "");
+        if (!have && nwant < LISTS_AVATARS && (voice || i - snap.nf < ROSTER_AVATARS))
             want[nwant++] = who;
     }
     pthread_mutex_lock(&avatar_mu);

@@ -1729,9 +1729,119 @@ static void count_in_voice(ovl_lists *out, cJSON *voice)
     }
 }
 
+// ---- the overlay's Friends tab (ovl35): every friend, sorted -----------------------------------
+// A snowflake's time, ms since the epoch (Discord's epoch is 2015-01-01).
+static int64_t snowflake_ms(const char *id)
+{
+    return id && *id ? (int64_t)(strtoull(id, NULL, 10) >> 22) + 1420070400000LL : 0;
+}
+
+// Lock held. The one-to-one DM with user (its channel id), or NULL.
+static cJSON *dm_with(const char *user)
+{
+    cJSON *c;
+    cJSON_ArrayForEach(c, cJSON_GetObjectItem(tree, "dms"))
+    {
+        cJSON *ids = cJSON_GetObjectItem(c, "recipient_ids");
+        const char *one = cJSON_GetStringValue(cJSON_GetArrayItem(ids, 0));
+        if (cJSON_GetArraySize(ids) == 1 && one && user && strcmp(one, user) == 0 && json_int(c, "type", 1) == 1)
+            return c;
+    }
+    return NULL;
+}
+
+// What a presence's first activity reads as, the way the clients word it ("" when none).
+static void activity_line(cJSON *p, char *out, size_t cap)
+{
+    const char *name = str(p, "activity");
+    out[0] = 0;
+    if (!name || !*name)
+        return;
+    static const char *const verbs[] = {"Playing", "Streaming", "Listening to", "Watching", "", "Competing in"};
+    const int type = (int)json_int(p, "activity_type", 0);
+    const char *verb = type >= 0 && type <= 5 && type != 4 ? verbs[type] : "";
+    const char *details = type == 2 || type == 3 ? str(p, "activity_details") : NULL; // a song, a show
+    snprintf(out, cap, "%s%s%s%s%s", verb, *verb ? " " : "", name, details && *details ? ": " : "", details && *details ? details : "");
+}
+
+typedef struct {
+    int group;     // 0 online and a recent DM, 1 online, 2 offline
+    int64_t dm_ms; // the DM's last message (0: none)
+    int order;     // the API's order
+    const char *id;
+} roster_key;
+
+static int roster_cmp(const void *a, const void *b)
+{
+    const roster_key *x = a, *y = b;
+    if (x->group != y->group)
+        return x->group - y->group;
+    if (x->group == 0 && x->dm_ms != y->dm_ms) // the most recent conversation first
+        return x->dm_ms > y->dm_ms ? -1 : 1;
+    return x->order - y->order; // else the order Discord gave
+}
+
+// Lock held. out->p: every friend, online and recently messaged first (DM recency), then the rest
+// online in Discord's order, then offline in Discord's order; out->friends: how many there are.
+static void roster(ovl_lists *out, const char *me)
+{
+    static roster_key keys[1000]; // Discord's friend cap; the lock serialises callers
+    int n = 0;
+    out->np = 0;
+    cJSON *v, *presence = cJSON_GetObjectItem(tree, "presence"), *voice = cJSON_GetObjectItem(tree, "voice");
+    const int64_t now = (int64_t)time(NULL) * 1000;
+    cJSON_ArrayForEach(v, cJSON_GetObjectItem(tree, "friends"))
+    {
+        const char *id = cJSON_GetStringValue(v);
+        if (!id || (me && strcmp(id, me) == 0) || strlen(id) >= sizeof out->p[0].user || n >= (int)(sizeof keys / sizeof *keys))
+            continue;
+        const char *status = str(cJSON_GetObjectItem(presence, id), "status");
+        const int online = status && strcmp(status, "offline") != 0 && strcmp(status, "invisible") != 0;
+        const int64_t dm_ms = snowflake_ms(str(dm_with(id), "last_message_id"));
+        const int recent = dm_ms && now - dm_ms < (int64_t)OVL_RECENT_DAYS * 86400000;
+        keys[n] = (roster_key){online ? (recent ? 0 : 1) : 2, dm_ms, n, id};
+        n++;
+    }
+    out->friends = n;
+    qsort(keys, (size_t)n, sizeof *keys, roster_cmp);
+    for (int i = 0; i < n && out->np < OVL_MAX_ROSTER; i++) {
+        const char *id = keys[i].id;
+        ovl_person *p = &out->p[out->np++];
+        memset(p, 0, sizeof *p);
+        snprintf(p->user, sizeof p->user, "%s", id);
+        cJSON *pr = cJSON_GetObjectItem(presence, id);
+        const char *status = str(pr, "status");
+        p->status = keys[i].group == 2 ? 'f' : status && strcmp(status, "idle") == 0 ? 'i'
+                                               : status && strcmp(status, "dnd") == 0  ? 'd' : 'o';
+        cJSON *dm = dm_with(id);
+        const char *dm_id = str(dm, "id");
+        if (dm_id && strlen(dm_id) < sizeof p->dm)
+            snprintf(p->dm, sizeof p->dm, "%s", dm_id);
+        int f = 0;
+        if (keys[i].dm_ms && now - keys[i].dm_ms < (int64_t)OVL_RECENT_DAYS * 86400000)
+            p->flags[f++] = 'r';
+        if (dm_id && cJSON_GetObjectItem(cJSON_GetObjectItem(tree, "calls"), dm_id))
+            p->flags[f++] = 'c';
+        cJSON *list, *s;
+        int in_voice = 0;
+        cJSON_ArrayForEach(list, voice)
+            cJSON_ArrayForEach(s, list)
+                in_voice |= str(s, "user_id") && strcmp(str(s, "user_id"), id) == 0;
+        if (in_voice)
+            p->flags[f++] = 'v';
+        snprintf(p->name, sizeof p->name, "%s", display_name(id));
+        if (p->status != 'f') { // an offline friend shows no stale activity
+            activity_line(pr, p->activity, sizeof p->activity);
+            snprintf(p->custom, sizeof p->custom, "%s", str(pr, "custom") ? str(pr, "custom") : "");
+        }
+        cJSON *u = cJSON_GetObjectItem(cJSON_GetObjectItem(tree, "users"), id);
+        snprintf(p->ahash, sizeof p->ahash, "%s", str(u, "avatar") ? str(u, "avatar") : "");
+    }
+}
+
 int chat_lists_snapshot(const char *guild_id, ovl_lists *out)
 {
-    out->ng = out->nv = out->nf = out->nm = 0;
+    out->ng = out->nv = out->nf = out->nm = out->np = out->friends = 0;
     out->guild[0] = 0;
     pthread_mutex_lock(&lock);
     if (!tree) {
@@ -1854,31 +1964,52 @@ int chat_lists_snapshot(const char *guild_id, ovl_lists *out)
             if (out->nf >= OVL_MAX_FRIENDS || !uid || (me && strcmp(uid, me) == 0) || !idset_has(&friends, uid) ||
                 strlen(uid) >= sizeof out->f[0].user)
                 continue;
-            char where[80] = "", guild[24] = "";
+            char where[80] = "", guild[24] = "", server[64] = "", room[64] = "";
+            char kind = 0;
             cJSON_ArrayForEach(g, cJSON_GetObjectItem(tree, "guilds"))
                 cJSON_ArrayForEach(c, cJSON_GetObjectItem(g, "rooms"))
-                    if (!where[0] && str(c, "id") && strcmp(str(c, "id"), chan) == 0 && str(g, "id") &&
+                    if (!kind && str(c, "id") && strcmp(str(c, "id"), chan) == 0 && str(g, "id") &&
                         strlen(str(g, "id")) < sizeof guild) {
+                        snprintf(server, sizeof server, "%s", str(g, "name") ? str(g, "name") : "Server");
+                        snprintf(room, sizeof room, "%s", str(c, "name") ? str(c, "name") : "Voice");
                         snprintf(where, sizeof where, "%s \xc2\xb7 %s", str(g, "name") ? str(g, "name") : "Server",
                                  str(c, "name") ? str(c, "name") : "Voice");
                         snprintf(guild, sizeof guild, "%s", str(g, "id"));
+                        kind = 'g';
                     }
             cJSON_ArrayForEach(c, cJSON_GetObjectItem(tree, "dms"))
-                if (!where[0] && str(c, "id") && strcmp(str(c, "id"), chan) == 0)
+                if (!kind && str(c, "id") && strcmp(str(c, "id"), chan) == 0) {
                     snprintf(where, sizeof where, "%s", str(c, "name") && *str(c, "name") ? str(c, "name") : "Direct call");
-            if (!where[0])
-                continue; // a channel this account cannot see: nothing to join
+                    kind = 'd';
+                }
+            if (!kind) {
+                // ovl35: a channel this account cannot see. Shown, never joinable, and without its name:
+                // the server's name when the account is in it, else just "In a voice channel".
+                const char *gid = str(s, "guild_id");
+                cJSON *in = gid ? guild_of(gid) : NULL;
+                const char *sname = in ? str(in, "name") : NULL;
+                if (sname)
+                    snprintf(server, sizeof server, "%s", sname);
+                if (gid && strlen(gid) < sizeof guild)
+                    snprintf(guild, sizeof guild, "%s", gid);
+                snprintf(where, sizeof where, "%s%sIn a voice channel", sname ? sname : "", sname ? " \xc2\xb7 " : "");
+                kind = 'h';
+            }
             ovl_friend *f = &out->f[out->nf++];
             memset(f, 0, sizeof *f);
             snprintf(f->user, sizeof f->user, "%s", uid);
             snprintf(f->guild, sizeof f->guild, "%s", guild);
-            snprintf(f->channel, sizeof f->channel, "%s", chan);
+            snprintf(f->channel, sizeof f->channel, "%s", kind == 'h' ? "" : chan);
             snprintf(f->name, sizeof f->name, "%s", display_name(uid));
             snprintf(f->where, sizeof f->where, "%s", where);
+            f->kind = kind;
+            snprintf(f->server, sizeof f->server, "%s", server);
+            snprintf(f->chan_name, sizeof f->chan_name, "%s", room);
             cJSON *u = cJSON_GetObjectItem(cJSON_GetObjectItem(tree, "users"), uid);
             snprintf(f->ahash, sizeof f->ahash, "%s", str(u, "avatar") ? str(u, "avatar") : "");
         }
     }
+    roster(out, me);
     idset_free(&named);
     idset_free(&friends);
     pthread_mutex_unlock(&lock);
