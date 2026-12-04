@@ -1941,7 +1941,8 @@ int chat_lists_snapshot(const char *guild_id, ovl_lists *out)
                 if (uid && out->nm < OVL_MAX_MEMBERS && strlen(uid) < sizeof out->m[0].user) {
                     ovl_member *m = &out->m[out->nm++];
                     memset(m, 0, sizeof *m);
-                    snprintf(m->channel, sizeof m->channel, "%s", o->id);
+                    _Static_assert(sizeof m->channel == sizeof o->id, "ids of one size");
+                    memcpy(m->channel, o->id, sizeof m->channel); // both in *out: no snprintf (-Werror=restrict, ASan build)
                     snprintf(m->user, sizeof m->user, "%s", uid);
                     snprintf(m->name, sizeof m->name, "%s", display_name(uid));
                     const int deaf = cJSON_IsTrue(cJSON_GetObjectItem(s, "self_deaf")) || cJSON_IsTrue(cJSON_GetObjectItem(s, "deaf"));
