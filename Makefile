@@ -222,12 +222,12 @@ $(HOST_BUILD)/%.o: %.c
 	@mkdir -p $(@D)
 	@$(HOST_CC) $(if $(filter .deps/%,$<),-w) $(HOST_CFLAGS) $(if $(filter src/% tests/%,$<),-Werror) -MMD -MP -c $< -o $@
 
-test: $(HOST_BUILD)/png-decode-test $(HOST_BUILD)/sdp-server-test $(HOST_BUILD)/data-logs-test $(HOST_BUILD)/aacp-control-test $(HOST_BUILD)/selftest $(HOST_BUILD)/browser-storage-test $(HOST_BUILD)/client-read-state-test $(HOST_BUILD)/client-core-connection-test $(HOST_BUILD)/client-num-test $(HOST_BUILD)/hub-model-test $(HOST_BUILD)/hub-nav-test $(HOST_BUILD)/gif-frames-test $(HOST_BUILD)/audio-settings-test $(HOST_BUILD)/mic-test $(HOST_BUILD)/usb-scan-test $(HOST_BUILD)/call-audio-test $(HOST_BUILD)/call-people-test $(HOST_BUILD)/video-frame-test $(HOST_BUILD)/video-viewer-test \
+test: $(HOST_BUILD)/png-decode-test $(HOST_BUILD)/sdp-server-test $(HOST_BUILD)/data-logs-test $(HOST_BUILD)/aacp-control-test $(HOST_BUILD)/selftest $(HOST_BUILD)/browser-storage-test $(HOST_BUILD)/client-read-state-test $(HOST_BUILD)/client-core-connection-test $(HOST_BUILD)/client-num-test $(HOST_BUILD)/hub-model-test $(HOST_BUILD)/hub-nav-test $(HOST_BUILD)/gif-frames-test $(HOST_BUILD)/audio-settings-test $(HOST_BUILD)/mic-test $(HOST_BUILD)/usb-scan-test $(HOST_BUILD)/call-audio-test $(HOST_BUILD)/call-people-test $(HOST_BUILD)/video-frame-test $(HOST_BUILD)/video-au-test $(HOST_BUILD)/video-viewer-test \
 		$(HOST_BUILD)/voice-recovery-test $(HOST_BUILD)/voice-dave-readd-test $(HOST_BUILD)/voice-stress-test $(HOST_BUILD)/audio-pacing-test $(HOST_BUILD)/stream-resume-test $(HOST_BUILD)/voice-wants-test $(HOST_BUILD)/video-live-test $(HOST_BUILD)/call-layout-test $(HOST_BUILD)/video-watch-test $(HOST_BUILD)/video-policy-test $(HOST_BUILD)/video-focus-test $(HOST_BUILD)/video-badge-test $(HOST_BUILD)/ui-batch-test \
 		$(HOST_BUILD)/video-orient-test $(HOST_BUILD)/stream-watch-test $(HOST_BUILD)/chat-video-dates-test $(HOST_BUILD)/hub-perf-test \
 		$(HOST_BUILD)/pcm-clients-test $(HOST_BUILD)/pcm-engine-test $(HOST_BUILD)/controller-prefs-test $(HOST_BUILD)/audio-route-test \
 		$(HOST_BUILD)/usb-owner-test $(HOST_BUILD)/headset-volume-test $(HOST_BUILD)/overlay-lists-test $(HOST_BUILD)/mic-agc-test $(HOST_BUILD)/bt-profile-test $(HOST_BUILD)/resample-test $(HOST_BUILD)/usb-headset-test $(HOST_BUILD)/call-mix-test $(HOST_BUILD)/uac-desc-test \
-		$(HOST_BUILD)/ds5-usb-test $(HOST_BUILD)/web-test $(HOST_BUILD)/gateway-test $(HOST_BUILD)/net-timeout-test $(HOST_BUILD)/core-exit-test $(HOST_BUILD)/fatal-teardown-test $(HOST_BUILD)/vdec-probe-test $(HOST_BUILD)/core-data-test $(HOST_BUILD)/update-test $(HOST_DAVE_TEST) $(HOST_VDEC_TEST) \
+		$(HOST_BUILD)/ds5-usb-test $(HOST_BUILD)/web-test $(HOST_BUILD)/gateway-test $(HOST_BUILD)/net-timeout-test $(HOST_BUILD)/core-exit-test $(HOST_BUILD)/fatal-teardown-test $(HOST_BUILD)/vdec-probe-test $(HOST_BUILD)/vdec-hw-test $(HOST_BUILD)/core-data-test $(HOST_BUILD)/update-test $(HOST_DAVE_TEST) $(HOST_VDEC_TEST) \
 		$(HOST_BUILD)/golive-opus-test $(HOST_BUILD)/voice-note-test $(HOST_BUILD)/game-audio-test $(HOST_BUILD)/game-audio-tsan-test $(HOST_BUILD)/capture-test $(HOST_BUILD)/capture-io-test capture-test controller-audio-test
 	./$(HOST_BUILD)/png-decode-test
 	./$(HOST_BUILD)/sdp-server-test
@@ -260,6 +260,7 @@ test: $(HOST_BUILD)/png-decode-test $(HOST_BUILD)/sdp-server-test $(HOST_BUILD)/
 	./$(HOST_BUILD)/core-exit-test
 	./$(HOST_BUILD)/fatal-teardown-test
 	./$(HOST_BUILD)/vdec-probe-test
+	./$(HOST_BUILD)/vdec-hw-test
 	./$(HOST_BUILD)/core-data-test
 	./$(HOST_BUILD)/update-test
 	./$(HOST_BUILD)/browser-storage-test
@@ -275,6 +276,7 @@ test: $(HOST_BUILD)/png-decode-test $(HOST_BUILD)/sdp-server-test $(HOST_BUILD)/
 	./$(HOST_BUILD)/call-audio-test
 	./$(HOST_BUILD)/call-people-test
 	./$(HOST_BUILD)/video-frame-test
+	./$(HOST_BUILD)/video-au-test tests/data/video-320x180-cbp.h264 tests/data/capture-720p30.h264
 	./$(HOST_BUILD)/video-viewer-test
 	./$(HOST_BUILD)/video-policy-test
 	./$(HOST_BUILD)/video-focus-test
@@ -503,6 +505,10 @@ $(HOST_BUILD)/call-people-test: tests/call_people.cpp app/src/screens/voice.cpp 
 
 # Phase 2b: decoded video to the app (src/video_frame.h: the reply format, the downscale, the
 # conversion, end to end) and the call view's viewer (discord/video_viewer.hpp, Watch stream).
+# deliverables-33: the access-unit forwarder for the app's hardware decoder (src/video_au.h, src/video_au_queue.h)
+$(HOST_BUILD)/video-au-test: tests/video_au.c src/video_au.h src/video_au_queue.h
+	@mkdir -p $(@D)
+	$(HOST_CC) $(HOST_SAN_FLAGS) -std=gnu11 -O1 -g -Wall -Wextra -Werror $(HOST_LEGACY_ASAN) -pthread -Isrc -o $@ tests/video_au.c $(HOST_LDFLAGS)
 $(HOST_BUILD)/video-frame-test: tests/video_frame.c src/video_frame.h
 	@mkdir -p $(@D)
 	$(HOST_CC) $(HOST_SAN_FLAGS) -std=gnu11 -O1 -g -Wall -Wextra -Werror $(HOST_LEGACY_ASAN) -Isrc -o $@ tests/video_frame.c $(HOST_LDFLAGS)
@@ -592,6 +598,10 @@ $(HOST_BUILD)/fatal-teardown-test: tests/fatal_teardown.cpp app/src/core/fatal_t
 	$(CXX) $(HOST_CXXFLAGS) -std=c++20 -g -O1 -Wall -Wextra -Werror -pthread -Iapp/src -o $@ $< $(HOST_LDFLAGS)
 # deliverables-29/30/31: the videodec2 probe, stages 1 to 3, with a stubbed platform and the real fault/hang guard
 $(HOST_BUILD)/vdec-probe-test: tests/vdec_probe.cpp app/src/discord/vdec_probe.hpp app/src/discord/vdec_probe2.hpp app/src/discord/vdec_probe3.hpp app/src/discord/vdec_probe4.hpp app/src/discord/vdec_probe_au.hpp app/src/discord/vdec_probe_seq.hpp app/src/discord/vdec_guard.hpp
+	@mkdir -p $(@D)
+	$(CXX) $(HOST_CXXFLAGS) -std=c++20 -g -O1 -Wall -Wextra -Werror -pthread -Iapp/src -o $@ $< $(HOST_LDFLAGS)
+# deliverables-33: the app's hardware decode path (feeder, decoder over a stubbed library, framed records end to end)
+$(HOST_BUILD)/vdec-hw-test: tests/vdec_hw.cpp app/src/discord/vdec_hw.hpp src/video_au.h app/src/discord/vdec_probe.hpp app/src/discord/vdec_probe2.hpp app/src/discord/vdec_probe3.hpp app/src/discord/vdec_guard.hpp
 	@mkdir -p $(@D)
 	$(CXX) $(HOST_CXXFLAGS) -std=c++20 -g -O1 -Wall -Wextra -Werror -pthread -Iapp/src -o $@ $< $(HOST_LDFLAGS)
 $(HOST_BUILD)/net-timeout-test: $(HOST_BUILD)/tests/net_timeout.o \

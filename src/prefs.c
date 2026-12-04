@@ -77,6 +77,15 @@ static pref prefs[] = {
     // app), 1 Thumbnails only (default), 2 Full. video_receive and video_decode above are read
     // DERIVED from it (effective_value); video_decode's stored 1..4 only picks the thread count.
     {"video_mode", 0, 2, VMODE_DEFAULT, VMODE_DEFAULT},
+    // Hardware decode in the app (src/video_au.h, deliverables-33/ARCHITECTURE.md). 0 off (default:
+    // nothing changes, the core decodes in software as before). 1: the core ALSO forwards the decrypted
+    // units of the one user the app subscribes to (GET /api/video_au) and the app decodes them on the
+    // hardware decoder; the core's software decode is untouched. 2: as 1, and the core skips its own
+    // software decode of that user while the app subscribes.
+    {"video_hwdec", 0, 2, 0, 0},
+    // Debug only, with video_hwdec on: the core serves a synthetic stream as user "1" (VFWD_SYNTH_USER)
+    // from /data/dcord/hwdec-synth.h264, looped at 30 fps, so the path can be measured without a call.
+    {"video_hwdec_synth", 0, 1, 0, 0},
 };
 #define COUNT ((int)(sizeof prefs / sizeof *prefs))
 

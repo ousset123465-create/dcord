@@ -495,8 +495,31 @@ static void camera_full_screen()
               "without a picture, screen shares unchanged passed");
 }
 
+// deliverables-33: frames from the app's hardware decoder arrive without a request (push_frame).
+static void hw_push()
+{
+    discord::VideoViewer v;
+    using S = discord::VideoViewer::State;
+    assert(!v.push_frame(1, 0) && v.state() == S::idle); // nobody watched: dropped
+    v.watch("42", 0);
+    assert(v.state() == S::waiting && v.push_frame(1, 10) && v.state() == S::playing && v.seq() == 1);
+    assert(!v.push_frame(1, 20) && v.stale() == 1);      // not newer
+    assert(v.push_frame(5, 30) && v.frames() == 2 && !v.in_flight());
+    v.tick(100);
+    assert(v.state() == S::playing);
+    const std::int64_t later = 30 + discord::VideoViewer::kEndedMs + 1;
+    v.watch("42", later); // the screen keeps it alive; no frame for kEndedMs: ended
+    v.tick(later);
+    assert(v.state() == S::ended);
+    assert(v.push_frame(6, later + 1) && v.state() == S::playing); // a frame plays again
+    v.watch("43", later + 2);                            // another user: a new watch, seq from 0
+    assert(v.state() == S::waiting && v.push_frame(1, later + 3));
+    std::puts("video viewer: push_frame (hardware decoder) plays, drops stale and idle frames, a new watch starts over passed");
+}
+
 int main()
 {
+    hw_push();
     state_machine();
     watch_action();
     camera_full_screen();

@@ -14,6 +14,7 @@
 #include <cstdint>
 #include <deque>
 #include <map>
+#include <memory>
 #include <mutex>
 #include <string>
 #include <vector>
@@ -28,6 +29,11 @@
 #include "discord/video_viewer.hpp"
 #include "discord/call_grid.hpp"
 #include "../../../src/video_policy.h"
+
+namespace hui::vdec
+{
+class HwBackend; // discord/vdec_hw.hpp: the app's hardware decoder (prefs video_hwdec)
+}
 
 namespace discord
 {
@@ -82,6 +88,9 @@ class Client
         unsigned src_width = 0, src_height = 0;
         std::uint64_t seq = 0;
         std::vector<std::uint8_t> rgba;
+        bool hw = false;                // decoded by the app's hardware decoder (prefs video_hwdec)
+        std::uint64_t core_at_us = 0;   // hw: the core's CLOCK_MONOTONIC when it forwarded the unit
+        std::uint64_t ready_us = 0;     // hw: when the RGBA was ready here (same clock)
     };
     // Request::video_watch lands here (submit): the call view asks every frame while it shows
     // user_id's stream; "" (or no ask for VideoViewer::kKeepAliveMs) stops all fetching.
@@ -94,6 +103,13 @@ class Client
     // as it arrives (repaint per tile). thumb_users: the tiles active now (drop the others).
     std::vector<VideoFrame> take_thumb_frames();
     std::vector<std::string> thumb_users();
+    // prefs video_hwdec (deliverables-33): the console's hardware decoder, set by main.cpp before
+    // start(). Unset (the host): the software path only, whatever the pref says.
+    using HwBackendFactory = std::unique_ptr<hui::vdec::HwBackend> (*)();
+    void set_hw_backend_factory(HwBackendFactory f) { hw_factory_ = f; }
+    // The synthetic stream's newest frame (prefs video_hwdec_synth, debug): no screen shows it,
+    // main.cpp uploads it to a texture of its own to measure that step.
+    bool take_hw_test_frame(VideoFrame &out);
     // The on-disk avatar cache (before start()): avatars and server icons fetched once are kept
     // there as PNGs named by user id + avatar hash, and the people last seen (id, name, avatar
     // URL) beside them, so a relaunch draws faces at once instead of blank placeholders.
@@ -125,6 +141,7 @@ class Client
     void run_images();
     void run_events();
     void run_video();
+    void run_hw(); // prefs video_hwdec: forwarded units -> hardware decoder -> RGBA (started on first use)
     void publish(); // marks the snapshot changed (lock held by caller)
     // Fills names and avatars the tree lacks (people in voice the core has no user object for
     // yet) from the people cache, and records what it has. Client thread.
@@ -140,6 +157,13 @@ class Client
     // The watched camera: one thread, one request in flight (VideoViewer), asleep while idle.
     pthread_t video_thread_{};
     bool video_started_ = false;
+    HwBackendFactory hw_factory_ = nullptr;
+    pthread_t hw_thread_{};
+    bool hw_started_ = false;       // the video thread starts it the first time video_hwdec is on
+    std::string hw_user_;           // guarded by video_mutex_: whose units the hw thread decodes now
+    bool hw_failed_ = false;        // guarded by video_mutex_: the decoder failed: software for this launch
+    VideoFrame hw_test_frame_;      // guarded by video_mutex_
+    bool hw_test_fresh_ = false;    // guarded by video_mutex_
     std::mutex video_mutex_;
     std::condition_variable video_cv_;
     VideoViewer viewer_;       // guarded by video_mutex_

@@ -510,6 +510,8 @@ struct Prefs
     // The one video switch (src/video_policy.h): 0 Off, 1 Thumbnails only (default), 2 Full. The
     // core derives video_receive / video_decode above from it.
     int video_mode = 1;
+    int video_hwdec = 0;       // deliverables-33: 0 off (default), 1/2 the app decodes the watched stream in hardware
+    int video_hwdec_synth = 0; // debug: the core's synthetic stream (user "1") is decoded too
 
     void set(const std::string &key, int value) // a set_pref request, applied here
     {
@@ -593,6 +595,10 @@ struct Prefs
             video_receive = value;
         else if (key == "video_decode")
             video_decode = value;
+        else if (key == "video_hwdec")
+            video_hwdec = value;
+        else if (key == "video_hwdec_synth")
+            video_hwdec_synth = value;
         else if (key == "video_mode") // the core derives the old pair: mirror it until the next poll
         {
             video_mode = value;

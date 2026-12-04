@@ -12,6 +12,7 @@
 
 #include "discord/vdec_probe.hpp"
 #include "discord/vdec_probe4.hpp"
+#include "discord/vdec_hw.hpp"
 #include "platform/ps5/sce_module.hpp"
 #include "platform/ps5/system.hpp"
 
@@ -92,8 +93,11 @@ struct ConsolePlatform final : vdec::Stage3Platform
 {
     std::FILE *log = nullptr;
 
-    ConsolePlatform()
+    // probe_log: the probe's own fsync'd file; the hardware decoder (vdec_hw.hpp) logs to the app log only.
+    explicit ConsolePlatform(bool probe_log = true)
     {
+        if (!probe_log)
+            return;
         for (const char *path : kLogPaths)
             if ((log = std::fopen(path, "a")))
             {
@@ -249,6 +253,11 @@ struct ConsolePlatform final : vdec::Stage3Platform
 
     void emit(const char *line) override
     {
+        if (!log && std::strncmp(line, "hwdec", 5) == 0)
+        {
+            sys::log("[HWDEC] %s", line);
+            return;
+        }
         sys::log("[VDEC] %s", line);
         if (log && std::fprintf(log, "%s\n", line) > 0 && std::fflush(log) == 0)
             fsync(fileno(log)); // on disk before the next step, which may end the app
@@ -290,6 +299,11 @@ void *probe_thread(void *)
 }
 
 } // namespace
+
+std::unique_ptr<vdec::HwBackend> make_hw_backend()
+{
+    return std::make_unique<vdec::HwDecoder>(std::make_unique<ConsolePlatform>(false));
+}
 
 void vdec_probe_start_if_enabled()
 {

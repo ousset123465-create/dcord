@@ -41,6 +41,7 @@
 #include "voice_note.h"
 #include "voice_video.h"
 #include "video_frame.h"
+#include "video_au.h"
 #include "video_watch.h"
 #include "video_policy.h"
 
@@ -550,6 +551,39 @@ static void api_video_frame(int c, const char *query)
     } else
         reply(c, "500 Internal Server Error", "text/plain", "frame", 5);
     free(out);
+}
+
+// ---- GET /api/video_au (src/video_au.h: the records, the codes) ----------------------------
+// The decrypted units of one user for the app's hardware decoder (prefs video_hwdec). A long poll:
+// up to wait ms for the first record newer than after. Local only (the generic check above).
+static void api_video_au(int c, const char *query)
+{
+    char user[24], after[24] = "0", wait[8] = "0", need_key[4] = "0";
+    if (query_get(query, "user", user, sizeof user) != 0 || !is_id(user)) {
+        reply(c, "400 Bad Request", "text/plain", "user", 4);
+        return;
+    }
+    if (prefs_get("video_hwdec") <= 0) {
+        reply(c, "409 Conflict", "text/plain", "hwdec off", 9);
+        return;
+    }
+    query_get(query, "after", after, sizeof after);
+    query_get(query, "wait", wait, sizeof wait);
+    query_get(query, "need_key", need_key, sizeof need_key);
+    const size_t cap = VFWD_HEADER + VFWD_MAX_AU; // the largest unit always fits; usually many do
+    uint8_t *buf = malloc(cap);
+    if (!buf) {
+        reply(c, "500 Internal Server Error", "text/plain", "memory", 6);
+        return;
+    }
+    unsigned records = 0;
+    const size_t n = vau_video_au_read(user, strtoull(after, NULL, 10), atoi(wait), atoi(need_key) > 0, buf, cap,
+                                       &records);
+    if (n)
+        reply(c, "200 OK", "application/octet-stream", buf, n);
+    else
+        reply(c, "204 No Content", "application/octet-stream", "", 0);
+    free(buf);
 }
 
 // Marks a channel read up to a message.
@@ -1423,6 +1457,9 @@ static void handle(int c, int local)
     } else if (get && strcmp(path, "/api/video_frame") == 0) {
         vau_video_focus_beat(1); // a frame asked for is a frame on screen (video_policy.h vfocus)
         api_video_frame(c, query);
+    } else if (get && strcmp(path, "/api/video_au") == 0) {
+        vau_video_focus_beat(1); // as a frame asked for: the app is on screen
+        api_video_au(c, query);
     } else if (post && strcmp(path, "/api/video_focus") == 0) {
         // The app's heartbeat {"focused":bool}: not focused, or silent for 5 s, closes all video.
         // "live":"id,id" (video_live.h): whose cameras are decoded; absent in an older app.

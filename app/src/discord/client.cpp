@@ -8,6 +8,7 @@
 #include "discord/order.hpp"
 #include "third_party/stb/stb_image.h"
 #include "../../../src/video_frame.h"
+#include "discord/vdec_hw.hpp"
 #include "../../../src/audio_route.h"
 
 #include <arpa/inet.h>
@@ -1140,6 +1141,8 @@ Client::~Client()
     }
     if (video_started_)
         pthread_join(video_thread_, nullptr);
+    if (hw_started_) // started by the video thread only: joined after it
+        pthread_join(hw_thread_, nullptr);
     if (started_)
         pthread_join(thread_, nullptr);
     for (int i = 0; i < images_started_; ++i)
@@ -1579,11 +1582,31 @@ void Client::run_video()
     {
         std::vector<std::string> cams;
         int mode = VMODE_DEFAULT;
+        int hwdec = 0;
         {
             std::lock_guard<std::mutex> lock(mutex_);
             mode = snapshot_.prefs.video_mode;
+            hwdec = snapshot_.prefs.video_hwdec;
             if (snapshot_.voice.state == VoiceState::connected)
                 cams.assign(snapshot_.voice.cameras.begin(), snapshot_.voice.cameras.end());
+        }
+        // prefs video_hwdec (deliverables-33): the hardware decode thread, the first time it is on.
+        // Off (the default), nothing of it exists and everything below runs exactly as before.
+        if (hwdec > 0 && hw_factory_ && !hw_started_)
+        {
+            pthread_attr_t attr;
+            pthread_attr_init(&attr);
+            pthread_attr_setstacksize(&attr, 1u << 20); // the library calls run on this stack (the probe's size)
+            hw_started_ = pthread_create(
+                              &hw_thread_, &attr,
+                              [](void *self) -> void * {
+                                  static_cast<Client *>(self)->run_hw();
+                                  return nullptr;
+                              },
+                              this) == 0;
+            pthread_attr_destroy(&attr);
+            hui::sys::log("[HWDEC] video_hwdec=%d: hardware decode thread %s", hwdec,
+                          hw_started_ ? "started" : "could not start");
         }
         // App focus (src/video_policy.h vfocus): main.cpp's sceSystemServiceGetStatus check
         // (g_front, every 30 frames) is the signal; nothing new is polled. Off screen: the viewer
@@ -1666,7 +1689,9 @@ void Client::run_video()
             }
             std::int64_t thumb_wait = -1;
             const int slot = vthumbs_next(&thumbs_, now, &thumb_wait);
-            if (viewer_.state() != VideoViewer::State::idle && viewer_.due(now))
+            // The hardware decoder feeds the viewer itself (run_hw): no GET /api/video_frame for it.
+            const bool hw_owns = !hw_user_.empty() && hw_user_ == viewer_.user();
+            if (!hw_owns && viewer_.state() != VideoViewer::State::idle && viewer_.due(now))
             {
                 ticket = viewer_.begin(now);
                 user = viewer_.user();
@@ -1684,7 +1709,7 @@ void Client::run_video()
             else
             {
                 std::int64_t wait = 500; // no tile, nobody watched: look at the call again soon
-                if (viewer_.state() != VideoViewer::State::idle)
+                if (!hw_owns && viewer_.state() != VideoViewer::State::idle)
                     wait = std::clamp<std::int64_t>(viewer_.next_at() - now, 1, 100);
                 if (thumb_wait >= 0)
                     wait = std::min<std::int64_t>(wait, std::max<std::int64_t>(thumb_wait, 1));
@@ -1788,6 +1813,252 @@ void Client::run_video()
             video_fresh_ = true;
         }
     }
+}
+
+// ---- prefs video_hwdec: the hardware decoder (discord/vdec_hw.hpp, src/video_au.h) ----
+
+bool Client::take_hw_test_frame(VideoFrame &out)
+{
+    std::lock_guard<std::mutex> lock(video_mutex_);
+    if (!hw_test_fresh_)
+        return false;
+    std::swap(out, hw_test_frame_);
+    hw_test_fresh_ = false;
+    return true;
+}
+
+namespace
+{
+std::uint64_t pct(std::vector<std::uint64_t> v, unsigned p) // the p-th percentile (0 min, 50 median, 100 max)
+{
+    if (v.empty())
+        return 0;
+    std::sort(v.begin(), v.end());
+    return v[std::min<std::size_t>(v.size() - 1, v.size() * p / 100)];
+}
+} // namespace
+
+// One subscriber at a time: the user the viewer watches, else (prefs video_hwdec_synth) the core's
+// synthetic stream. A long poll (GET /api/video_au, at most 100 ms) brings the units forwarded since
+// the last one; each goes through the feeder into the decoder, and each picture is converted to RGBA
+// (the CPU conversion of today's path, vframe_nv12_to_rgba: moving it to the GPU is a later step) and
+// handed to the viewer as its frame. A decoder that fails (open refused, a fault, a size it cannot
+// take) ends hardware decode for this launch: the viewer goes back to GET /api/video_frame.
+void Client::run_hw()
+{
+    using namespace hui::vdec;
+    std::unique_ptr<HwBackend> backend = hw_factory_();
+    if (!backend)
+        return;
+    HwFeeder feeder(*backend);
+    std::vector<std::uint8_t> au(VFWD_MAX_AU);
+    vfwd_reader reader;
+    vfwd_reader_init(&reader, au.data(), au.size());
+    std::vector<std::uint8_t> rgba;
+    std::string user;              // subscribed now
+    std::uint64_t after = 0;
+    std::uint64_t pic_seq = 0;     // the viewer's seq for hardware frames (never goes back)
+    std::int64_t idle_since = steady_ms(), last_key_ask = 0;
+    // the 2 s statistics window
+    std::int64_t window_ms = steady_ms();
+    unsigned polls = 0, empty_polls = 0, batches = 0, records = 0, pictures = 0, refused = 0;
+    std::uint64_t bytes = 0;
+    std::vector<std::uint64_t> convert_us, latency_us, decode_us;
+    hui::sys::log("[HWDEC] thread up");
+    auto log_window = [&](bool force) {
+        const std::int64_t now = steady_ms();
+        if (!force && now - window_ms < 2000)
+            return;
+        const double secs = static_cast<double>(std::max<std::int64_t>(now - window_ms, 1)) / 1000.0;
+        for (unsigned us : feeder.stats().decode_us)
+            decode_us.push_back(us);
+        feeder.stats().decode_us.clear();
+        if (polls || pictures)
+        {
+            const vfwd_follow &f = feeder.follow();
+            hui::sys::log("[HWDEC] stats user=%s secs=%.1f pictures=%u fps=%.1f records=%u batches=%u polls=%u "
+                          "empty=%u bytes=%llu decode_us min=%llu med=%llu p95=%llu max=%llu convert_us med=%llu "
+                          "max=%llu latency_ms(core forward->rgba) min=%.1f med=%.1f p95=%.1f max=%.1f "
+                          "totals decodes=%u pictures=%u flush_pics=%u errors=%u dropped=%u gaps=%u restarts=%u "
+                          "opens=%u reopens=%u mem direct=%llu flexible=%llu",
+                          user.empty() ? "-" : user.c_str(), secs, pictures, pictures / secs, records, batches, polls,
+                          empty_polls, static_cast<unsigned long long>(bytes),
+                          static_cast<unsigned long long>(pct(decode_us, 0)),
+                          static_cast<unsigned long long>(pct(decode_us, 50)),
+                          static_cast<unsigned long long>(pct(decode_us, 95)),
+                          static_cast<unsigned long long>(pct(decode_us, 100)),
+                          static_cast<unsigned long long>(pct(convert_us, 50)),
+                          static_cast<unsigned long long>(pct(convert_us, 100)),
+                          static_cast<double>(pct(latency_us, 0)) / 1000.0,
+                          static_cast<double>(pct(latency_us, 50)) / 1000.0,
+                          static_cast<double>(pct(latency_us, 95)) / 1000.0,
+                          static_cast<double>(pct(latency_us, 100)) / 1000.0, feeder.stats().decodes,
+                          feeder.stats().pictures, feeder.stats().from_flush, feeder.stats().decode_errors, f.dropped,
+                          f.gaps, f.restarts, feeder.stats().opens, feeder.stats().reopens,
+                          static_cast<unsigned long long>(backend->direct_bytes()),
+                          static_cast<unsigned long long>(backend->flexible_bytes()));
+        }
+        window_ms = now;
+        polls = empty_polls = batches = records = pictures = 0;
+        bytes = 0;
+        convert_us.clear();
+        latency_us.clear();
+        decode_us.clear();
+    };
+    auto sink = [&](const HwPicture &pic, const HwFrameMeta &m) {
+        const unsigned w = m.width && m.width <= pic.width ? m.width : pic.width;
+        const unsigned h = m.height && m.height <= pic.height ? m.height : pic.height;
+        const std::uint64_t t0 = hw_now_us();
+        rgba.resize(static_cast<std::size_t>(w) * h * 4);
+        vframe_nv12_to_rgba(pic.y, pic.pitch, pic.uv, pic.pitch, w, h, rgba.data());
+        const std::uint64_t t1 = hw_now_us();
+        convert_us.push_back(t1 - t0);
+        if (m.at_us && t1 > m.at_us)
+            latency_us.push_back(t1 - m.at_us);
+        ++pictures;
+        VideoFrame f;
+        f.user_id = user;
+        f.width = static_cast<int>(w);
+        f.height = static_cast<int>(h);
+        f.src_width = w;
+        f.src_height = h;
+        f.seq = ++pic_seq;
+        f.hw = true;
+        f.core_at_us = m.at_us;
+        f.ready_us = t1;
+        std::lock_guard<std::mutex> lock(video_mutex_);
+        if (viewer_.user() == user && viewer_.push_frame(f.seq, steady_ms()))
+        {
+            if (video_fresh_ && video_frame_.user_id == user)
+                ++shown_[user].stale;
+            std::swap(f.rgba, rgba);
+            video_frame_ = std::move(f);
+            video_fresh_ = true;
+        }
+        else if (user == VFWD_SYNTH_USER)
+        {
+            std::swap(f.rgba, rgba);
+            hw_test_frame_ = std::move(f);
+            hw_test_fresh_ = true;
+        }
+    };
+    while (!stop_)
+    {
+        int hwdec = 0, synth = 0;
+        {
+            std::lock_guard<std::mutex> lock(mutex_);
+            hwdec = snapshot_.prefs.video_hwdec;
+            synth = snapshot_.prefs.video_hwdec_synth;
+        }
+        std::string target;
+        bool failed = false;
+        {
+            std::lock_guard<std::mutex> lock(video_mutex_);
+            failed = hw_failed_;
+            if (hwdec > 0 && g_front && !failed)
+                target = viewer_.state() != VideoViewer::State::idle ? viewer_.user()
+                                                                      : (synth ? VFWD_SYNTH_USER : "");
+            if (target != user)
+                hw_user_.clear(); // the software path serves the viewer until this one answers
+        }
+        if (target != user)
+        {
+            log_window(true);
+            feeder.drain(nullptr);
+            hui::sys::log("[HWDEC] subscribe %s -> %s", user.empty() ? "-" : user.c_str(),
+                          target.empty() ? "-" : target.c_str());
+            user = target;
+            after = 0;
+        }
+        if (failed)
+            break;
+        if (user.empty())
+        {
+            if (backend->is_open() && steady_ms() - idle_since > 3000)
+            {
+                feeder.close(); // nobody to decode: give the decoder's memory back
+                hui::sys::log("[HWDEC] idle: decoder closed, memory returned");
+            }
+            usleep(100000);
+            continue;
+        }
+        idle_since = steady_ms();
+        std::string path = "/api/video_au?user=" + user + "&after=" + std::to_string(after) + "&wait=100";
+        if (feeder.take_want_key() && steady_ms() - last_key_ask > 500)
+        {
+            path += "&need_key=1";
+            last_key_ask = steady_ms();
+        }
+        const Reply reply = http(port_, "GET", path, {}, VFWD_HEADER + VFWD_MAX_AU + 4096, 2000);
+        ++polls;
+        if (reply.status == 204 || reply.status == 200)
+        {
+            std::lock_guard<std::mutex> lock(video_mutex_);
+            hw_user_ = user; // answering: this thread feeds the viewer for user from now on
+        }
+        if (reply.status == 204)
+        {
+            ++empty_polls;
+            log_window(false);
+            continue;
+        }
+        if (reply.status != 200)
+        {
+            if (refused++ < 5)
+                hui::sys::log("[HWDEC] GET /api/video_au: status %d (%zu bytes)", reply.status, reply.body.size());
+            {
+                std::lock_guard<std::mutex> lock(video_mutex_);
+                hw_user_.clear();
+            }
+            usleep(reply.status == 409 ? 500000 : 200000);
+            continue;
+        }
+        ++batches;
+        bytes += reply.body.size();
+        vfwd_reader_reset(&reader);
+        const auto *p = reinterpret_cast<const std::uint8_t *>(reply.body.data());
+        std::size_t left = reply.body.size();
+        while (left && !feeder.failed())
+        {
+            std::size_t used = 0;
+            vfwd_hdr h{};
+            const int rc = vfwd_reader_feed(&reader, p, left, &used, &h);
+            if (rc < 0)
+            {
+                hui::sys::log("[HWDEC] batch refused: record error %d after seq %llu", rc,
+                              static_cast<unsigned long long>(after));
+                break;
+            }
+            p += used;
+            left -= used;
+            if (rc == 1)
+            {
+                ++records;
+                after = h.seq;
+                feeder.feed(h, au.data(), sink);
+            }
+        }
+        if (feeder.failed())
+        {
+            log_window(true);
+            hui::sys::log("[HWDEC] hardware decode failed (%s): the viewer goes back to the core's software path for "
+                          "this launch",
+                          feeder.fail_reason());
+            std::lock_guard<std::mutex> lock(video_mutex_);
+            hw_failed_ = true;
+            hw_user_.clear();
+            video_cv_.notify_all();
+            break;
+        }
+        log_window(false);
+    }
+    log_window(true);
+    if (!feeder.failed())
+    {
+        feeder.drain(nullptr);
+        feeder.close();
+    }
+    hui::sys::log("[HWDEC] thread ends");
 }
 
 void Client::run_images()
@@ -2282,6 +2553,8 @@ void Client::poll_voice()
             prefs.video_receive = clamp_num(num(p, "video_receive", 0.0), 0, 0, 1);
             prefs.video_decode = clamp_num(num(p, "video_decode", 0.0), 0, 0, 4);
             prefs.video_mode = clamp_num(num(p, "video_mode", 1.0), 1, 0, 2);
+            prefs.video_hwdec = clamp_num(num(p, "video_hwdec", 0.0), 0, 0, 2);
+            prefs.video_hwdec_synth = clamp_num(num(p, "video_hwdec_synth", 0.0), 0, 0, 1);
             prefs.overlay_glance = clamp_num(num(p, "overlay_glance", 1.0), 1, 0, 2);
             prefs.overlay_pill_corner = clamp_num(num(p, "overlay_pill_corner", 1.0), 1, 0, 3);
             prefs.overlay_card_corner = clamp_num(num(p, "overlay_card_corner", 1.0), 1, 0, 3);

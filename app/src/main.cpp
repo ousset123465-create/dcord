@@ -451,6 +451,42 @@ int main()
                 renderer.batch().destroy_texture(t), t = 0;
         video_tex = VideoTextures{};
     };
+    // prefs video_hwdec: frames the hardware decoder made, measured where they reach a texture (the
+    // upload call, and the latency from the core's forward of the unit). hw_test_tex holds the
+    // synthetic stream's frames (video_hwdec_synth): uploaded, never drawn.
+    struct HwUploads
+    {
+        std::int64_t window_us = 0;
+        unsigned frames = 0, synthetic = 0;
+        std::vector<std::uint64_t> upload_us, latency_us;
+    } hw_up;
+    std::uint32_t hw_test_tex = 0;
+    int hw_test_w = 0, hw_test_h = 0;
+    discord::Client::VideoFrame hw_test_frame;
+    const auto hw_uploaded = [&](const discord::Client::VideoFrame &f, std::int64_t t0, std::int64_t t1, bool synthetic) {
+        hw_up.frames++;
+        hw_up.synthetic += synthetic ? 1u : 0u;
+        hw_up.upload_us.push_back(static_cast<std::uint64_t>(t1 - t0));
+        if (f.core_at_us && static_cast<std::uint64_t>(t1) > f.core_at_us)
+            hw_up.latency_us.push_back(static_cast<std::uint64_t>(t1) - f.core_at_us);
+        if (!hw_up.window_us)
+            hw_up.window_us = t1;
+        if (t1 - hw_up.window_us < 2000000)
+            return;
+        auto at = [](std::vector<std::uint64_t> v, unsigned p) -> double {
+            if (v.empty())
+                return 0.0;
+            std::sort(v.begin(), v.end());
+            return static_cast<double>(v[std::min<std::size_t>(v.size() - 1, v.size() * p / 100)]);
+        };
+        const double secs = static_cast<double>(t1 - hw_up.window_us) / 1e6;
+        sys::log("[HWDEC] texture frames=%u (synthetic %u) fps=%.1f %dx%d upload_us med=%.0f max=%.0f "
+                 "latency_ms(core forward->texture) min=%.1f med=%.1f p95=%.1f max=%.1f",
+                 hw_up.frames, hw_up.synthetic, hw_up.frames / secs, f.width, f.height, at(hw_up.upload_us, 50),
+                 at(hw_up.upload_us, 100), at(hw_up.latency_us, 0) / 1000.0, at(hw_up.latency_us, 50) / 1000.0,
+                 at(hw_up.latency_us, 95) / 1000.0, at(hw_up.latency_us, 100) / 1000.0);
+        hw_up = HwUploads{};
+    };
     // Live camera tiles (src/video_policy.h): two textures per tile like the viewer (an upload
     // never rewrites the one a frame in flight may read), freed when the tile goes.
     std::map<std::string, VideoTextures> thumb_tex;
@@ -533,6 +569,8 @@ int main()
     const std::string avatar_dir = std::string(kDataRoot) + "/avatars";
     if (save::ensure_directory(avatar_dir))
         client.set_cache_dir(avatar_dir);
+    // prefs video_hwdec (default 0, deliverables-33): the hardware decoder the client may use.
+    client.set_hw_backend_factory(&ps5::make_hw_backend);
     client.start();
     // Debug pref vdec_probe (default 0): the videodec2 stage-1 probe, once, on a thread of its own.
     ps5::vdec_probe_start_if_enabled();
@@ -734,6 +772,7 @@ int main()
             else if (client.take_video_frame(video_frame) && video_frame.width > 0 &&
                      video_frame.rgba.size() >= static_cast<std::size_t>(video_frame.width) * video_frame.height * 4)
             {
+                const std::int64_t up0 = video_frame.hw ? sys::monotonic_us() : 0;
                 if (video_frame.width != video_tex.w || video_frame.height != video_tex.h || !video_tex.tex[0])
                 {
                     drop_video();
@@ -751,6 +790,8 @@ int main()
                 video_tex.seq = video_frame.seq;
                 video_tex.src_w = video_frame.src_width;
                 video_tex.src_h = video_frame.src_height;
+                if (video_frame.hw)
+                    hw_uploaded(video_frame, up0, sys::monotonic_us(), false);
             }
             snapshot.video.user_id = watched;
             snapshot.video.state = static_cast<int>(vs);
@@ -760,6 +801,25 @@ int main()
             snapshot.video.seq = video_tex.seq;
             snapshot.video.src_width = video_tex.src_w;
             snapshot.video.src_height = video_tex.src_h;
+        }
+        // prefs video_hwdec_synth (debug): the synthetic stream's newest frame into its own texture.
+        if (client.take_hw_test_frame(hw_test_frame) && hw_test_frame.width > 0 &&
+            hw_test_frame.rgba.size() >= static_cast<std::size_t>(hw_test_frame.width) * hw_test_frame.height * 4)
+        {
+            const std::int64_t up0 = sys::monotonic_us();
+            if (!hw_test_tex || hw_test_frame.width != hw_test_w || hw_test_frame.height != hw_test_h)
+            {
+                if (hw_test_tex)
+                    renderer.batch().destroy_texture(hw_test_tex);
+                hw_test_tex = renderer.batch().create_texture(hw_test_frame.width, hw_test_frame.height,
+                                                              hw_test_frame.rgba.data());
+                hw_test_w = hw_test_frame.width;
+                hw_test_h = hw_test_frame.height;
+            }
+            else
+                renderer.batch().update_texture(hw_test_tex, hw_test_frame.width, hw_test_frame.height,
+                                                hw_test_frame.rgba.data());
+            hw_uploaded(hw_test_frame, up0, sys::monotonic_us(), true);
         }
         {
             for (discord::Client::VideoFrame &f : client.take_thumb_frames())

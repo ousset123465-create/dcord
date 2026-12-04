@@ -106,6 +106,15 @@ typedef vdec_ring_info vau_video_frame_info;
 int vau_video_latest_frame(const char *user_id, uint64_t after_seq, uint8_t *nv12, size_t cap,
                            vau_video_frame_info *info);
 
+// ---- forwarded units for the app's hardware decoder (prefs video_hwdec, src/video_au.h) ----------
+// GET /api/video_au: subscribes user_id (the one user whose decrypted units the video thread copies
+// from now on), then copies the framed records with seq > after into dst (whole records, at most cap
+// bytes), waiting up to wait_ms for the first. need_key: ask the sender for a keyframe. Returns the
+// bytes, *records the count. The synthetic user VFWD_SYNTH_USER (prefs video_hwdec_synth) is served
+// from a file by a thread of its own. Any thread; never takes the engine's locks.
+size_t vau_video_au_read(const char *user_id, uint64_t after, int wait_ms, int need_key, uint8_t *dst, size_t cap,
+                         unsigned *records);
+
 // ---- video_mode, the quality ladder and the app's views (video_policy.h) -------------------
 // The mode the video path obeys (prefs video_mode, refreshed by the voice thread): Off makes
 // rx() drop video datagrams and the video thread close every decoder at once.

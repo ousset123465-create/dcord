@@ -201,6 +201,105 @@ static void video_frame_api(const char *key)
     puts("web: /api/video_frame key, user check, 409 decode off, 404 no stream, per-user pace passed");
 }
 
+// GET /api/video_au through handle() (src/video_au.h): key, local only, user check, 409 while
+// video_hwdec is 0, 204 when nothing is queued; then the synthetic source (video_hwdec_synth) served
+// from a real stream: records that parse, in sequence, the first a keyframe with RESTART and its size.
+static size_t video_au_get(const char *key, const char *query, int local, char *response, size_t cap)
+{
+    int sv[2];
+    assert(socketpair(AF_UNIX, SOCK_STREAM, 0, sv) == 0);
+    char request[512];
+    int length = snprintf(request, sizeof request,
+                          "GET /api/video_au?%s HTTP/1.0\r\nHost: localhost\r\nX-Discord-Native: 1\r\n"
+                          "X-Core-Key: %s\r\nContent-Length: 0\r\n\r\n",
+                          query, key);
+    assert(write(sv[1], request, (size_t)length) == length);
+    handle(sv[0], local);
+    close(sv[0]);
+    size_t got = 0;
+    for (ssize_t n; got < cap - 1 && (n = read(sv[1], response + got, cap - 1 - got)) > 0;)
+        got += (size_t)n;
+    close(sv[1]);
+    response[got] = 0;
+    return got;
+}
+
+static void video_au_api(const char *key)
+{
+    char directory[] = "/tmp/web-hwdec-prefs-XXXXXX";
+    assert(mkdtemp(directory));
+    prefs_load(directory, 1);
+    static char response[1 << 20];
+    struct { const char *query; const char *key; int local, hwdec; const char *want; } cases[] = {
+        {"user=42&after=0", "wrong", 1, 1, "403 Forbidden"},
+        {"user=42&after=0", NULL, 0, 1, "403 Forbidden"}, // not from this console
+        {"user=4x2&after=0", NULL, 1, 1, "400 Bad Request"},
+        {"user=42&after=0", NULL, 1, 0, "409 Conflict"},
+        {"user=42&after=0&wait=0", NULL, 1, 1, "204 No Content"},
+    };
+    for (size_t i = 0; i < sizeof cases / sizeof *cases; i++) {
+        assert(prefs_set("video_hwdec", cases[i].hwdec) == 0);
+        video_au_get(cases[i].key ? cases[i].key : key, cases[i].query, cases[i].local, response, sizeof response);
+        if (!strstr(response, cases[i].want))
+            printf("video_au case %zu: %.200s\n", i, response);
+        assert(strstr(response, cases[i].want));
+    }
+    // The synthetic stream: the first GET subscribes and starts the source thread.
+    setenv("DCORD_HWDEC_SYNTH", "tests/data/video-320x180-cbp.h264", 1);
+    assert(prefs_set("video_hwdec", 1) == 0 && prefs_set("video_hwdec_synth", 1) == 0);
+    static uint8_t au[VFWD_MAX_AU];
+    vfwd_reader rd;
+    vfwd_reader_init(&rd, au, sizeof au);
+    vfwd_follow fl;
+    vfwd_follow_init(&fl);
+    uint64_t after = 0;
+    unsigned records = 0, keys = 0, decodable = 0, batches = 0;
+    vfwd_hdr first = {0};
+    for (int tries = 0; tries < 60 && records < 20; tries++) {
+        char q[96];
+        snprintf(q, sizeof q, "user=%s&after=%llu&wait=200", VFWD_SYNTH_USER, (unsigned long long)after);
+        const size_t n = video_au_get(key, q, 1, response, sizeof response);
+        const char *body = strstr(response, "\r\n\r\n");
+        assert(n && body);
+        if (!strstr(response, "200 OK")) {
+            assert(strstr(response, "204 No Content"));
+            continue;
+        }
+        batches++;
+        const uint8_t *p = (const uint8_t *)body + 4;
+        size_t left = n - (size_t)(p - (const uint8_t *)response);
+        vfwd_reader_reset(&rd);
+        while (left) {
+            size_t used = 0;
+            vfwd_hdr h = {0};
+            const int rc = vfwd_reader_feed(&rd, p, left, &used, &h);
+            assert(rc >= 0);
+            p += used;
+            left -= used;
+            if (rc != 1)
+                continue;
+            if (!records)
+                first = h;
+            records++;
+            keys += (h.flags & VFWD_FLAG_KEY) != 0;
+            decodable += (vfwd_follow_next(&fl, &h) & VFWD_DO_DECODE) != 0;
+            assert(h.au_len > 0 && h.seq > after && h.at_us > 0);
+            after = h.seq;
+        }
+        assert(vfwd_reader_idle(&rd)); // a batch ends between records
+    }
+    assert(records >= 20 && keys >= 1 && decodable == records && fl.gaps == 0);
+    assert((first.flags & VFWD_FLAG_KEY) && (first.flags & VFWD_FLAG_RESTART) && first.width == 320 && first.height == 180);
+    printf("web: /api/video_au synthetic: %u records in %u batches, %u keyframes, first %u B %ux%u flags 0x%x\n", records,
+           batches, keys, first.au_len, first.width, first.height, first.flags);
+    assert(prefs_set("video_hwdec_synth", 0) == 0 && prefs_set("video_hwdec", 0) == 0);
+    unsetenv("DCORD_HWDEC_SYNTH");
+    char path[256];
+    snprintf(path, sizeof path, "%s/prefs-00000001", directory);
+    assert(unlink(path) == 0 && rmdir(directory) == 0);
+    puts("web: /api/video_au key, local only, user check, 409 hwdec off, 204 empty, synthetic stream records passed");
+}
+
 static void effective_owner_json(void)
 {
     static const char *const owners[] = {"app", "bluetooth", "usb_headset"};
@@ -470,6 +569,7 @@ int main(void)
 
     relay_api(disk);
     video_frame_api(disk);
+    video_au_api(disk);
 
     // /api/state is open: the login QR only goes to the key holder.
     status_state("login");

@@ -1395,6 +1395,7 @@ static peer *identify(uint32_t ssrc, const uint8_t *pkt, size_t n, uint8_t *opus
 // The pure part is compiled into this file, so the core needs no Makefile change.
 #include "video_rtp.c"
 #include "video_dump.c" // the debug dump of decrypted units (video_dump.h), same build note
+#include "video_au_queue.h" // units forwarded to the app's hardware decoder (prefs video_hwdec)
 
 #define VQ_SLOTS 1024        // queued datagrams between rx() and the video thread (~1.5 MB)
 #define VQ_PKT 1500
@@ -1556,6 +1557,8 @@ typedef struct {
     int first_logged;
     int ext_logged;     // its RTP header extensions (and so the orientation's id) were logged
     int orient;         // the orientation applied to its pictures (video_orient.h), -1 not logged yet
+    int hw_seq_known;   // video_hwdec: the RTP sequence number after the last forwarded unit is known
+    uint16_t hw_next_seq;
 } video_stream;
 
 // ---- DAVE decrypt of a reassembled unit (voice_video.h) --------------------------------
@@ -2068,11 +2071,166 @@ static void video_ddump_finished(void)
         VDUMP_PGM_FRAMES, d->pgm_stem, werr);
 }
 
+// ---- forwarding to the app's hardware decoder (prefs video_hwdec, src/video_au.h) ---------------
+// The units are taken here, after DAVE opened them and before the software decoder: the same
+// plain Annex-B the core decodes. With video_hwdec 0 nothing below runs (one pref read per unit).
+static vfwd_queue hwq;
+static pthread_once_t hwq_once = PTHREAD_ONCE_INIT;
+static void hwq_init(void)
+{
+    vfwd_q_init(&hwq, (uint32_t)(vfwd_mono_us() >> 10)); // a restarted core is a new generation
+}
+
+// Video thread. Copies the unit when the app subscribes to who; asks for a keyframe when it asked.
+static void video_hw_forward(video_stream *s, const char *who, const vrtp_frame *f, const uint8_t *au, size_t n)
+{
+    pthread_once(&hwq_once, hwq_init);
+    const int64_t now = now_ms();
+    if (!who[0] || !vfwd_q_wanted(&hwq, who, now))
+        return;
+    // A unit lost before this one (reassembly gave up on it, or DAVE refused it): the app's decoder
+    // must not take a P unit whose reference it never got. The RTP numbers of consecutive units touch.
+    if (s->hw_seq_known && f->first_seq != s->hw_next_seq)
+        vfwd_q_mark_gap(&hwq);
+    s->hw_seq_known = 1;
+    s->hw_next_seq = (uint16_t)(f->last_seq + 1);
+    vdec_sps sps;
+    unsigned w = 0, h = 0;
+    if (f->keyframe && vdec_sps_parse(au, n, &sps) == 0)
+        w = sps.width, h = sps.height;
+    const int r = vfwd_q_push(&hwq, who, s->rx.ssrc, au, n, f->ts, f->keyframe, w, h, now, vfwd_mono_us());
+    if (vfwd_q_take_want_key(&hwq))
+        s->rx.want_pli = 1; // the app's decoder waits for a keyframe (vrtp rate-limits the PLI)
+    static unsigned logged;
+    if (r == 1 && f->keyframe && logged < 8) {
+        logged++;
+        LOG("video hwdec: forwarding ssrc %u user %s to the app, keyframe %zu B %ux%u (queued %u, evicted %u)",
+            s->rx.ssrc, who, n, w, h, hwq.count, hwq.evicted);
+    }
+}
+
+// mode 2: the app decodes who in hardware, the core does not decode it too.
+static int video_hw_exclusive(const char *who)
+{
+    if (prefs_get("video_hwdec") < 2 || !who[0])
+        return 0;
+    pthread_once(&hwq_once, hwq_init);
+    return vfwd_q_wanted(&hwq, who, now_ms());
+}
+
+// The synthetic source (prefs video_hwdec_synth): a file looped at 30 fps as VFWD_SYNTH_USER, through
+// the same queue, so the app's side can be measured on the console without a call.
+static const char *hw_synth_path(void)
+{
+    const char *env = getenv("DCORD_HWDEC_SYNTH");
+    if (env && *env)
+        return env;
+#ifdef __PROSPERO__
+    return "/data/dcord/hwdec-synth.h264";
+#else
+    return "hwdec-synth.h264";
+#endif
+}
+
+static void *hw_synth_thread(void *arg)
+{
+    (void)arg;
+    const char *path = hw_synth_path();
+    FILE *fp = fopen(path, "rb");
+    uint8_t *data = NULL;
+    size_t n = 0;
+    if (fp) {
+        fseek(fp, 0, SEEK_END);
+        const long size = ftell(fp);
+        fseek(fp, 0, SEEK_SET);
+        if (size > 0 && size <= (64L << 20) && (data = malloc((size_t)size)))
+            n = fread(data, 1, (size_t)size, fp);
+        fclose(fp);
+    }
+    size_t offs[4096], lens[4096];
+    unsigned units = 0, keys = 0;
+    for (size_t off = 0; data && off < n && units < 4096;) {
+        const size_t len = vfwd_split_next(data + off, n - off);
+        if (!len)
+            break;
+        offs[units] = off, lens[units] = len;
+        keys += (vdec_nal_types(data + off, len) >> 5) & 1u;
+        units++;
+        off += len;
+    }
+    if (!units || !keys) {
+        LOG("video hwdec synth: %s: %s (%zu bytes, %u units, %u keyframes): no synthetic stream", path,
+            data ? "no usable units" : "cannot read", n, units, keys);
+        free(data);
+        return NULL;
+    }
+    LOG("video hwdec synth: %s %zu bytes, %u units, %u keyframes, 30 fps as user %s", path, n, units, keys,
+        VFWD_SYNTH_USER);
+    uint32_t source = 0x5e000001u, loops = 0;
+    for (;;) {
+        if (prefs_get("video_hwdec") <= 0 || prefs_get("video_hwdec_synth") <= 0 ||
+            !vfwd_q_wanted(&hwq, VFWD_SYNTH_USER, now_ms())) {
+            usleep(100000);
+            continue;
+        }
+        uint64_t next = vfwd_mono_us();
+        for (unsigned i = 0; i < units; i++) {
+            const uint64_t t = vfwd_mono_us();
+            if (next > t)
+                usleep((useconds_t)(next - t));
+            next += 33333;
+            const uint8_t *au = data + offs[i];
+            const int key = (vdec_nal_types(au, lens[i]) >> 5) & 1u;
+            vdec_sps sps;
+            unsigned w = 0, h = 0;
+            if (key && vdec_sps_parse(au, lens[i], &sps) == 0)
+                w = sps.width, h = sps.height;
+            if (vfwd_q_push(&hwq, VFWD_SYNTH_USER, source, au, lens[i], i * 3000u, key, w, h, now_ms(),
+                            vfwd_mono_us()) == 0)
+                break; // the subscriber went
+        }
+        source++; // the next loop is a new stream: RESTART, a new generation
+        if (++loops <= 3 || loops % 30 == 0)
+            LOG("video hwdec synth: loop %u done (pushed %u, evicted %u, reads %u, empty reads %u, read %llu B)",
+                loops, hwq.pushed, hwq.evicted, hwq.reads, hwq.empty_reads, (unsigned long long)hwq.bytes_read);
+    }
+    return NULL;
+}
+static pthread_once_t hw_synth_once = PTHREAD_ONCE_INIT;
+static void hw_synth_start(void)
+{
+    pthread_attr_t attr;
+    pthread_attr_init(&attr);
+    pthread_attr_setdetachstate(&attr, PTHREAD_CREATE_DETACHED);
+    pthread_attr_setstacksize(&attr, 256 * 1024);
+    pthread_t th;
+    const int rc = pthread_create(&th, &attr, hw_synth_thread, NULL);
+    pthread_attr_destroy(&attr);
+    LOG("video hwdec synth: thread start rc %d", rc);
+}
+
+size_t vau_video_au_read(const char *user_id, uint64_t after, int wait_ms, int need_key, uint8_t *dst, size_t cap,
+                         unsigned *records)
+{
+    *records = 0;
+    if (!user_id || !user_id[0] || prefs_get("video_hwdec") <= 0)
+        return 0;
+    pthread_once(&hwq_once, hwq_init);
+    if (strcmp(user_id, VFWD_SYNTH_USER) == 0 && prefs_get("video_hwdec_synth") > 0)
+        pthread_once(&hw_synth_once, hw_synth_start);
+    return vfwd_q_read(&hwq, user_id, after, wait_ms, need_key, dst, cap, records);
+}
+
 // One decrypted unit into the stream's decoder; the picture into its ring. Video thread only;
 // costs the decode call and one NV12 copy, never a wait.
 static void video_decode_unit(video_stream *s, const char *who, const vrtp_frame *f, const uint8_t *au, size_t n)
 {
     const int threads = video_decode_threads();
+    if (threads > 0 && video_hw_exclusive(who)) { // video_hwdec 2: the app decodes this one in hardware
+        if (s->dec)
+            video_decoder_release(s, "decoded in hardware by the app (video_hwdec 2)");
+        return;
+    }
     if (threads <= 0) { // off: exactly the Phase 1 path
         if (s->dec)
             video_decoder_release(s, "video_decode off");
@@ -2201,6 +2359,9 @@ static void video_sink(video_stream *s, const char *who, const vrtp_frame *f, co
         if (!d->active)
             video_dump_finished("");
     }
+    // video_hwdec: the same plain unit to the app's hardware decoder, when it subscribes to who.
+    if (prefs_get("video_hwdec") > 0)
+        video_hw_forward(s, who, f, au, n);
     // Phase 2a: the H.264 decoder takes the plain unit (docs/INAPP-VIDEO-PLAYER-DESIGN.md).
     video_decode_unit(s, who, f, au, n);
 }

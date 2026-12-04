@@ -160,6 +160,24 @@ class VideoViewer
         return false;
     }
 
+    // A frame that came without a request (the app's hardware decoder, prefs video_hwdec): as a
+    // ticket's frame answer, but it neither closes a request nor paces the next one. true: show it.
+    bool push_frame(std::uint64_t seq, std::int64_t now)
+    {
+        if (state_ == State::idle)
+            return false;
+        if (seq <= seq_)
+        {
+            ++stale_;
+            return false;
+        }
+        seq_ = seq;
+        state_ = State::playing;
+        last_frame_ = now;
+        ++frames_;
+        return true;
+    }
+
     // The viewer's quality (VWATCH_*, src/video_watch.h); the next request carries it.
     void set_quality(int q) { quality_ = vwatch_choice(q); }
     int quality() const { return quality_; }
