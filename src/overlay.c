@@ -135,34 +135,32 @@ int overlay_line(char *line, int cap, char state, char me, int glance, const cha
     out = line;
     cap = limit;
     int first = 1;
-    for (int pass = 0; pass < 2; pass++) // talking first
-        for (int i = 0; i < count; i++) {
-            const overlay_person *p = people + i;
-            if ((p->flag == 't') != (pass == 0))
-                continue;
-            char one[160];
-            int n = put(one, (int)sizeof one, 0, p->id, 23);
-            n = sep(one, (int)sizeof one, n, '~');
-            n = put(one, (int)sizeof one, n, p->avatar, 63);
-            n = sep(one, (int)sizeof one, n, '~');
-            n = put(one, (int)sizeof one, n, p->name, 32);
-            n = sep(one, (int)sizeof one, n, '~');
-            n = sep(one, (int)sizeof one, n, p->flag);
-            // Media markers after the flag (discord_app.inc decode_person_flags): old panels read
-            // flag[0] only. Nothing is added for audio-only people, so their bytes are unchanged.
-            if (p->live)
-                n = sep(one, (int)sizeof one, n, 'L');
-            if (p->cam)
-                n = sep(one, (int)sizeof one, n, 'C');
-            if (at + !first + n >= cap)
-                goto done; // full: the rest do not fit
-            if (!first)
-                out[at++] = ',';
-            memcpy(out + at, one, (size_t)n + 1);
-            at += n;
-            first = 0;
-        }
-done:
+    // In the order given (the call's voice-state order, stable): who talks is only a flag here. A
+    // "talking first" order moved rows under the panel's cursor while several people spoke (ovl35).
+    for (int i = 0; i < count; i++) {
+        const overlay_person *p = people + i;
+        char one[160];
+        int n = put(one, (int)sizeof one, 0, p->id, 23);
+        n = sep(one, (int)sizeof one, n, '~');
+        n = put(one, (int)sizeof one, n, p->avatar, 63);
+        n = sep(one, (int)sizeof one, n, '~');
+        n = put(one, (int)sizeof one, n, p->name, 32);
+        n = sep(one, (int)sizeof one, n, '~');
+        n = sep(one, (int)sizeof one, n, p->flag);
+        // Media markers after the flag (discord_app.inc decode_person_flags): old panels read
+        // flag[0] only. Nothing is added for audio-only people, so their bytes are unchanged.
+        if (p->live)
+            n = sep(one, (int)sizeof one, n, 'L');
+        if (p->cam)
+            n = sep(one, (int)sizeof one, n, 'C');
+        if (at + !first + n >= cap)
+            break; // full: the rest do not fit
+        if (!first)
+            out[at++] = ',';
+        memcpy(out + at, one, (size_t)n + 1);
+        at += n;
+        first = 0;
+    }
     if (audio_len) {
         out[at++] = '|';
         memcpy(out + at, audio, (size_t)audio_len + 1);

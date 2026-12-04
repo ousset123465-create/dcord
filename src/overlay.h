@@ -25,8 +25,8 @@ typedef struct {
     char flag; // 't' talking, 'm' muted, 'd' deafened, '-'
     int live, cam; // Go Live / camera on: the line adds 'L' / 'C' after flag (only when set)
 } overlay_person;
-// The line (overlay/src/app/discord_app.inc reads it), at most 2047 bytes; talking people
-// first. live: the Go Live time ("" when off); quality: Go Live's ("720p · 30 fps").
+// The line (overlay/src/app/discord_app.inc reads it), at most 2047 bytes; people in the
+// order given (stable: talking is a flag, never an order). live: the Go Live time ("" when off); quality: Go Live's ("720p · 30 fps").
 // Exposed for the selftest.
 // The paired headsets (up to four) and the connected one's address ("" when none). on: 0
 // Bluetooth off, 1 on, 2 on with AirPods connected (Call mode only applies to those).

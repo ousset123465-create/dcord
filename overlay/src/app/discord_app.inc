@@ -49,7 +49,7 @@
 //             17 discord_volume (0..100) appended
 //             extra slots ignored; missing slots keep defaults
 //   headsets  on~connected addr~addr^name;...
-//   people id~avatar~name~flags,... (talking first; flags[0] t talking, m muted, d deafened, -;
+//   people id~avatar~name~flags,... (the call's join order since ovl35, never by who talks; flags[0] t talking, m muted, d deafened, -;
 //          then optional media markers in any order: L Go Live (self_stream), C camera on
 //          (self_video). A one-character flag (older cores) means neither; unknown ones are skipped.
 //          docs/OVERLAY-VIDEO-STATUS.md. The overlay shows status only: watching is the app's.)
@@ -1374,6 +1374,14 @@ int focused_row(){
     return focus-kTiles<n?rows[focus-kTiles]:-1;
 }
 const char* focused_media_user(){const int r=focused_row();return r>=0?st.people[r].id:nullptr;}
+// After a new line: the focus goes back onto the same person wherever their row is now (ovl35). The
+// core keeps the call's order stable, so this only matters when someone joins or leaves above them.
+// Gone, or no longer streaming: back to the first tile, as before.
+void refocus_person(const char* user){
+    int rows[kRows];const int n=media_rows(rows);
+    for(int i=0;i<n;i++)if(!std::strcmp(st.people[rows[i]].id,user)){focus=kTiles+i;return;}
+    if(focus>=kTiles)focus=0;
+}
 bool overlay_video_on(){return st.set[kOverlayVideo]==1;}
 
 // "Watch in app": nothing plays here. A short note in the row, and an overlay.log line.
@@ -1447,15 +1455,18 @@ void render(Builder& b){
     show(b,live_background,live_on&&live_background_ready);
     for(int i=0;i<10;i++){show(b,live_time_probes[i],live_on);show(b,live_count_probes[i],live_on);}
 
-    // C: who is talking; "Always" lists the call (talkers first, as the core sends them),
-    // with the ring and bars only on the talkers. Keep the 56 px rings and 60 px row stride.
+    // C: who is talking; "Always" lists the call with the talkers first, with the ring and bars only
+    // on the talkers. The card takes no input, so its order may follow who talks; the call page's rows
+    // keep the core's stable order (ovl35). Keep the 56 px rings and 60 px row stride.
     const bool always=st.set[3]==2;
     int talking=0;bool talks[kTalkRows]={};
-    for(int i=0;i<st.count&&talking<kTalkRows;i++)
-        if(always||st.people[i].flag=='t'){
+    for(int pass=0;pass<2;pass++)
+        for(int i=0;i<st.count&&talking<kTalkRows;i++){
+            const bool t=st.people[i].flag=='t';
+            if(pass==0?!t:(t||!always))continue;
             set_avatar(b,talk_avatar[talking],st.people[i]);
             b.set_text(talk_name[talking],st.people[i].name);
-            talks[talking]=st.people[i].flag=='t';
+            talks[talking]=t;
             ++talking;}
     const bool card_on=!open&&in_call&&st.glance&&st.set[3]!=0&&talking>0;
     const float ch=kCardPadding+60.0f*talking;
@@ -2081,7 +2092,9 @@ void on_text(const char* line,Builder& b){
     if(same&&!combo_save&&st.state!='x'){alive_at=frame_now;return;}
     const int hold=st.set[5];
     overlay::hook_diag::stage(overlay::hook_diag::text_feed,3); // state parse
+    char focused_user[24]="";{const char* u=focused_media_user();if(u)std::snprintf(focused_user,sizeof focused_user,"%s",u);}
     if(!parse(line,st))return;
+    if(focused_user[0])refocus_person(focused_user); // ovl35: the cursor stays on that person
     overlay::hook_diag::stage(overlay::hook_diag::text_feed,4); // parsed; reconcile UI state
     // Only the actual core echo acknowledges a save, before optimistic values merge.
     if(combo_save==1&&st.set[kOpenCombo]==recorded_combo){combo_save=2;combo_next=0;}

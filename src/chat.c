@@ -171,18 +171,26 @@ static void set_voice(cJSON *state)
     const char *user_id = str(state, "user_id");
     if (!voice || !user_id)
         return;
-    cJSON *list;
+    const char *channel = str(state, "channel_id");
+    // A new state in the same channel (mute, deafen, camera, Go Live) replaces the old one where it
+    // is: the call's order is the order people joined in, and nothing but a join or a leave moves a
+    // row (the app's call grid and the overlay's people follow it; ovl35).
+    cJSON *list, *kept = NULL, *kept_list = NULL;
     cJSON_ArrayForEach(list, voice)
     {
         for (cJSON *st = list->child, *next; st; st = next) // by the links: an index walks the list each time
         {
             next = st->next;
             const char *uid = str(st, "user_id");
-            if (uid && strcmp(uid, user_id) == 0)
+            if (!uid || strcmp(uid, user_id) != 0)
+                continue;
+            if (!kept && channel && list->string && strcmp(list->string, channel) == 0) {
+                kept = st;
+                kept_list = list;
+            } else
                 cJSON_Delete(cJSON_DetachItemViaPointer(list, st));
         }
     }
-    const char *channel = str(state, "channel_id");
     cJSON *member = cJSON_GetObjectItem(state, "member");
     if (member && cJSON_GetObjectItem(member, "user"))
         remember_user(cJSON_GetObjectItem(member, "user"));
@@ -206,7 +214,13 @@ static void set_voice(cJSON *state)
     copy(s, state, "deaf");
     copy(s, state, "self_stream"); // Go Live in this channel: the app's Active Now says "Live"
     copy(s, state, "self_video");  // camera on: the overlay's call view shows CAM
-    cJSON_AddItemToArray(list, s);
+    if (kept && kept_list == list)
+        cJSON_ReplaceItemViaPointer(list, kept, s); // frees the old state
+    else {
+        if (kept)
+            cJSON_Delete(cJSON_DetachItemViaPointer(kept_list, kept)); // never two states of one user
+        cJSON_AddItemToArray(list, s);
+    }
 }
 
 // Lock held. Every user object a list of guild members carries (READY_SUPPLEMENTAL's

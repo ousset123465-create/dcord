@@ -869,9 +869,20 @@ static void test_overlay_line(void)
     overlay_person p[3] = {{"1", "1_ab", "Ana", 'm', 0, 0}, {"2", "", "Ki|m,o~", '-', 0, 0}, {"3", "3_cd", "Mira", 't', 0, 0}};
     overlay_headset bt = {1, 2, "68:A5:93:5E:57:B2", {"68:A5:93:5E:57:B2", "00:1B:66:00:00:02"}, {"Air;Pods^", "Buds"}};
     overlay_line(line, sizeof line, 'c', 'o', 1, "", 0, "Raid Night", "42:10", "720p", "0.5.5", &bt, p, 3, "");
-    // Talking first; the line's separators in a name become spaces.
+    // In the order given, talking or not (ovl35: a stable order); the separators in a name become spaces.
     assert(strcmp(line, "3|c|o|1||0|Raid Night|42:10|720p|0.5.5|1~68:A5:93:5E:57:B2~68:A5:93:5E:57:B2^Air Pods ;"
-                        "00:1B:66:00:00:02^Buds|3~3_cd~Mira~t,1~1_ab~Ana~m,2~~Ki m o ~-") == 0);
+                        "00:1B:66:00:00:02^Buds|1~1_ab~Ana~m,2~~Ki m o ~-,3~3_cd~Mira~t") == 0);
+    // Whoever talks, the order of the people does not change (three talking, then others).
+    {
+        char a[4096], b2[4096];
+        overlay_person q[4] = {{"1", "", "Ana", 't', 0, 0}, {"2", "", "Bo", '-', 0, 0}, {"3", "", "Cy", 't', 0, 0}, {"4", "", "Di", 't', 0, 0}};
+        overlay_headset nb = {0};
+        overlay_line(a, sizeof a, 'c', 'o', 1, "", 0, "R", "", "", "", &nb, q, 4, "");
+        q[0].flag = '-'; q[1].flag = 't'; q[2].flag = 't'; q[3].flag = '-';
+        overlay_line(b2, sizeof b2, 'c', 'o', 1, "", 0, "R", "", "", "", &nb, q, 4, "");
+        assert(strstr(a, "|0~~|1~~Ana~t,2~~Bo~-,3~~Cy~t,4~~Di~t"));
+        assert(strstr(b2, "|0~~|1~~Ana~-,2~~Bo~t,3~~Cy~t,4~~Di~-"));
+    }
     overlay_headset none = {0};
     const char *settings = "0.5.5.1.0.12.1.2.1.4.1.2.3.10.1.65535";
     overlay_line(line, sizeof line, 'c', 'o', 1, "", 0, "Raid", "", "", settings, &none, p, 0, "");

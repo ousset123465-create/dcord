@@ -1190,6 +1190,15 @@ int main(){
         on_pad(kRight,0,0,b);assert(focus==0&&shows("Select")); // past the last person: the Mute tile
         on_pad(kCross,0,0,b);assert(!std::strcmp(sent,"mute"));
         on_pad(kLeft,0,0,b);assert(focus==5); // and back the other way
+        // ovl35: the cursor stays on Kenji whoever talks, and follows him when his row moves.
+        for(int k=0;k<6;k++){
+            on_text(k%2?"3|c|o|1||0|Raid|1:00|720p|0.5.5.1.0.3.1.1.1.0.0.1.1|1~~|11~~Mira~-L,12~~Kenji~tC,13~~Ana~t"
+                       :"3|c|o|1||0|Raid|1:00|720p|0.5.5.1.0.3.1.1.1.0.0.1.1|1~~|11~~Mira~tL,12~~Kenji~-C,13~~Ana~m",b);
+            assert(focus==5&&!std::strcmp(focused_media_user(),"12")&&w(row_focus)->r.y==kRowY+kRowStep*1-6);
+            assert(!std::strcmp(w(row_name[0])->text,"Mira")&&!std::strcmp(w(row_name[1])->text,"Kenji")&&!std::strcmp(w(row_name[2])->text,"Ana"));}
+        on_text("3|c|o|1||0|Raid|1:00|720p|0.5.5.1.0.3.1.1.1.0.0.1.1|1~~|12~~Kenji~tC,13~~Ana~t,11~~Mira~-L",b); // Mira left and came back
+        assert(focus==4&&!std::strcmp(focused_media_user(),"12")&&w(row_focus)->r.y==kRowY-6);
+        on_text(call,b);assert(focus==5&&!std::strcmp(focused_media_user(),"12"));
         // Pref on: a fresh frame shows left of the panel; stale or missing falls back to the badge.
         const char* call_video="3|c|o|1||0|Raid|1:00|720p|0.5.5.1.0.3.1.1.1.0.0.1.1.10.0.0.0.100.1|1~~|11~~Mira~tL,12~~Kenji~-C,13~~Ana~m";
         on_text(call_video,b);assert(overlay_video_on()&&focus==5);

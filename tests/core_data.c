@@ -313,6 +313,31 @@ static void test_chat(void)
     assert(strcmp(people[0].id, "10") == 0 && people[0].volume == 50 && people[0].local_mute == 1);
     assert(people[0].is_friend == 1 && people[0].request_out == 0);
     ua_clear();
+    // ovl35: a stable call order. Two join after ana; then each mutes, unmutes, turns a camera on:
+    // nobody moves. Only a leave takes a row out (the others keep their order) and a join adds one last.
+    dispatch("VOICE_STATE_UPDATE", "{\"user_id\":\"20\",\"guild_id\":\"900\",\"channel_id\":\"52\",\"self_mute\":false}");
+    dispatch("VOICE_STATE_UPDATE", "{\"user_id\":\"21\",\"guild_id\":\"900\",\"channel_id\":\"52\",\"self_mute\":false}");
+    for (int round = 0; round < 6; round++) {
+        const char *who = round % 3 == 0 ? "10" : round % 3 == 1 ? "20" : "21";
+        char ev[200];
+        snprintf(ev, sizeof ev, "{\"user_id\":\"%s\",\"guild_id\":\"900\",\"channel_id\":\"52\",\"self_mute\":%s,\"self_video\":%s}",
+                 who, round & 1 ? "true" : "false", round > 3 ? "true" : "false");
+        dispatch("VOICE_STATE_UPDATE", ev);
+        assert(chat_call_people("52", call, sizeof call, people, 4) == 3);
+        assert(!strcmp(people[0].id, "10") && !strcmp(people[1].id, "20") && !strcmp(people[2].id, "21"));
+    }
+    // The last states were kept, in place: 20 camera on and unmuted (round 4), 21 camera on and muted (round 5).
+    assert(people[1].cam == 1 && people[1].muted == 0 && people[2].cam == 1 && people[2].muted == 1);
+    dispatch("VOICE_STATE_UPDATE", "{\"user_id\":\"20\",\"guild_id\":\"900\",\"channel_id\":null}");
+    assert(chat_call_people("52", call, sizeof call, people, 4) == 2 && !strcmp(people[0].id, "10") && !strcmp(people[1].id, "21"));
+    dispatch("VOICE_STATE_UPDATE", "{\"user_id\":\"20\",\"guild_id\":\"900\",\"channel_id\":\"52\"}");
+    assert(chat_call_people("52", call, sizeof call, people, 4) == 3 && !strcmp(people[2].id, "20"));
+    // Moving to another channel takes the old state out (never two states of one user).
+    dispatch("VOICE_STATE_UPDATE", "{\"user_id\":\"20\",\"guild_id\":\"900\",\"channel_id\":\"51\"}");
+    assert(chat_call_people("52", call, sizeof call, people, 4) == 2);
+    assert(chat_call_people("51", call, sizeof call, people, 4) == 1 && !strcmp(people[0].id, "20"));
+    dispatch("VOICE_STATE_UPDATE", "{\"user_id\":\"20\",\"guild_id\":\"900\",\"channel_id\":null}");
+    dispatch("VOICE_STATE_UPDATE", "{\"user_id\":\"21\",\"guild_id\":\"900\",\"channel_id\":null}");
 
     // Our request is accepted: friends now. Ben's request is withdrawn.
     dispatch("RELATIONSHIP_ADD", "{\"id\":\"12\",\"type\":1,\"user\":{\"id\":\"12\",\"username\":\"cy\"}}");
