@@ -317,10 +317,74 @@ static void gain(void)
     assert(ovl_volume_clamp(101) == 100 && ovl_volume_clamp(-1) == 0 && ovl_volume_clamp(55) == 55);
 }
 
+// ovl35: src/utf8_safe.h, and lists.bin always well-formed whatever the core's buffers did to a name.
+static void utf8_rules(void)
+{
+    // Well-formed text passes byte for byte: accents, Greek, Cyrillic, CJK, Hangul, Arabic, emoji (4 bytes).
+    const char *good[] = {"Caf\xc3\xa9 Cr\xc3\xa8me", "\xce\x95\xce\xbb\xce\xbb\xce\xac\xce\xb4\xce\xb1",
+                          "\xd0\x9c\xd0\xbe\xd1\x81\xd0\xba\xd0\xb2\xd0\xb0", "\xe6\x97\xa5\xe6\x9c\xac\xe8\xaa\x9e",
+                          "\xed\x95\x9c\xea\xb5\xad", "\xd8\xb9\xd8\xb1\xd8\xa8\xd9\x8a",
+                          "\xf0\x9f\x8e\xae Gamers", "e\xcc\x81 (combining)", "\xef\xbb\xbf\xe2\x80\x8b zero width"};
+    for (size_t i = 0; i < sizeof good / sizeof *good; i++) {
+        char out[128], copy[128];
+        assert(utf8_valid(good[i]));
+        assert(utf8_copy(out, sizeof out, good[i], 127, 1) == strlen(good[i]) && !strcmp(out, good[i]));
+        snprintf(copy, sizeof copy, "%s", good[i]);
+        utf8_sanitize(copy);
+        assert(!strcmp(copy, good[i]));
+    }
+    // Ill-formed: each bad byte becomes '?'; a character cut at the end is dropped.
+    struct { const char *in, *out; } bad[] = {
+        {"Caf\xc3", "Caf"},                         // cut after the lead byte (snprintf into char[64])
+        {"\xe6\x97\xa5\xe6\x9c", "\xe6\x97\xa5"},   // a 3-byte character cut after two
+        {"\xf0\x9f\x8e", ""},                       // an emoji cut after three
+        {"a\x80z", "a?z"},                          // a stray continuation byte
+        {"a\xc3z", "a?z"},                          // a lead byte without its continuation
+        {"\xc0\xaf", "??"},                         // an overlong '/'
+        {"\xed\xa0\x80x", "???x"},                  // a surrogate (CESU-8)
+        {"\xf4\x90\x80\x80", "????"},               // past U+10FFFF
+        {"\xff\xfe", "??"},                         // never in UTF-8
+        {"Caf\xe9 x", "Caf? x"},                    // a Latin-1 byte: '?', not mojibake
+        {"Caf\xe9", "Caf"},                         // ... at the very end it reads as a cut character: dropped
+        {"\xc3\xa9\xc3", "\xc3\xa9"},               // good, then cut
+    };
+    for (size_t i = 0; i < sizeof bad / sizeof *bad; i++) {
+        char out[64], copy[64];
+        assert(!utf8_valid(bad[i].in));
+        utf8_copy(out, sizeof out, bad[i].in, 63, 1);
+        assert(!strcmp(out, bad[i].out) && utf8_valid(out));
+        snprintf(copy, sizeof copy, "%s", bad[i].in);
+        utf8_sanitize(copy);
+        assert(!strcmp(copy, bad[i].out));
+    }
+    // A cap never splits a character: 5 bytes of "ééé" keep two of them.
+    char small[6];
+    assert(utf8_copy(small, sizeof small, "\xc3\xa9\xc3\xa9\xc3\xa9", 63, 1) == 4 && !strcmp(small, "\xc3\xa9\xc3\xa9"));
+    assert(utf8_copy(small, sizeof small, "a\tb\nc\x7f", 63, 1) == 6 - 1 && !strcmp(small, "a b c")); // controls: spaces
+    // The encoder: a server name the core cut inside a character (63 bytes of 2-byte Greek) goes out whole
+    // characters only; a Latin-1 byte goes out as '?'. The decoder cleans an ill-formed feed the same way.
+    sample(&in);
+    memset(in.g[0].name, 0, sizeof in.g[0].name);
+    for (int i = 0; i < 31; i++)
+        memcpy(in.g[0].name + 2 * i, "\xce\xb1", 2);
+    in.g[0].name[62] = '\xce'; // the half character snprintf leaves in a char[64]
+    snprintf(in.g[1].name, sizeof in.g[1].name, "Caf\xe9 Club");
+    in.nm = 1;
+    memset(in.m[0].name, 'n', 46); // 46 bytes, then the lead byte of a 3-byte character a char[48] cut
+    in.m[0].name[46] = '\xe6';
+    in.m[0].name[47] = 0;
+    assert(ovl_lists_encode(feed, sizeof feed, &in) > 0 && utf8_valid(feed));
+    assert(ovl_lists_decode(feed, &out) && strlen(out.g[0].name) == 48 && utf8_valid(out.g[0].name));
+    assert(!strcmp(out.g[1].name, "Caf? Club") && utf8_valid(out.m[0].name) && strlen(out.m[0].name) == 46);
+    assert(ovl_lists_decode("L\t1\t1\t5\t\tok\nG\t9\t\t0\tCaf\xe9\xff\nV\t8\t0\t0\t0\t\xe6\x97\xa5\xe6\x9c\t\n", &out));
+    assert(!strcmp(out.g[0].name, "Caf??") && !strcmp(out.v[0].name, "\xe6\x97\xa5"));
+}
+
 int main(void)
 {
     round_trip();
     friends_records();
+    utf8_rules();
     limits();
     commands();
     join_machine();

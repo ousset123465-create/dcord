@@ -30,6 +30,7 @@
 #include "notify.h"
 #include "overlay_lists.h"
 #include "png_circle.h"
+#include "utf8_safe.h"
 #include "voice.h"
 #include "voice_audio.h"
 
@@ -56,21 +57,22 @@ typedef struct {
 
 // Copies at most n bytes of src, whole UTF-8 characters only; the line's separators (| , ~ ^ ;)
 // and control characters become spaces.
+// ovl35: always well-formed UTF-8 (utf8_safe.h): a character cut in half upstream is dropped, any
+// other ill-formed byte becomes '?'.
 static int put(char *out, int cap, int at, const char *src, int n)
 {
-    int len = (int)strlen(src);
-    if (len > n)
-        len = n;
+    int len = n;
     if (at + len >= cap)
         len = cap - 1 - at;
-    if (len < 0)
+    if (len < 0 || at >= cap)
         return at;
-    while (len > 0 && ((unsigned char)src[len] & 0xc0) == 0x80 && src[len] != 0)
-        len--; // do not cut a character
+    len = (int)utf8_copy(out + at, (size_t)(cap - at), src, (size_t)len, 1);
     for (int i = 0; i < len; i++) {
-        const char c = src[i];
-        out[at++] = c == '|' || c == ',' || c == '~' || c == '^' || c == ';' || ((unsigned char)c < 0x20) ? ' ' : c;
+        const char c = out[at + i];
+        if (c == '|' || c == ',' || c == '~' || c == '^' || c == ';')
+            out[at + i] = ' ';
     }
+    at += len;
     out[at] = 0;
     return at;
 }
@@ -302,21 +304,16 @@ uint64_t overlay_read_outbox(const char *path, char *text, size_t cap, char *cha
 // ---- the chat feed ----------------------------------------------------------------------------
 // Whole characters, at most n bytes of src (and cap-1 in all) at out[at]; control characters (tab and
 // newline separate the feed's fields and records) become spaces.
+// ovl35: always well-formed UTF-8 (utf8_safe.h); a server name cut in half in a char[64] upstream
+// reached the Chat tab's header as a broken character before.
 static int put_text(char *out, int cap, int at, const char *src, int n)
 {
-    int len = (int)strlen(src);
-    if (len > n)
-        len = n;
+    int len = n;
     if (at + len >= cap)
         len = cap - 1 - at;
-    if (len < 0)
+    if (len < 0 || at >= cap)
         return at;
-    while (len > 0 && ((unsigned char)src[len] & 0xc0) == 0x80 && src[len] != 0)
-        len--;
-    for (int i = 0; i < len; i++)
-        out[at++] = (unsigned char)src[i] < 0x20 || src[i] == 0x7f ? ' ' : src[i];
-    out[at] = 0;
-    return at;
+    return at + (int)utf8_copy(out + at, (size_t)(cap - at), src, (size_t)len, 1);
 }
 
 // A tab, then put_text.

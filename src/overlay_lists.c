@@ -2,26 +2,25 @@
 // lists.bin v1 (with ovl35's U records), the overlay's join-with-rollback and its command arguments (overlay_lists.h).
 // Pure C: no other part of the core, so tests/overlay_lists.c builds it alone.
 #include "overlay_lists.h"
+#include "utf8_safe.h"
 
 #include <stdio.h>
 #include <string.h>
 
 // At most n bytes of src (whole UTF-8 characters) at out[at]; control characters become spaces.
 // Returns the new length, or -1 when it does not fit in cap (one byte kept for the NUL).
+// ovl35: always well-formed UTF-8 (src/utf8_safe.h): a character the core's own buffers cut in
+// half is dropped, any other ill-formed byte becomes '?'.
 static int put_text(char *out, int cap, int at, const char *src, int n)
 {
-    if (at < 0)
+    if (at < 0 || n < 0)
         return -1;
-    int len = (int)strlen(src);
-    if (len > n) {
-        len = n;
-        while (len > 0 && ((unsigned char)src[len] & 0xc0) == 0x80)
-            len--; // src[len] begins the first character left out
-    }
+    char field[512]; // n is at most 63 here
+    const int len = (int)utf8_copy(field, sizeof field, src, (size_t)n, 1);
     if (at + len >= cap)
         return -1;
-    for (int i = 0; i < len; i++)
-        out[at++] = (unsigned char)src[i] < 0x20 || src[i] == 0x7f ? ' ' : src[i];
+    memcpy(out + at, field, (size_t)len);
+    at += len;
     out[at] = 0;
     return at;
 }

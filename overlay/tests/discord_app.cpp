@@ -986,6 +986,14 @@ int main(){
      assert(vlists.nv==5&&vlists.rev==1);
      on_lists("L\t1\t9\t111\t\tok\nV\nV\t\nG\t\t\t\t\nF\t1\t0\t\t\t\t\nV\t5\tx\ty\tz\tOdd\t\n",b);
      assert(vlists.nv==1&&vlists.v[0].users==0&&vlists.ng==0&&vlists.nf==0&&shows("Odd"));
+     // ovl35, item 5: names in other scripts show as sent; ill-formed bytes never reach a label (a cut
+     // character dropped, a stray byte '?'), in the header (the server) and the rows (the channels).
+     on_lists("L\t1\t10\t111\t\tok\nV\t5\t0\t0\t0\tCaf\xc3\xa9 \xe6\x97\xa5\xe6\x9c\xac \xf0\x9f\x8e\xae\t\nV\t6\t0\t0\t0\tBad\xe9 x\xe6\x97\t\n"
+              "G\t111\t\t0\t\xce\x95\xce\xbb\xce\xbb\xce\xac\xce\xb4\xce\xb1 \xce\n",b);
+     assert(shows("Caf\xc3\xa9 \xe6\x97\xa5\xe6\x9c\xac \xf0\x9f\x8e\xae")&&shows("Bad? x")&&shows("\xce\x95\xce\xbb\xce\xbb\xce\xac\xce\xb4\xce\xb1 "));
+     for(int i=0;i<kMsgRows;i++)assert(utf8_valid(w(mrow[i].name)->text)&&utf8_valid(w(mrow[i].text)->text));
+     assert(utf8_valid(w(head_title)->text)&&utf8_valid(w(head_sub)->text));
+     on_lists("L\t1\t11\t111\t\tok\nV\t5\tx\ty\tz\tOdd\t\n",b);assert(shows("Odd")); // as the next part expects
      // L1/R1 leave it like any tab: the call page has none of its rows.
      do{step(40);padx(0x800);}while(page!=0);assert(w(tile[0])->visible&&!w(mrow[0].bg)->visible&&!w(men_focus)->visible&&!shows("Odd"));
      sent[0]=0;do{step(40);padx(0x400);}while(page!=3);assert(shows("Odd")&&!sent[0]); // lists came: not asked again

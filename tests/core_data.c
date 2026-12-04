@@ -19,6 +19,7 @@
 #include "chat.h"
 #include "guild_folders.h"
 #include "user_audio.h"
+#include "utf8_safe.h"
 
 // main.c's, which this test does not link (as tests/gateway.c).
 int core_sign_out(void)
@@ -355,6 +356,47 @@ static void test_chat(void)
         assert(ovl_lists_encode(feed, sizeof feed, &lists) > 0 && ovl_lists_decode(feed, &back));
         assert(back.nv == 2 && back.nm == 2 && strstr(feed, "V\t51\t0\t4\t") && strstr(feed, "U\t52\t12\tdL\tcy\n"));
         dispatch("VOICE_STATE_UPDATE", "{\"user_id\":\"12\",\"guild_id\":\"900\",\"channel_id\":null}");
+    }
+    // ovl35, item 5: server and channel names with accents and other scripts, sent raw (as Discord
+    // does) or as \u escapes (a surrogate pair for the emoji), keep every byte up to lists.bin; a
+    // 100-character name (Discord's limit) is cut on a character, never inside one.
+    {
+        static char ev[4096], longname[512];
+        longname[0] = 0;
+        for (int i = 0; i < 100; i++)
+            strcat(longname, "\xce\xa9"); // 100 x Omega: 200 bytes
+        snprintf(ev, sizeof ev,
+                 "{\"id\":\"950\",\"owner_id\":\"1\",\"name\":\"Caf\\u00e9 \\ud83c\\udfae \xe6\x97\xa5\xe6\x9c\xac\",\"roles\":[],"
+                 "\"channels\":[{\"id\":\"951\",\"type\":2,\"name\":\"\xd0\x93\xd0\xbe\xd0\xbb\xd0\xbe\xd1\x81 \xc3\xa9t\xc3\xa9\",\"position\":0}],"
+                 "\"voice_states\":[]}");
+        dispatch("GUILD_CREATE", ev);
+        snprintf(ev, sizeof ev,
+                 "{\"id\":\"960\",\"owner_id\":\"1\",\"name\":\"%s\",\"roles\":[],\"channels\":[{\"id\":\"961\",\"type\":2,"
+                 "\"name\":\"%s\",\"position\":0}],\"voice_states\":[]}", longname, longname);
+        dispatch("GUILD_CREATE", ev);
+        static ovl_lists lists, back;
+        static char feed[OVL_LISTS_MAX];
+        assert(chat_lists_snapshot("950", &lists) == 1 && lists.nv == 1);
+        const char *want = "Caf\xc3\xa9 \xf0\x9f\x8e\xae \xe6\x97\xa5\xe6\x9c\xac";
+        int g950 = -1, g960 = -1;
+        for (int i = 0; i < lists.ng; i++) {
+            if (!strcmp(lists.g[i].id, "950"))
+                g950 = i;
+            if (!strcmp(lists.g[i].id, "960"))
+                g960 = i;
+        }
+        assert(g950 >= 0 && g960 >= 0 && !strcmp(lists.g[g950].name, want));
+        assert(!strcmp(lists.v[0].name, "\xd0\x93\xd0\xbe\xd0\xbb\xd0\xbe\xd1\x81 \xc3\xa9t\xc3\xa9"));
+        assert(ovl_lists_encode(feed, sizeof feed, &lists) > 0 && utf8_valid(feed) && ovl_lists_decode(feed, &back));
+        assert(!strcmp(back.g[g950].name, want) && !strcmp(back.v[0].name, lists.v[0].name));
+        // The long one: char[64] in the snapshot cut it inside an Omega; lists.bin carries 24 whole ones.
+        assert(!utf8_valid(lists.g[g960].name) && strlen(lists.g[g960].name) == 63);
+        assert(utf8_valid(back.g[g960].name) && strlen(back.g[g960].name) == 48 && !strncmp(back.g[g960].name, longname, 48));
+        assert(chat_lists_snapshot("960", &lists) == 1 && ovl_lists_encode(feed, sizeof feed, &lists) > 0 && utf8_valid(feed));
+        chat_place place;
+        assert(chat_place_of("961", &place) && !strncmp(place.server, longname, 62) && strlen(place.server) == 63); // the cut the chat feed gets
+        dispatch("GUILD_DELETE", "{\"id\":\"950\"}");
+        dispatch("GUILD_DELETE", "{\"id\":\"960\"}");
     }
 
     // Our request is accepted: friends now. Ben's request is withdrawn.

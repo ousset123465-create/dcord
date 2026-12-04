@@ -32,6 +32,8 @@
 #include <stdint.h>
 #include <string.h>
 
+#include "utf8_safe.h" // ovl35: every decoded field is well-formed UTF-8
+
 #define OVL_LISTS_VERSION 1
 #define OVL_LISTS_MAX 32768 // bytes of lists.bin; the overlay worker reads no more (12288 before ovl35)
 #define OVL_MAX_GUILDS 24
@@ -189,6 +191,7 @@ static inline void ovl_field(const char **p, const char *end, char *out, size_t 
     if (cap) {
         memcpy(out, s, n);
         out[n] = 0;
+        utf8_sanitize(out); // ovl35: a damaged or older feed never reaches a label ill-formed
     }
     *p = t < end ? t + 1 : t;
 }

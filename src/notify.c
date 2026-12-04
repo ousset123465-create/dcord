@@ -1,5 +1,6 @@
 // SPDX-License-Identifier: AGPL-3.0-or-later
 #include "notify.h"
+#include "utf8_safe.h"
 
 #include <pthread.h>
 #include <stdio.h>
@@ -144,9 +145,11 @@ static int local_hour(void)
     return (int)((t / 3600) % 24);
 }
 
-// Cut on a character boundary.
+// Cut on a character boundary; ovl35: and well-formed whatever came in (utf8_safe.h): a name cut in
+// half in a smaller buffer upstream loses that half character instead of showing a broken one.
 static void cut(char *s, size_t max)
 {
+    utf8_sanitize(s);
     size_t n = strlen(s);
     if (n <= max)
         return;

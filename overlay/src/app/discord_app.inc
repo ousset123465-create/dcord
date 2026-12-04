@@ -435,6 +435,7 @@ void field(const char** p,char* out,std::size_t cap,char stop='|'){
     const char* end=std::strchr(*p,stop);
     std::size_t n=end?std::size_t(end-*p):std::strlen(*p);
     std::snprintf(out,cap,"%.*s",int(n),*p);
+    utf8_sanitize(out); // ovl35: a field cut by cap (or an old core's cut) never ends in half a character
     *p+=end?n+1:n;
 }
 

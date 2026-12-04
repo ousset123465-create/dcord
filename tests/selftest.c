@@ -18,6 +18,7 @@
 #include "../src/http.h"
 #include "../src/overlay.h"
 #include "../src/png_circle.h"
+#include "../src/utf8_safe.h"
 #include "../src/ratelimit.h"
 #include "../src/status.h"
 #include "../src/resample.h"
@@ -1356,6 +1357,37 @@ static void test_overlay_feed(void)
     memset(&c, 0, sizeof c);
     n = overlay_chat_feed(feed, sizeof feed, &c, 1000); // nothing: just the header
     assert(!strcmp(feed, "H\t-\t\t\t\t\t0\t\t0\n"));
+    // ovl35: a server name cut inside a character by chat_place's char[64] (63 bytes of 2-byte Greek),
+    // and a Latin-1 byte in a name: chat.bin stays well-formed UTF-8, the half character dropped,
+    // the stray byte a '?'.
+    memset(&c, 0, sizeof c);
+    c.kind = 'c';
+    snprintf(c.chan, sizeof c.chan, "555");
+    snprintf(c.title, sizeof c.title, "#g\xc3\xa9n\xc3\xa9ral");
+    for (int i = 0; i < 31; i++)
+        memcpy(c.sub + 2 * i, "\xce\xa3", 2);
+    c.sub[62] = '\xce';
+    c.sub[63] = 0;
+    c.nmsg = 1;
+    snprintf(c.msgs[0].id, sizeof c.msgs[0].id, "1");
+    snprintf(c.msgs[0].name, sizeof c.msgs[0].name, "Jos\xe9");
+    snprintf(c.msgs[0].text, sizeof c.msgs[0].text, "ok");
+    n = overlay_chat_feed(feed, sizeof feed, &c, 1000);
+    assert(n > 0 && utf8_valid(feed) && strstr(feed, "\t#g\xc3\xa9n\xc3\xa9ral\t") && strstr(feed, "\tJos\t")); // a lone lead byte at the end reads as a cut character: dropped
+    {
+        char sub[80] = "";
+        for (int i = 0; i < 31; i++)
+            strcat(sub, "\xce\xa3");
+        assert(strstr(feed, sub) && !strstr(feed, "\xce\xa3\xce\t") && strstr(feed, "\xce\xa3\t")); // 31 whole, then the tab
+    }
+    // And text.bin: a call name and a person's name with bad bytes.
+    {
+        overlay_headset none = {0};
+        overlay_person q[1] = {{"9", "", "Ren\xe9\xc3", '-', 0, 0}};
+        char line[2048];
+        overlay_line(line, sizeof line, 'c', 'o', 1, "", 0, "Caf\xc3\xa9 \xe6\x97\xa5\xe6", "", "", "", &none, q, 1, "");
+        assert(utf8_valid(line) && strstr(line, "|Caf\xc3\xa9 \xe6\x97\xa5|") && strstr(line, "9~~Ren?~-"));
+    }
 
     // chat.bin goes in atomically: a temp file and a rename, and nothing is left over.
     const char *path = "build/host/chat-test.bin";
