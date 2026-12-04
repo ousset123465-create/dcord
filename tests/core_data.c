@@ -429,6 +429,11 @@ static void test_chat(void)
         assert(ovl_lists_encode(feed, sizeof feed, &lists) > 0 && ovl_lists_decode(feed, &back) && !strstr(feed, "\t58\t"));
         assert(back.np == 5 && back.friends == 5 && back.f[hidden].kind == 'h');
         dispatch("VOICE_STATE_UPDATE", "{\"user_id\":\"15\",\"guild_id\":\"900\",\"channel_id\":null}");
+        // The Friends tab's chat and call: the one-to-one DM of a friend, none for one without.
+        char dm[24];
+        assert(chat_dm_channel("15", dm, sizeof dm) && !strcmp(dm, "700") && chat_dm_channel("10", dm, sizeof dm) && !strcmp(dm, "702"));
+        assert(!chat_dm_channel("17", dm, sizeof dm) && !chat_dm_channel(NULL, dm, sizeof dm) && !chat_dm_channel("15", dm, 3));
+        assert(chat_call_active("701") && !chat_call_active("700"));
     }
 
     // A settings update about something else keeps the folders; one with folders replaces them.

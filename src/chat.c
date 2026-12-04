@@ -1839,6 +1839,19 @@ static void roster(ovl_lists *out, const char *me)
     }
 }
 
+int chat_dm_channel(const char *user_id, char *out, size_t cap)
+{
+    int found = 0;
+    pthread_mutex_lock(&lock);
+    const char *id = tree && user_id ? str(dm_with(user_id), "id") : NULL;
+    if (id && strlen(id) < cap) {
+        snprintf(out, cap, "%s", id);
+        found = 1;
+    }
+    pthread_mutex_unlock(&lock);
+    return found;
+}
+
 int chat_lists_snapshot(const char *guild_id, ovl_lists *out)
 {
     out->ng = out->nv = out->nf = out->nm = out->np = out->friends = 0;

@@ -1049,7 +1049,9 @@ static void chat_tick(void)
     memcpy(&snap, &chat_state, sizeof snap);
     const int focused = open_chan[0] && strcmp(open_chan, chat_chan) == 0;
     snprintf(snap.chan, sizeof snap.chan, "%s", chat_chan);
-    snprintf(snap.focus, sizeof snap.focus, "%s", focused ? loaded_focus : "");
+    // A chat opened without a message (ovl35: the Friends tab's DMs) still says it is not the default
+    // one, so Square on the Chat tab goes back: its channel id stands in (it matches no message).
+    snprintf(snap.focus, sizeof snap.focus, "%s", !focused ? "" : loaded_focus[0] ? loaded_focus : chat_chan);
     snap.rev = open_rev;
     pthread_mutex_unlock(&chat_mu);
     if (job) {
@@ -1218,6 +1220,129 @@ static int lists_join(const char *args, const char **why)
     return 0;
 }
 
+// ---- the Friends tab's actions (ovl35) ------------------------------------------------------------
+// "dm <user>": the chat with that friend in the Chat tab. "call <user>": a DM call with them (joins the
+// one going on, else starts one and rings them once we are in it, as the official client does). A
+// friend without a DM yet gets one first (POST /users/@me/channels) on a thread of its own; the call
+// itself is always started from the feed thread (lists_join and its rollback live there).
+static pthread_mutex_t dm_mu = PTHREAD_MUTEX_INITIALIZER;
+static char dm_call_wanted[24]; // dm_mu: a DM channel whose call the feed thread starts next
+
+static void open_dm_chat(const char *channel)
+{
+    pthread_mutex_lock(&chat_mu);
+    snprintf(open_chan, sizeof open_chan, "%s", channel);
+    open_focus[0] = 0; // the latest messages
+    open_rev++;
+    fail_chan[0] = 0;
+    pthread_mutex_unlock(&chat_mu);
+}
+
+// Rings the others once we are in the call (as web.c's ring_when_joined): Discord rings only for a
+// call its caller is in. arg: the channel, freed here.
+static void *ring_thread(void *arg)
+{
+    char *channel = arg, g[32], ch[32], me[32], sess[64], token[256], path[96];
+    for (int i = 0; i < 150 && voice_wanted(); i++) { // 15 s, while the call is still wanted
+        if (voice_current(g, ch, me, sess) && strcmp(ch, channel) == 0) {
+            chat_token(token, sizeof token);
+            snprintf(path, sizeof path, "/channels/%s/call/ring", channel);
+            http_response r = http_request("POST", path, "{\"recipients\":null}", token);
+            overlay_log("call %s: ringing, Discord answered %d", channel, r.status);
+            free(r.body);
+            break;
+        }
+        usleep(100000);
+    }
+    free(channel);
+    return NULL;
+}
+
+static void detached(void *(*fn)(void *), void *arg)
+{
+    pthread_attr_t attr;
+    pthread_attr_init(&attr);
+    pthread_attr_setstacksize(&attr, 256 * 1024);
+    pthread_attr_setdetachstate(&attr, PTHREAD_CREATE_DETACHED);
+    pthread_t t;
+    if (pthread_create(&t, &attr, fn, arg) != 0)
+        free(arg);
+    pthread_attr_destroy(&attr);
+}
+
+// The feed thread: a DM call in channel (join the one going on, else start it and ring).
+static int start_dm_call(const char *channel, const char **why)
+{
+    const int ring = !chat_call_active(channel);
+    char args[48];
+    snprintf(args, sizeof args, "0 %s", channel);
+    const int r = lists_join(args, why);
+    overlay_log("call %s: %s%s", channel, ring ? "starting a call" : "joining the call going on", r ? " (refused)" : "");
+    if (r == 0 && ring && strcmp(*why, "already in it") != 0) {
+        char *arg = strdup(channel);
+        if (arg)
+            detached(ring_thread, arg);
+    }
+    return r;
+}
+
+typedef struct {
+    char user[24];
+    int call;
+} dm_job;
+
+// Opens the DM with a friend who has none yet, then the chat or the call.
+static void *dm_thread(void *arg)
+{
+    dm_job job = *(dm_job *)arg;
+    free(arg);
+    char token[256], json[96];
+    chat_token(token, sizeof token);
+    snprintf(json, sizeof json, "{\"recipients\":[\"%s\"]}", job.user);
+    http_response r = http_request("POST", "/users/@me/channels", json, token);
+    cJSON *c = r.status == 200 && r.body ? cJSON_Parse(r.body) : NULL;
+    const char *id = cJSON_GetStringValue(cJSON_GetObjectItem(c, "id"));
+    char channel[24] = "";
+    if (id && strlen(id) < sizeof channel && strspn(id, "0123456789") == strlen(id))
+        snprintf(channel, sizeof channel, "%s", id);
+    overlay_log("dm %s: opened %s (%d)", job.user, channel[0] ? channel : "nothing", r.status);
+    cJSON_Delete(c);
+    free(r.body);
+    if (channel[0] && job.call) {
+        pthread_mutex_lock(&dm_mu);
+        snprintf(dm_call_wanted, sizeof dm_call_wanted, "%s", channel);
+        pthread_mutex_unlock(&dm_mu);
+    } else if (channel[0])
+        open_dm_chat(channel);
+    return NULL;
+}
+
+// "dm <user>" (call 0) and "call <user>" (call 1), on the feed thread.
+static int friend_action(const char *args, int call, const char **why)
+{
+    char user[24], channel[24];
+    if (!ovl_parse_guild(args, user, sizeof user)) { // one id, digits only: the same rule as a server's
+        *why = "not valid";
+        return -1;
+    }
+    if (chat_dm_channel(user, channel, sizeof channel)) {
+        if (call)
+            return start_dm_call(channel, why);
+        open_dm_chat(channel);
+        return 0;
+    }
+    dm_job *job = malloc(sizeof *job);
+    if (!job) {
+        *why = "no memory";
+        return -1;
+    }
+    snprintf(job->user, sizeof job->user, "%s", user);
+    job->call = call;
+    detached(dm_thread, job);
+    *why = "opening the DM first";
+    return 0;
+}
+
 // One pass (the feed thread): the join's outcome, then lists.bin when something changed.
 static void lists_tick(void)
 {
@@ -1227,6 +1352,16 @@ static void lists_tick(void)
     static uint64_t built_at;
     static char seen_head[200];
     const uint64_t now = mono_ms();
+    { // a "call <user>" whose DM had to be opened first (dm_thread)
+        char wanted[24];
+        pthread_mutex_lock(&dm_mu);
+        snprintf(wanted, sizeof wanted, "%s", dm_call_wanted);
+        dm_call_wanted[0] = 0;
+        pthread_mutex_unlock(&dm_mu);
+        const char *why = "";
+        if (wanted[0])
+            start_dm_call(wanted, &why);
+    }
     call_now c;
     read_call(&c);
     switch (ovl_join_step(&join_job, c.state, c.channel, c.error, now)) {
@@ -1348,6 +1483,10 @@ static void run_command(const char *what)
         r = lists_pick_guild(what + 6, &why); // the Voice tab's server switcher
     else if (strncmp(what, "join ", 5) == 0)
         r = lists_join(what + 5, &why); // the Voice tab: a channel, or a friend's call
+    else if (strncmp(what, "dm ", 3) == 0)
+        r = friend_action(what + 3, 0, &why); // the Friends tab: chat with a friend
+    else if (strncmp(what, "call ", 5) == 0)
+        r = friend_action(what + 5, 1, &why); // the Friends tab: call a friend (or join their DM call)
     else if (strcmp(what, "lists") == 0)
         lists_force = 1; // the Voice tab opened with no list yet
     else if (strcmp(what, "usb scan") == 0)
