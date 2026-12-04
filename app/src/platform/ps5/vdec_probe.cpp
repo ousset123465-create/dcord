@@ -1,4 +1,4 @@
-// ps5-discord - The videodec2 probe on the console, stage 3 (logic: discord/vdec_probe3.hpp).
+// ps5-discord - The videodec2 probe on the console, stage 4 (logic: discord/vdec_probe4.hpp).
 // SPDX-License-Identifier: AGPL-3.0-or-later
 //
 // The pref: the integer in /app0/dev/vdec_probe.pref, which a PC writes as
@@ -11,7 +11,7 @@
 #include "platform/ps5/vdec_probe.hpp"
 
 #include "discord/vdec_probe.hpp"
-#include "discord/vdec_probe3.hpp"
+#include "discord/vdec_probe4.hpp"
 #include "platform/ps5/sce_module.hpp"
 #include "platform/ps5/system.hpp"
 
@@ -278,8 +278,9 @@ void *probe_thread(void *)
         while (!build.empty() && (build.back() == '\n' || build.back() == '\r' || build.back() == ' '))
             build.pop_back();
         ConsolePlatform platform;
-        const vdec::Outcome3 outcome = vdec::run_stage3(platform, build.c_str());
-        sys::log("[VDEC] probe finished: %s", vdec::outcome_name(outcome));
+        const vdec::Stage4Result result = vdec::run_stage4(platform, build.c_str());
+        sys::log("[VDEC] probe finished: pass1=%s pass2=%s", vdec::outcome_name(result.pass[0]),
+                 vdec::outcome_name(result.pass[1]));
     }
     catch (...)
     {
