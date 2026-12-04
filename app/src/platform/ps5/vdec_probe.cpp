@@ -1,4 +1,4 @@
-// ps5-discord - The videodec2 probe on the console, stage 2 (logic: discord/vdec_probe2.hpp).
+// ps5-discord - The videodec2 probe on the console, stage 3 (logic: discord/vdec_probe3.hpp).
 // SPDX-License-Identifier: AGPL-3.0-or-later
 //
 // The pref: the integer in /app0/dev/vdec_probe.pref, which a PC writes as
@@ -11,7 +11,7 @@
 #include "platform/ps5/vdec_probe.hpp"
 
 #include "discord/vdec_probe.hpp"
-#include "discord/vdec_probe2.hpp"
+#include "discord/vdec_probe3.hpp"
 #include "platform/ps5/sce_module.hpp"
 #include "platform/ps5/system.hpp"
 
@@ -27,6 +27,7 @@
 extern "C"
 {
     int sceSysmoduleLoadModule(std::uint16_t id);
+    int sceSysmoduleUnloadModule(std::uint16_t id);
     int sceSysmoduleGetModuleHandleInternal(std::uint32_t id, int *handle);
     int sceKernelLoadStartModule(const char *path, std::size_t argc, const void *argv, std::uint32_t flags,
                                  void *option, int *result);
@@ -39,6 +40,8 @@ extern "C"
                                       int memory_type, off_t *phys_out);
     int sceKernelMapDirectMemory(void **addr, std::size_t len, int prot, int flags, off_t phys, std::size_t alignment);
     int sceKernelReleaseDirectMemory(off_t start, std::size_t len);
+    int sceKernelMapNamedFlexibleMemory(void **addr, std::size_t len, int prot, int flags, const char *name);
+    int sceKernelMunmap(void *addr, std::size_t len);
 }
 
 namespace hui::ps5
@@ -85,7 +88,7 @@ static_assert(sizeof(KernelVirtualQueryInfo) == 0x48, "SceKernelVirtualQueryInfo
 
 std::string read_small(const char *path, std::size_t limit = 64);
 
-struct ConsolePlatform final : vdec::Stage2Platform
+struct ConsolePlatform final : vdec::Stage3Platform
 {
     std::FILE *log = nullptr;
 
@@ -234,6 +237,16 @@ struct ConsolePlatform final : vdec::Stage2Platform
         return sceKernelReleaseDirectMemory(static_cast<off_t>(phys), size);
     }
 
+    int map_flexible(void **addr, std::uint64_t size, int prot, const char *name) override
+    {
+        *addr = nullptr;
+        return sceKernelMapNamedFlexibleMemory(addr, size, prot, 0, name);
+    }
+
+    int unmap(void *addr, std::uint64_t size) override { return sceKernelMunmap(addr, size); }
+
+    int unload_sysmodule(std::uint16_t id) override { return sceSysmoduleUnloadModule(id); }
+
     void emit(const char *line) override
     {
         sys::log("[VDEC] %s", line);
@@ -265,8 +278,7 @@ void *probe_thread(void *)
         while (!build.empty() && (build.back() == '\n' || build.back() == '\r' || build.back() == ' '))
             build.pop_back();
         ConsolePlatform platform;
-        // Stage 2 (ovl30). Stage 1 (vdec::run) stays in the header for its tests; it is not run here.
-        const vdec::Outcome2 outcome = vdec::run_stage2(platform, build.c_str());
+        const vdec::Outcome3 outcome = vdec::run_stage3(platform, build.c_str());
         sys::log("[VDEC] probe finished: %s", vdec::outcome_name(outcome));
     }
     catch (...)

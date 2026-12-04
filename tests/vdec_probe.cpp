@@ -4,6 +4,7 @@
 // logs and returns; the five functions stage 1 only resolves are never called. Plus the pref parser.
 #include "discord/vdec_probe.hpp"
 #include "discord/vdec_probe2.hpp"
+#include "discord/vdec_probe3.hpp"
 
 #include <algorithm>
 #include <cassert>
@@ -187,7 +188,7 @@ std::int32_t s2_decmem_ok(const vdec::DecoderConfigInfo *config, vdec::DecoderMe
     return 0;
 }
 
-struct Stub2 final : vdec::Stage2Platform
+struct Stub2 : vdec::Stage3Platform
 {
     // the app's own videodec2 module: one executable segment around the fake functions
     vdec::ModuleView module;
@@ -310,6 +311,9 @@ struct Stub2 final : vdec::Stage2Platform
         return 0;
     }
     long call_timeout_ms() override { return timeout; }
+    int map_flexible(void **, std::uint64_t, int, const char *) override { std::abort(); }
+    int unmap(void *, std::uint64_t) override { std::abort(); }
+    int unload_sysmodule(std::uint16_t) override { std::abort(); }
     bool has(const char *needle) const
     {
         for (const std::string &l : lines)
@@ -337,6 +341,216 @@ vdec::Outcome2 run2(Stub2 &s)
     return o;
 }
 
+struct Stub3;
+Stub3 *g_stage3;
+struct Stub3 final : Stub2
+{
+    struct Region { const char *name; std::size_t size; int prot; void *addr = nullptr; bool allocated = false; };
+    Region regions[6] = {{"compute", 4816896, 0x33}, {"cpu", 20971520, 3}, {"gpu", 34832384, 0x32},
+                         {"cpu_gpu", 12189696, 0x33}, {"frames", 3 * 3358720, 0x32}, {"au", 3 * 8388608, 0x33}};
+    std::string failure;
+    std::vector<std::string> ops;
+    bool needs_flush = false;
+    bool flush_empty = false; // Flush returns rc 0 with valid == 0 too
+    int record(const std::string &step) { ops.push_back(step); return failure == step ? -1 : 0; }
+    Stub3()
+    {
+        g_stage3 = this;
+        const std::uintptr_t addr = core_dlsym(nullptr, vdec::kSymbols3[0]);
+        module.name = "libSceVideodec2.sprx";
+        module.count = 1;
+        // All fake exports are functions in this executable; include the whole test text range.
+        module.seg[0] = {addr - 0x100000, 0x200000, 0x5};
+    }
+    ~Stub3() override
+    {
+        for (auto &r : regions) assert(!r.addr && !r.allocated);
+    }
+    int allocate_direct(std::uint64_t size, std::uint64_t align, int type, std::int64_t *phys) override
+    {
+        assert(align == 0x4000 && type == 12);
+        for (int i = 0; i < 6; ++i)
+            if (i != 1 && regions[i].size == size)
+            {
+                const int rc = record(std::string("alloc:") + regions[i].name);
+                if (!rc) { regions[i].allocated = true; *phys = (i + 1) * 0x4000; }
+                return rc;
+            }
+        std::abort();
+    }
+    int map(Region &r, void **addr)
+    {
+        const int rc = record(std::string("map:") + r.name);
+        if (!rc) { if (posix_memalign(&r.addr, 0x4000, r.size)) std::abort(); *addr = r.addr; }
+        return rc;
+    }
+    int map_direct(void **addr, std::uint64_t size, int prot, std::int64_t phys, std::uint64_t align) override
+    {
+        auto &r = regions[phys / 0x4000 - 1];
+        assert(r.allocated && r.size == size && r.prot == prot && align == 0x4000);
+        return map(r, addr);
+    }
+    int map_flexible(void **addr, std::uint64_t size, int prot, const char *) override
+    {
+        assert(size == regions[1].size && prot == 3);
+        return map(regions[1], addr);
+    }
+    int unmap(void *addr, std::uint64_t size) override
+    {
+        for (auto &r : regions) if (r.addr == addr)
+        {
+            assert(size == r.size);
+            std::free(r.addr); r.addr = nullptr;
+            return record(std::string("unmap:") + r.name);
+        }
+        std::abort();
+    }
+    int release_direct(std::int64_t phys, std::uint64_t size) override
+    {
+        auto &r = regions[phys / 0x4000 - 1];
+        assert(r.allocated && !r.addr && r.size == size);
+        r.allocated = false;
+        return record(std::string("free:") + r.name);
+    }
+    int unload_sysmodule(std::uint16_t id) override { assert(id == 0xcf); return record("unload"); }
+    static int query(vdec::ComputeMemoryInfo *m) { m->cpu_gpu_size = 4816896; return 0; }
+    static int queue(const vdec::ComputeConfigInfo *, const vdec::ComputeMemoryInfo *m, void **q)
+    { *q = m->cpu_gpu; return g_stage3->record("queue"); }
+    static int decmem(const vdec::DecoderConfigInfo *c, vdec::DecoderMemoryInfo *m)
+    {
+        assert(c->size == 72 && c->resource_type == 1 && c->codec_type == 1 && c->profile == 100 && c->max_level == 51);
+        assert(c->max_width == 1920 && c->max_height == 1088 && c->max_dpb_frames == 4 && c->pipeline_depth == 1);
+        assert(c->cpu_affinity == 0x3f && c->cpu_priority == 700 && c->optimize_progressive == 1);
+        m->cpu_size = 20959104; m->gpu_size = 34820096; m->cpu_gpu_size = 12175104;
+        m->max_frame_size = 3346432; m->frame_alignment = 256;
+        return 0;
+    }
+    bool create_faults = false;
+    static int create(const vdec::DecoderConfigInfo *, const vdec::DecoderMemoryInfo *m, void **dec)
+    {
+        if (g_stage3->create_faults)
+        {
+            g_stage3->record("create");
+            volatile int *bad = reinterpret_cast<volatile int *>(0x20);
+            return *bad; // a real SIGSEGV inside "the library"
+        }
+        for (int i = 0; i < 6; ++i) assert(g_stage3->regions[i].addr);
+        assert(m->cpu == g_stage3->regions[1].addr && m->gpu == g_stage3->regions[2].addr &&
+               m->cpu_gpu == g_stage3->regions[3].addr);
+        *dec = g_stage3;
+        return g_stage3->record("create");
+    }
+    static int reset(void *d) { assert(d == g_stage3); return g_stage3->record("reset"); }
+    static int del(void *d) { assert(d == g_stage3); return g_stage3->record("delete"); }
+    static int rel(void *q) { assert(q == g_stage3->regions[0].addr); return g_stage3->record("release_queue"); }
+    static void picture(vdec::FrameBuffer *fb, vdec::OutputInfo *out)
+    {
+        assert(out->size == 56 && fb->buffer == g_stage3->regions[4].addr && fb->buffer_size == 3358720);
+        std::memset(fb->buffer, 77, 3358720);
+        out->valid = 1; out->picture_count = 1; out->buffer = fb->buffer; out->buffer_size = fb->buffer_size;
+        out->width = 320; out->height = 180; out->pitch_bytes = 320;
+    }
+    static int decode(void *d, vdec::InputData *in, vdec::FrameBuffer *fb, vdec::OutputInfo *out)
+    {
+        assert(d == g_stage3 && in->size == 48 && in->au == g_stage3->regions[5].addr);
+        assert(in->au_size == vdec::kAuSize && in->pts == 0 && in->dts == UINT64_MAX && in->attached == 0);
+        assert(!std::memcmp(in->au, vdec::kAu, vdec::kAuSize));
+        const int rc = g_stage3->record("decode");
+        if (!rc && !g_stage3->needs_flush) picture(fb, out);
+        return rc;
+    }
+    static int flush(void *d, vdec::FrameBuffer *fb, vdec::OutputInfo *out)
+    {
+        assert(d == g_stage3 && out->size == 56 && !out->valid);
+        if (!g_stage3->flush_empty) picture(fb, out);
+        return g_stage3->record("flush");
+    }
+    std::uintptr_t core_dlsym(const char *, const char *sym) override
+    {
+        const std::uintptr_t f[] = {reinterpret_cast<std::uintptr_t>(&query), reinterpret_cast<std::uintptr_t>(&queue),
+            reinterpret_cast<std::uintptr_t>(&decmem), reinterpret_cast<std::uintptr_t>(&create),
+            reinterpret_cast<std::uintptr_t>(&decode), reinterpret_cast<std::uintptr_t>(&del),
+            reinterpret_cast<std::uintptr_t>(&rel), reinterpret_cast<std::uintptr_t>(&reset),
+            reinterpret_cast<std::uintptr_t>(&flush)};
+        for (std::size_t i = 0; i < vdec::kSymbolCount3; ++i)
+            if (!std::strcmp(sym, vdec::kSymbols3[i])) return f[i];
+        return 0;
+    }
+};
+
+void test_stage3()
+{
+    using O = vdec::Outcome3;
+    for (const char *failure : {"alloc:compute", "map:compute", "map:cpu", "alloc:gpu", "map:gpu",
+                               "alloc:cpu_gpu", "map:cpu_gpu", "alloc:frames", "map:frames", "alloc:au", "map:au",
+                               "create", "reset", "decode", "flush", "", "direct", "empty"})
+    {
+        Stub3 s;
+        s.failure = failure;
+        s.needs_flush = s.failure != "direct";
+        s.flush_empty = s.failure == "empty";
+        const O expected = !*failure || s.failure == "direct" ? O::frame_decoded : s.failure == "empty" ? O::no_picture :
+                           s.failure == "create" ? O::create_failed :
+                           s.failure == "reset" ? O::reset_failed : s.failure == "decode" || s.failure == "flush" ?
+                           O::decode_failed : O::alloc_failed;
+        assert(vdec::run_stage3(s, "host-stage3") == expected);
+        assert(s.ops.back() == "unload");
+        const auto count = [&](const char *op) { return std::count(s.ops.begin(), s.ops.end(), op); };
+        const bool attempted_decode = expected == O::frame_decoded || expected == O::decode_failed;
+        const bool attempted = attempted_decode || expected == O::no_picture;
+        assert(count("decode") == attempted);
+        assert(count("flush") == (s.needs_flush && (expected == O::frame_decoded || expected == O::no_picture ||
+                                                    s.failure == "flush")));
+        // CreateDecoder failing: no Reset, no Decode, no Flush, no DeleteDecoder (there is no decoder).
+        if (expected == O::create_failed)
+            assert(!count("reset") && !count("decode") && !count("flush") && !count("delete"));
+        if (expected == O::reset_failed)
+            assert(!count("decode") && !count("flush"));
+        // Teardown: the strict reverse of the setup. DeleteDecoder, the decoder's regions newest first,
+        // ReleaseComputeQueue, the compute region, the sysmodule.
+        std::vector<std::string> cleanup;
+        if (count("create") && s.failure != "create") cleanup.push_back("delete");
+        auto region = [&](int i) {
+            const std::string name = s.regions[i].name;
+            if (count(("map:" + name).c_str()) && s.failure != "map:" + name) cleanup.push_back("unmap:" + name);
+            if (count(("alloc:" + name).c_str()) && s.failure != "alloc:" + name) cleanup.push_back("free:" + name);
+        };
+        for (int i = 5; i >= 1; --i) region(i);
+        if (count("queue")) cleanup.push_back("release_queue");
+        region(0);
+        cleanup.push_back("unload");
+        assert(std::equal(cleanup.rbegin(), cleanup.rend(), s.ops.rbegin()));
+        for (auto &r : s.regions) assert(!r.addr && !r.allocated); // everything returned
+        if (expected == O::frame_decoded) assert(s.has("first4k") && s.has("buffer_in_slot0=1"));
+        if (expected == O::no_picture) assert(s.has("step=flush rc=0x00000000 valid=0") && !s.has("first4k"));
+        assert(s.has("prot_source=header_crib") == (count("map:au") > 0));
+        assert(s.has((std::string("done result=") + vdec::outcome_name(expected)).c_str()));
+        if (!*failure)
+            s.print("stage 3: decode buffers, Flush returns the picture, strict reverse teardown");
+    }
+    // CreateDecoder really faults: recovered, logged with the step name, nothing after it is called and
+    // nothing is freed (the library's state is unknown; the app's exit returns the memory).
+    {
+        struct sigaction before{};
+        sigaction(SIGSEGV, nullptr, &before);
+        Stub3 s;
+        s.create_faults = true;
+        assert(vdec::run_stage3(s, "host-stage3") == O::call_faulted);
+        assert(s.ops.back() == "create");
+        assert(s.has("step=create_decoder fault sig=11 addr=0x20") && s.has("recovered=1"));
+        assert(s.has("stopped after=create_decoder how=faulted") && !s.has("teardown start"));
+        assert(s.has("done result=call_faulted reason=create_decoder"));
+        struct sigaction now{};
+        sigaction(SIGSEGV, nullptr, &now);
+        assert(now.sa_handler == before.sa_handler);
+        // what the app's exit would return: the stub's bookkeeping, freed here so its destructor passes
+        for (auto &r : s.regions) { std::free(r.addr); r.addr = nullptr; r.allocated = false; }
+    }
+    std::puts("vdec stage 3: CreateDecoder fault -> recovered, stopped, no teardown");
+    std::puts("vdec stage 3: 18 cases passed (each allocation/map failing, create/reset/decode/flush failures, flush-needed, "
+              "no picture after flush, picture without flush; strict reverse teardown in every case)");
+}
+
 bool same_action(int sig, const struct sigaction &before)
 {
     struct sigaction now{};
@@ -348,6 +562,7 @@ bool same_action(int sig, const struct sigaction &before)
 
 int main()
 {
+    test_stage3();
     // 1. Module load fails and the library does not open: nothing resolved, nothing called.
     {
         Stub s;
