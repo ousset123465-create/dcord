@@ -817,8 +817,9 @@ int main(){
      lists_feed(kLists);
      assert(lists_ok&&vlists.nv==5&&vlists.ng==2&&vlists.nf==2&&page==3&&vmode==0);
      // The header names the server; four rows, the first one is ours (the coral row), the cursor on it.
-     assert(shows("Night Shift")&&shows("Voice channels")&&w(head_icon)->visible&&ends(w(head_icon)->path,"headphones.png"));
-     assert(shows("General")&&shows("Mira, Theo")&&shows("In call")&&shows("Raid night")&&shows("No one here")&&shows("Stream room"));
+     assert(shows("Night Shift")&&shows("1 of 5 \xc2\xb7 Triangle: who is in")&&w(head_icon)->visible&&ends(w(head_icon)->path,"headphones.png"));
+     assert(shows("General")&&shows("Mira, Theo")&&shows("In call")&&shows("Raid night")&&shows("Empty \xc2\xb7 Cross joins")&&shows("Stream room"));
+     assert(!std::strcmp(w(mrow[1].time)->text,"0")); // an empty channel says so: 0 people
      assert(!shows("Overflow")&&ends(w(mrow[0].bg)->path,"msg_row_me.png")&&ends(w(mrow[1].bg)->path,"msg_row.png"));
      assert(!std::strcmp(w(mrow[2].time)->text,"1")&&!std::strcmp(w(mrow[3].time)->text,"0/5")); // people, people/limit
      assert(w(men_focus)->visible&&w(men_focus)->r.y==kChatY&&w(men_focus)->r.h==kChatH&&!w(mrow[0].chip)->visible&&!w(in_field)->visible);
@@ -842,11 +843,49 @@ int main(){
      failed+="V\t223\t0\t0\t64000\tRaid night\t\n"; // now last
      lists_feed(failed);
      assert(!vpend[0]&&shows("Couldn't join: This channel is full.")&&vsel[0]==4&&!std::strcmp(vsel_id[0],"223"));
-     lists_feed(moved);assert(vsel[0]==1&&shows("Voice channels")); // back where it was; the error passed
+     lists_feed(moved);assert(vsel[0]==1&&shows("2 of 5 \xc2\xb7 Triangle: who is in")); // back where it was; the error passed
      // A join that never answers ends after 30 s: the row shows the core's view again.
      padx(kDown);padx(kCross);assert(!std::strcmp(sent,"join 111 224")&&vpend[0]);
      for(int i=0;i<6;i++)step(60*5+1); // the core beats meanwhile (a 30 s gap would be a dead core)
      assert(!vpend[0]&&!shows("Joining\xe2\x80\xa6"));
+     // ovl35, the tree: Triangle (or Right) shows who is in a channel under its row, Left or Triangle
+     // hides them; the cursor stays on the same row and the window does not jump.
+     {const std::string people="U\t222\t900\t-\tMira\nU\t222\t901\tmC\tTheo\nU\t224\t5\t-\tSam\nU\t226\t1\t-\tA\nU\t226\t2\td\tB\nU\t226\t3\t-L\tC\n";
+      const std::string tree=moved+people;
+      lists_feed(tree);
+      assert(vlists.nm==6&&nvrows==5&&vsel[0]==2&&vtop[0]==0&&!std::strcmp(vsel_id[0],"224"));
+      padx(kUp);padx(kUp);assert(vsel[0]==0&&vtop[0]==0);
+      padx(kTriangle);
+      assert(nvrows==7&&vsel[0]==0&&vtop[0]==0&&channel_open("222")&&shows("2 people below")&&shows("Mira")&&shows("in General"));
+      assert(!std::strcmp(w(mrow[1].name)->text,"Mira")&&!std::strcmp(w(mrow[2].name)->text,"Theo")&&!std::strcmp(w(mrow[2].time)->text,"CAM"));
+      assert(!std::strcmp(w(mrow[3].name)->text,"Raid night")&&ends(w(mrow[1].avatar)->path,"avatar_none.png"));
+      // A person's row: Cross joins their channel.
+      padx(kDown);assert(vsel[0]==1&&!std::strcmp(vsel_member,"900")&&!std::strcmp(vsel_id[0],"222"));
+      sent[0]=0;padx(kCross);assert(!std::strcmp(sent,"join 111 222"));vpend[0]=0;
+      // Someone joins: the cursor stays on Mira. Mira leaves: it goes to her channel's row.
+      lists_feed(tree+"U\t222\t899\t-\tNew\n");
+      assert(nvrows==8&&vsel[0]==1&&!std::strcmp(w(mrow[3].name)->text,"New"));
+      std::string gone=tree+"U\t222\t899\t-\tNew\n";gone.erase(gone.find("U\t222\t900\t-\tMira\n"),std::string("U\t222\t900\t-\tMira\n").size());
+      lists_feed(gone);assert(nvrows==7&&vsel[0]==0&&!vsel_member[0]);
+      // Left on the channel hides them; Right shows them again; Left on a person hides them and goes to the channel.
+      padx(kLeft);assert(nvrows==5&&vsel[0]==0&&!channel_open("222"));
+      padx(kRight);padx(kDown);assert(nvrows==7&&vsel[0]==1);
+      padx(kLeft);assert(nvrows==5&&vsel[0]==0);
+      // An empty channel: nothing to open, Cross joins it alone.
+      padx(kDown);assert(vsel[0]==1&&!std::strcmp(vsel_id[0],"223"));
+      padx(kTriangle);padx(kRight);assert(nvrows==5&&!channel_open("223"));
+      sent[0]=0;padx(kCross);assert(!std::strcmp(sent,"join 111 223"));vpend[0]=0;
+      // Each server keeps its open channels and its cursor: Overflow open, away to Co-op Club and back.
+      padx(kDown);padx(kDown);padx(kDown);assert(vsel[0]==4&&vtop[0]==1);
+      padx(kTriangle);assert(nvrows==8&&vsel[0]==4&&vtop[0]==1&&channel_open("226"));
+      padx(kSquare);assert(vmode==1);vsel[1]=0;padx(kDown);sent[0]=0;padx(kCross);assert(!std::strcmp(sent,"guild 112"));
+      lists_feed(std::string("L\t1\t2\t112\t226\tok\nV\t300\t0\t0\t64000\tLobby\t\nG\t111\t\t3\tNight Shift\nG\t112\t\t0\tCo-op Club\n"));
+      assert(vmode==0&&nvrows==1&&shows("Lobby"));
+      padx(kSquare);padx(kUp);sent[0]=0;padx(kCross);assert(!std::strcmp(sent,"guild 111")&&!std::strcmp(vsel_id[0],"226"));
+      lists_feed(gone);
+      assert(vmode==0&&nvrows==8&&vsel[0]==4&&channel_open("226")); // back on Overflow, still open
+      assert(shows("Overflow")&&shows("3 people below"));
+      vsel[1]=0;}
      // Servers: Square, the shown one marked; Cross shows another server's channels.
      padx(kSquare);assert(vmode==1);assert(shows("Servers"));assert(shows("Co-op Club"));assert(shows("Shown"));assert(shows("3 in voice"));assert(shows("No one in voice"));
      assert(!std::strcmp(w(hint_text[0])->text,"Show")&&!std::strcmp(w(hint_text[3])->text,"Friends")&&ends(w(mrow[0].avatar)->path,"hash_icon.png"));

@@ -13,17 +13,20 @@
 //       limit 0: no limit; who: the names of the people in it, comma-separated, "" when empty
 //   G <id> <icon_hash> <in_voice> <name>                           servers, in the account's order
 //   F <user_id> <guild_id|0> <channel_id> <avatar_key> <name> <where>   friends in a call (0: a DM call)
-// The encoder writes L, then V, G and F records while they fit: when space runs out the friends go
-// first, then servers, never the header.
+//   U <channel_id> <user_id> <flags> <name>                        ovl35: who is in each V channel, in the
+//       channel's join order. flags: m muted, d deafened, - neither; then L Go Live, C camera (optional)
+// The encoder writes L, then V, U, G and F records while they fit: when space runs out the friends go
+// first, then servers, then the people, never the header. Older panels skip U (unknown kind).
 #pragma once
 #include <stddef.h>
 #include <stdint.h>
 #include <string.h>
 
 #define OVL_LISTS_VERSION 1
-#define OVL_LISTS_MAX 12288 // bytes of lists.bin; the overlay worker reads no more
+#define OVL_LISTS_MAX 32768 // bytes of lists.bin; the overlay worker reads no more (12288 before ovl35)
 #define OVL_MAX_GUILDS 24
-#define OVL_MAX_CHANNELS 32
+#define OVL_MAX_CHANNELS 48 // the shown server's voice channels, in Discord's order (32 before ovl35)
+#define OVL_MAX_MEMBERS 96  // U records: the people in them
 #define OVL_MAX_FRIENDS 12
 #define OVL_JOIN_TIMEOUT_MS 25000 // voice.c gives up a join after 20 s: its reason normally comes first
 
@@ -36,6 +39,12 @@ typedef struct {
     char id[24], name[64], who[72];
     int users, limit, bitrate;
 } ovl_channel;
+
+// One person in one of the shown server's voice channels (U).
+typedef struct {
+    char channel[24], user[24], name[48];
+    char flags[4]; // "m", "d" or "-", then "L" / "C" when streaming / on camera
+} ovl_member;
 
 typedef struct {
     char user[24], guild[24], channel[24]; // guild "" (wire "0"): a DM call
@@ -53,6 +62,8 @@ typedef struct {
     int nv;
     ovl_friend f[OVL_MAX_FRIENDS];
     int nf;
+    ovl_member m[OVL_MAX_MEMBERS];
+    int nm;
 } ovl_lists;
 
 #ifdef __cplusplus
@@ -173,7 +184,7 @@ static inline int ovl_number(const char *s)
 // 0 otherwise (out untouched).
 static inline int ovl_lists_decode(const char *feed, ovl_lists *out)
 {
-    static ovl_lists next; // ~19 KB: off the small worker stacks (one decoder at a time)
+    static ovl_lists next; // tens of KB: off the small worker stacks (one decoder at a time)
     if (!feed || strncmp(feed, "L\t", 2) != 0)
         return 0;
     memset(&next, 0, sizeof next);
@@ -233,6 +244,14 @@ static inline int ovl_lists_decode(const char *feed, ovl_lists *out)
             ovl_field(&q, end, x->where, sizeof x->where);
             if (!x->channel[0])
                 next.nf--;
+        } else if (kind == 'U' && next.nm < OVL_MAX_MEMBERS) {
+            ovl_member *m = &next.m[next.nm++];
+            ovl_field(&q, end, m->channel, sizeof m->channel);
+            ovl_field(&q, end, m->user, sizeof m->user);
+            ovl_field(&q, end, m->flags, sizeof m->flags);
+            ovl_field(&q, end, m->name, sizeof m->name);
+            if (!m->channel[0] || !m->user[0])
+                next.nm--;
         }
     }
     if (!header)

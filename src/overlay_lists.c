@@ -1,5 +1,5 @@
 // SPDX-License-Identifier: AGPL-3.0-or-later
-// lists.bin v1, the overlay's join-with-rollback and its command arguments (overlay_lists.h).
+// lists.bin v1 (with ovl35's U records), the overlay's join-with-rollback and its command arguments (overlay_lists.h).
 // Pure C: no other part of the core, so tests/overlay_lists.c builds it alone.
 #include "overlay_lists.h"
 
@@ -101,6 +101,19 @@ int ovl_lists_encode(char *out, int cap, const ovl_lists *l)
         n = put_text(one, oc, n, c->name, 48);
         n = put_char(one, oc, n, '\t');
         n = put_text(one, oc, n, c->who, 64);
+        at = append(out, cap, at, one, n, &full);
+    }
+    // The people in them (ovl35): after the channels, before the servers.
+    for (int i = 0; !full && i < l->nm && i < OVL_MAX_MEMBERS; i++) {
+        const ovl_member *m = &l->m[i];
+        n = put_kind(one, oc, 'U');
+        n = put_text(one, oc, n, m->channel, 23);
+        n = put_char(one, oc, n, '\t');
+        n = put_text(one, oc, n, m->user, 23);
+        n = put_char(one, oc, n, '\t');
+        n = put_text(one, oc, n, m->flags[0] ? m->flags : "-", 3);
+        n = put_char(one, oc, n, '\t');
+        n = put_text(one, oc, n, m->name, 47);
         at = append(out, cap, at, one, n, &full);
     }
     for (int i = 0; !full && i < l->ng && i < OVL_MAX_GUILDS; i++) {

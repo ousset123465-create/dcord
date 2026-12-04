@@ -343,6 +343,17 @@ int vsel[kVoiceModes]={},vtop[kVoiceModes]={}; char vsel_id[kVoiceModes][24]={};
 char vpend[24]="",gpend[24]=""; // a join asked for (its channel), a server asked for
 std::uint64_t vpend_until=0,gpend_until=0;
 constexpr std::uint64_t kJoinFrames=60*30,kGuildFrames=60*4;
+// ovl35: the Channels list is a tree. Every voice channel of the server is a row (empty ones too); an
+// expanded one is followed by a row for each person in it (the core's U records, in join order).
+// Triangle (or Right / Left) expands and collapses; Cross joins the channel of the row. Channel ids
+// are global, so the set of expanded ones is each server's own and survives switching servers.
+constexpr int kExpandMax=48,kServerMemory=8;
+char vexp[kExpandMax][24]={}; int nvexp=0;  // expanded channels, oldest first
+struct VRow{int ch,mem;};                    // index into vlists.v, and into vlists.m (-1: the channel's own row)
+VRow vrows[OVL_MAX_CHANNELS+OVL_MAX_MEMBERS]; int nvrows=0;
+char vsel_member[24]="";                     // the selected person row's user ("" on a channel row)
+struct ServerPick{char guild[24],chan[24];}; // the channel last selected in each server, newest first
+ServerPick vpicks[kServerMemory]={};
 
 // The panel.
 char timer_shown[16]="\x01"; // the timer's text now
@@ -1126,8 +1137,56 @@ void layout_rows(Builder& b,int layout){
 }
 
 // The Voice tab (lists.bin): how many rows the list shown has, a row's id (its selection is kept by it).
-int vcount(int mode=-1){if(mode<0)mode=vmode;return mode==0?vlists.nv:mode==1?vlists.ng:vlists.nf;}
-const char* vid(int mode,int i){return mode==0?vlists.v[i].id:mode==1?vlists.g[i].id:vlists.f[i].user;}
+// Channels: the tree's rows (vrows); a person's row has its channel's id (vsel_member tells them apart).
+int vcount(int mode=-1){if(mode<0)mode=vmode;return mode==0?nvrows:mode==1?vlists.ng:vlists.nf;}
+const char* vid(int mode,int i){return mode==0?vlists.v[vrows[i].ch].id:mode==1?vlists.g[i].id:vlists.f[i].user;}
+const char* vrow_member(int i){return vrows[i].mem>=0?vlists.m[vrows[i].mem].user:"";}
+bool channel_open(const char* id){
+    for(int i=0;i<nvexp;i++)if(!std::strcmp(vexp[i],id))return true;
+    return false;
+}
+void set_channel_open(const char* id,bool on){
+    int at=-1;
+    for(int i=0;i<nvexp;i++)if(!std::strcmp(vexp[i],id))at=i;
+    if(on==(at>=0)||!id[0]||std::strlen(id)>=sizeof vexp[0])return;
+    if(!on){for(int i=at;i+1<nvexp;i++)std::memcpy(vexp[i],vexp[i+1],sizeof vexp[0]);--nvexp;return;}
+    if(nvexp==kExpandMax){for(int i=0;i+1<nvexp;i++)std::memcpy(vexp[i],vexp[i+1],sizeof vexp[0]);--nvexp;} // the oldest closes
+    std::snprintf(vexp[nvexp++],sizeof vexp[0],"%s",id);
+}
+// The rows of the Channels tree from vlists and the expanded set.
+void build_vrows(){
+    nvrows=0;
+    for(int c=0;c<vlists.nv;c++){
+        vrows[nvrows++]={c,-1};
+        if(!channel_open(vlists.v[c].id))continue;
+        for(int m=0;m<vlists.nm;m++)
+            if(!std::strcmp(vlists.m[m].channel,vlists.v[c].id))vrows[nvrows++]={c,m};
+    }
+}
+// The Channels row of a channel (and a person in it, "" for the channel's own row); -1 when gone.
+int find_vrow(const char* chan,const char* member){
+    for(int i=0;i<nvrows;i++)
+        if(!std::strcmp(vid(0,i),chan)&&!std::strcmp(vrow_member(i),member))return i;
+    return -1;
+}
+void remember_vsel(int i){
+    if(i<0||i>=nvrows)return;
+    std::snprintf(vsel_id[0],sizeof vsel_id[0],"%s",vid(0,i));
+    std::snprintf(vsel_member,sizeof vsel_member,"%s",vrow_member(i));
+}
+// Each server's last selected channel, so coming back to it lands where the user was.
+void remember_server_pick(){
+    if(!vlists.guild[0]||!vsel_id[0][0])return;
+    int at=kServerMemory-1;
+    for(int i=0;i<kServerMemory;i++)if(!std::strcmp(vpicks[i].guild,vlists.guild)){at=i;break;}
+    for(int i=at;i>0;i--)vpicks[i]=vpicks[i-1];
+    std::snprintf(vpicks[0].guild,sizeof vpicks[0].guild,"%s",vlists.guild);
+    std::snprintf(vpicks[0].chan,sizeof vpicks[0].chan,"%s",vsel_id[0]);
+}
+const char* server_pick(const char* guild){
+    for(const ServerPick& p:vpicks)if(p.guild[0]&&!std::strcmp(p.guild,guild))return p.chan;
+    return "";
+}
 const char* guild_name(const char* id){
     for(int i=0;i<vlists.ng;i++)if(!std::strcmp(vlists.g[i].id,id))return vlists.g[i].name;
     return "";
@@ -1155,7 +1214,11 @@ void voice_head(Builder& b,bool wait){
     }else std::snprintf(title,sizeof title,"%s",vmode==1?"Servers":"Friends in a call");
     if(!wait&&!std::strncmp(status,"error:",6))std::snprintf(sub,sizeof sub,"Couldn't join: %s",status+6);
     else if(!wait&&(vpend[0]||!std::strcmp(status,"joining")))std::snprintf(sub,sizeof sub,"Joining\xe2\x80\xa6");
-    else if(vmode==0)std::snprintf(sub,sizeof sub,"Voice channels");
+    else if(vmode==0){ // where the cursor is (a list of 20+), and what Triangle does
+        if(!vlists.nv)std::snprintf(sub,sizeof sub,"Voice channels");
+        else{
+            const int at=nvrows?vrows[vsel[0]<nvrows?vsel[0]:nvrows-1].ch:0;
+            std::snprintf(sub,sizeof sub,"%d of %d \xc2\xb7 Triangle: who is in",at+1,vlists.nv);}}
     else if(vmode==1)std::snprintf(sub,sizeof sub,"Cross shows a server's channels");
     else std::snprintf(sub,sizeof sub,vlists.nf==1?"%d friend":"%d friends",vlists.nf);
     b.set_text(head_title,title);b.set_text(head_sub,sub);
@@ -1174,14 +1237,24 @@ int voice_rows(Builder& b){
         const int at=top+i;MsgRow& r=mrow[i];
         if(row_mine[i]){row_mine[i]=false;b.set_rect(r.text,{kRowX+112,kChatY+kChatStep*i+66,kRowW-112-20,44});}
         char when[32]="",text[96]="";const char* name="";bool mark=false;
-        if(vmode==0){
-            const ovl_channel& c=vlists.v[at];name=c.name;
+        if(vmode==0&&vrows[at].mem>=0){ // a person in an expanded channel
+            const ovl_member& m=vlists.m[vrows[at].mem];const ovl_channel& c=vlists.v[vrows[at].ch];name=m.name;
+            const MediaFlags f=decode_person_flags(m.flags);
+            std::snprintf(when,sizeof when,"%s",f.live?"LIVE":f.cam?"CAM":f.base=='d'?"Deafened":f.base=='m'?"Muted":"");
+            std::snprintf(text,sizeof text,"in %s",c.name);
             mark=vlists.current[0]&&!std::strcmp(c.id,vlists.current);
+            set_key_avatar(b,r.avatar,"");
+        }else if(vmode==0){
+            const ovl_channel& c=vlists.v[vrows[at].ch];name=c.name;
+            mark=vlists.current[0]&&!std::strcmp(c.id,vlists.current);
+            // The count always shows (an empty channel says 0), so a 20-channel list reads at a glance.
             if(mark)std::snprintf(when,sizeof when,"In call");
             else if(vpend[0]&&!std::strcmp(c.id,vpend))std::snprintf(when,sizeof when,"Joining\xe2\x80\xa6");
             else if(c.limit)std::snprintf(when,sizeof when,"%d/%d",c.users,c.limit);
-            else if(c.users)std::snprintf(when,sizeof when,"%d",c.users);
-            std::snprintf(text,sizeof text,"%s",c.who[0]?c.who:"No one here");
+            else std::snprintf(when,sizeof when,"%d",c.users);
+            if(!c.users)std::snprintf(text,sizeof text,"Empty \xc2\xb7 Cross joins");
+            else if(channel_open(c.id))std::snprintf(text,sizeof text,c.users==1?"1 person below":"%d people below",c.users);
+            else std::snprintf(text,sizeof text,"%s",c.who);
             art(b,r.avatar,"headphones");
         }else if(vmode==1){
             const ovl_guild& g=vlists.g[at];name=g.name;
@@ -1594,6 +1667,7 @@ void reset(){
     page=scroll=men_sel=men_top=0;men_id[0]=last_focus[0]=pend_chan[0]=0;pend_until=0;reveal=0;pill_x=-1;slide_t=99;
     std::memset(&vlists,0,sizeof vlists);lists_ok=false;vmode=0;vpend[0]=gpend[0]=0;vpend_until=gpend_until=0;
     for(int m=0;m<kVoiceModes;m++){vsel[m]=vtop[m]=0;vsel_id[m][0]=0;}
+    nvexp=nvrows=0;vsel_member[0]=0;for(ServerPick& p:vpicks)p.guild[0]=p.chan[0]=0;
     tabs_bg=tab_on=tab_badge=tab_count=head_icon=head_title=head_sub=men_focus=in_field=in_text=in_kb=empty_text=nullptr;
     for(void*& w:page_word)w=nullptr;
     for(MsgRow& r:mrow)r=MsgRow{};
@@ -2024,24 +2098,53 @@ void men_pad(std::uint32_t down,Builder& b){
 // Voice: Square cycles channels / servers / friends; up/down select; Cross joins that channel (or that
 // friend's call), or on Servers shows that server's channels. The core does the leave and the join and
 // goes back to the call we were in when the new one fails (overlay.log says why).
+// Channels (ovl35): Triangle expands or collapses the selected channel (on a person: their channel);
+// Right expands, Left collapses. The selection stays on that channel's row and the window does not
+// jump: only when the row would leave the four shown does it scroll (voice_clamp).
+bool voice_tree_pad(std::uint32_t down,Builder& b){
+    if(vmode!=0||!nvrows||!(down&(kTriangle|kLeft|kRight)))return false;
+    int& sel=vsel[0];
+    if(sel>=nvrows)sel=nvrows-1;
+    const VRow row=vrows[sel];
+    const ovl_channel& c=vlists.v[row.ch];
+    const bool open_now=channel_open(c.id);
+    const bool want=(down&kTriangle)?!open_now:(down&kRight)!=0;
+    if(want==open_now||(want&&!c.users)){ // nothing to show, or already so
+        if(!want&&row.mem>=0){sel=find_vrow(c.id,"");remember_vsel(sel);render(b);}
+        return true;}
+    set_channel_open(c.id,want);
+    build_vrows();
+    sel=find_vrow(c.id,"");if(sel<0)sel=0; // on the channel's own row either way
+    remember_vsel(sel);
+    render(b);
+    return true;
+}
+
 void voice_pad(std::uint32_t down,Builder& b){
     if(down&kSquare){vmode=(vmode+1)%kVoiceModes;render(b);return;}
+    if(voice_tree_pad(down,b))return;
     const int n=vcount();int& sel=vsel[vmode];
     const int move=((down&kDown)?1:0)-((down&kUp)?1:0);
     if(move&&n){
         const int to=sel+move<0?0:sel+move>=n?n-1:sel+move;
-        if(to!=sel){sel=to;std::snprintf(vsel_id[vmode],sizeof vsel_id[vmode],"%s",vid(vmode,sel));render(b);}}
+        if(to!=sel){
+            sel=to;
+            if(vmode==0)remember_vsel(sel);else std::snprintf(vsel_id[vmode],sizeof vsel_id[vmode],"%s",vid(vmode,sel));
+            render(b);}}
     if(!(down&kCross)||!n||sel>=n||voice_loading())return;
     char command[64];
     if(vmode==1){
         const ovl_guild& g=vlists.g[sel];
         if(std::snprintf(command,sizeof command,"guild %s",g.id)>=48)return; // cmd.bin holds 47
         b.send(command);
+        remember_server_pick(); // the server we leave: where its cursor was
         std::snprintf(gpend,sizeof gpend,"%s",g.id);gpend_until=frame_now+kGuildFrames;
-        vmode=0;vsel[0]=vtop[0]=0;vsel_id[0][0]=0;
+        vmode=0;vsel[0]=vtop[0]=0;vsel_member[0]=0;
+        std::snprintf(vsel_id[0],sizeof vsel_id[0],"%s",server_pick(g.id)); // found again when its lists come
         render(b);return;}
+    // Channels: the row's channel (a person's row joins where they are), empty ones too.
     const char* guild=vmode==0?vlists.guild:vlists.f[sel].guild;
-    const char* chan=vmode==0?vlists.v[sel].id:vlists.f[sel].channel;
+    const char* chan=vmode==0?vid(0,sel):vlists.f[sel].channel;
     if(!chan[0]||(vlists.current[0]&&!std::strcmp(chan,vlists.current)))return; // already in it
     if(std::snprintf(command,sizeof command,"join %s %s",guild[0]?guild:"0",chan)>=48)return; // cmd.bin holds 47
     b.send(command);
@@ -2167,7 +2270,16 @@ void on_lists(const char* feed,Builder& b){
     if(!ovl_lists_decode(feed,&vlists))return;
     lists_ok=true;
     overlay::hook_diag::stage(overlay::hook_diag::lists_feed,4); // parsed; reconcile selection
-    for(int m=0;m<kVoiceModes;m++){
+    { // Channels (a tree): the same person's row, else their channel's; it keeps its place in the window.
+        const int offset=vsel[0]-vtop[0];
+        build_vrows();
+        int found=vsel_id[0][0]?find_vrow(vsel_id[0],vsel_member):-1;
+        if(found<0&&vsel_id[0][0]&&vsel_member[0]){found=find_vrow(vsel_id[0],"");vsel_member[0]=0;} // they left: their channel
+        if(found>=0){vsel[0]=found;vtop[0]=found-offset>0?found-offset:0;}
+        else if(vsel_id[0][0]){vsel[0]=vtop[0]=0;vsel_id[0][0]=vsel_member[0]=0;} // it went: back to the top
+        if(vsel[0]>=nvrows)vsel[0]=nvrows>0?nvrows-1:0;
+    }
+    for(int m=1;m<kVoiceModes;m++){
         int found=-1;
         for(int i=0;vsel_id[m][0]&&i<vcount(m);i++)if(!std::strcmp(vid(m,i),vsel_id[m])){found=i;break;}
         if(found>=0)vsel[m]=found;

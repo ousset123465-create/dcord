@@ -125,7 +125,7 @@ std::uint32_t app_handle=0,root_scene_handle=0,scene_handle=0,scene_root_handle=
 bool removal_requested=false,cleanup_retry_used=false;
 constexpr std::size_t text_limit=2048;      // text.bin, bytes
 constexpr std::size_t chat_limit=16384;     // chat.bin, bytes
-constexpr std::size_t lists_limit=12288;    // lists.bin, bytes (src/overlay_lists.h OVL_LISTS_MAX)
+constexpr std::size_t lists_limit=32768;    // lists.bin, bytes (src/overlay_lists.h OVL_LISTS_MAX; 12288 before ovl35)
 char last_text[text_limit]{};                // UI thread only
 char last_chat[chat_limit]{};                // UI thread only
 char last_lists[lists_limit]{};              // UI thread only

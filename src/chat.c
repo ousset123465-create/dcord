@@ -41,7 +41,6 @@ static long next_event; // sequence number of the next event
 #define CHAT_MEMBER_PER_MIN 40      // op 8 a minute at most: the gateway takes 120 sends in all
 #define CHAT_WANT_MAX 64            // ids on screen the app names at once
 #define CHAT_WANT_PANEL 100         // ... and the in-game panel's Voice tab
-#define CHAT_WANT_PANEL_ROOM 4      // ... of one voice channel there
 #define CHAT_MEMBER_ASKED_MAX 4096  // ids asked for this session
 #define CHAT_MEMBER_GUILDS 128      // servers with counters
 typedef struct {
@@ -1732,7 +1731,7 @@ static void count_in_voice(ovl_lists *out, cJSON *voice)
 
 int chat_lists_snapshot(const char *guild_id, ovl_lists *out)
 {
-    out->ng = out->nv = out->nf = 0;
+    out->ng = out->nv = out->nf = out->nm = 0;
     out->guild[0] = 0;
     pthread_mutex_lock(&lock);
     if (!tree) {
@@ -1771,7 +1770,9 @@ int chat_lists_snapshot(const char *guild_id, ovl_lists *out)
     cJSON_ArrayForEach(c, cJSON_GetObjectItem(tree, "users"))
         idset_add(&named, c->string);
     keep_ids(&friends, cJSON_GetObjectItem(tree, "friends"));
-    // The shown server's voice channels, in Discord's order, with who is in each.
+    // The shown server's voice channels, in Discord's order, with who is in each. Every room the
+    // account can see is a candidate, empty ones too; when there are more than OVL_MAX_CHANNELS the
+    // first ones in Discord's order are kept (ovl35: before, the cap fell on the tree's order).
     long order[OVL_MAX_CHANNELS];
     cJSON *shown = asked ? asked : first; // the asked server, else the first one
     if (shown) {
@@ -1779,9 +1780,14 @@ int chat_lists_snapshot(const char *guild_id, ovl_lists *out)
         cJSON_ArrayForEach(c, cJSON_GetObjectItem(shown, "rooms"))
         {
             const char *id = str(c, "id");
-            if (!id || strlen(id) >= sizeof out->v[0].id || out->nv >= OVL_MAX_CHANNELS)
+            if (!id || strlen(id) >= sizeof out->v[0].id)
                 continue;
             const long key = room_order(shown, c);
+            if (out->nv >= OVL_MAX_CHANNELS) {
+                if (order[out->nv - 1] <= key)
+                    continue; // after the last one kept
+                out->nv--;    // the last one kept gives its place
+            }
             int at = out->nv++;
             for (; at > 0 && order[at - 1] > key; at--) { // insertion sort: a few dozen rooms at most
                 order[at] = order[at - 1];
@@ -1794,21 +1800,36 @@ int chat_lists_snapshot(const char *guild_id, ovl_lists *out)
             snprintf(o->name, sizeof o->name, "%s", str(c, "name") ? str(c, "name") : "Voice");
             o->limit = (int)json_int(c, "user_limit", 0);
             o->bitrate = (int)json_int(c, "bitrate", 0);
+        }
+        // Who is in each (the count, the short "who" line, and one U record a person, in join order).
+        for (int i = 0; i < out->nv; i++) {
+            ovl_channel *o = &out->v[i];
             size_t used = 0;
             int names = 0, full = 0; // shown in who; the rest are "+N"
-            cJSON_ArrayForEach(s, cJSON_GetObjectItem(voice, id))
+            cJSON_ArrayForEach(s, cJSON_GetObjectItem(voice, o->id))
             {
                 o->users++;
-                if (full)
-                    continue; // only the count goes on: no name is looked up for nobody to read
                 const char *uid = str(s, "user_id");
-                if (asked && names < CHAT_WANT_PANEL_ROOM && n_want_panel < CHAT_WANT_PANEL && uid &&
-                    strlen(uid) < sizeof want_panel[0] && named.ok && !idset_has(&named, uid) && !was_asked(uid)) {
+                if (asked && n_want_panel < CHAT_WANT_PANEL && uid && strlen(uid) < sizeof want_panel[0] && named.ok &&
+                    !idset_has(&named, uid) && !was_asked(uid)) {
                     snprintf(want_panel[n_want_panel++], sizeof want_panel[0], "%s", uid);
                     members_wanted = 1;
                 }
-                const int w = snprintf(o->who + used, sizeof o->who - used, "%s%s", names ? ", " : "",
-                                       display_name(str(s, "user_id")));
+                if (uid && out->nm < OVL_MAX_MEMBERS && strlen(uid) < sizeof out->m[0].user) {
+                    ovl_member *m = &out->m[out->nm++];
+                    memset(m, 0, sizeof *m);
+                    snprintf(m->channel, sizeof m->channel, "%s", o->id);
+                    snprintf(m->user, sizeof m->user, "%s", uid);
+                    snprintf(m->name, sizeof m->name, "%s", display_name(uid));
+                    const int deaf = cJSON_IsTrue(cJSON_GetObjectItem(s, "self_deaf")) || cJSON_IsTrue(cJSON_GetObjectItem(s, "deaf"));
+                    const int mute = cJSON_IsTrue(cJSON_GetObjectItem(s, "self_mute")) || cJSON_IsTrue(cJSON_GetObjectItem(s, "mute"));
+                    snprintf(m->flags, sizeof m->flags, "%c%s%s", deaf ? 'd' : mute ? 'm' : '-',
+                             cJSON_IsTrue(cJSON_GetObjectItem(s, "self_stream")) ? "L" : "",
+                             cJSON_IsTrue(cJSON_GetObjectItem(s, "self_video")) ? "C" : "");
+                }
+                if (full)
+                    continue; // only the count goes on
+                const int w = snprintf(o->who + used, sizeof o->who - used, "%s%s", names ? ", " : "", display_name(uid));
                 if (w > 0 && used + (size_t)w + 5 < sizeof o->who) { // room left for " +NN"
                     used += (size_t)w;
                     names++;

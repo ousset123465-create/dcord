@@ -338,6 +338,23 @@ static void test_chat(void)
     assert(chat_call_people("51", call, sizeof call, people, 4) == 1 && !strcmp(people[0].id, "20"));
     dispatch("VOICE_STATE_UPDATE", "{\"user_id\":\"20\",\"guild_id\":\"900\",\"channel_id\":null}");
     dispatch("VOICE_STATE_UPDATE", "{\"user_id\":\"21\",\"guild_id\":\"900\",\"channel_id\":null}");
+    // ovl35, the Voice tab: every voice channel of the server, the empty one too, in Discord's order,
+    // and one U record a person (with their mute state) for the panel's expanded rows.
+    {
+        static ovl_lists lists;
+        dispatch("VOICE_STATE_UPDATE", "{\"user_id\":\"12\",\"guild_id\":\"900\",\"channel_id\":\"52\",\"self_deaf\":true,\"self_stream\":true}");
+        assert(chat_lists_snapshot("900", &lists) == 1 && !strcmp(lists.guild, "900"));
+        assert(lists.nv == 2 && !strcmp(lists.v[0].id, "52") && !strcmp(lists.v[1].id, "51"));
+        assert(lists.v[0].users == 2 && lists.v[1].users == 0 && lists.v[1].limit == 4 && !lists.v[1].who[0]);
+        assert(!strcmp(lists.v[1].name, "Empty room"));
+        assert(lists.nm == 2 && !strcmp(lists.m[0].channel, "52") && !strcmp(lists.m[0].user, "10") && !strcmp(lists.m[0].name, "ana"));
+        assert(!strcmp(lists.m[0].flags, "m") && /* muted in the order test above */ !strcmp(lists.m[1].user, "12") && !strcmp(lists.m[1].flags, "dL"));
+        static char feed[OVL_LISTS_MAX];
+        static ovl_lists back;
+        assert(ovl_lists_encode(feed, sizeof feed, &lists) > 0 && ovl_lists_decode(feed, &back));
+        assert(back.nv == 2 && back.nm == 2 && strstr(feed, "V\t51\t0\t4\t") && strstr(feed, "U\t52\t12\tdL\tcy\n"));
+        dispatch("VOICE_STATE_UPDATE", "{\"user_id\":\"12\",\"guild_id\":\"900\",\"channel_id\":null}");
+    }
 
     // Our request is accepted: friends now. Ben's request is withdrawn.
     dispatch("RELATIONSHIP_ADD", "{\"id\":\"12\",\"type\":1,\"user\":{\"id\":\"12\",\"username\":\"cy\"}}");
