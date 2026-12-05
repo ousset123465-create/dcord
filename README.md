@@ -48,6 +48,16 @@ Compared with upstream dcord. Each line carries a status:
 
 - **Firmware 13.60 support**: the overlay loads into the 13.60 system UI. Upstream's targets 13.00. [verified on console]
 - **Voice panel**: a Voice tab with voice channels, servers and friends who are in a call. [unverified]
+- **Stable call order** (new in ovl35): people stay in the order they joined; talking, muting or a camera no longer moves
+  anyone, and the cursor stays on its person. [unverified]
+- **Voice channels as a tree** (new in ovl35): every voice channel is listed with its count, empty ones included and
+  joinable with Cross; Triangle opens a channel to show who is in it. [unverified]
+- **Friend Activity tab** (new in ovl35): friends in voice and where they are, with a profile card; a channel you cannot
+  see shows as "Server · In a voice channel". [unverified]
+- **Friends tab** (new in ovl35): online friends and recent DMs first, offline dimmed; Cross opens the chat, Square calls.
+  [unverified]
+- **Names never garbled** (new in ovl35): a long name cut in the middle of a UTF-8 character no longer shows garbage.
+  [unverified]
 - **Switch voice channel without leaving the game**: pick a channel, Cross joins it. Two switches are on record. [verified on console]
 - **Switch server without leaving the game**: the same tab lists your servers. [unverified]
 - **Controller focus on 13.60**: the open panel takes the controller, checks that a button press really reaches it, and tries a
@@ -88,7 +98,7 @@ Compared with upstream dcord. Each line carries a status:
 - **Quality Auto / 720p / 1080p** (R1). Auto steps up and down with how well the console keeps up. 720p decoding is on
   record, 1080p is not. [unverified]
 - **Full-screen camera**: L1 on a person with a camera on. [unverified]
-- **Big calls** (new after ovl26, not in the released build): more than 12 people are pages (L2 / R2), cameras first, nobody
+- **Big calls** (new in ovl27): more than 12 people are pages (L2 / R2), cameras first, nobody
   behind a "+N". At most 4 cameras are decoded at once (`VLIVE_BUDGET` in `src/video_live.h`); on a page with more they take
   turns, the rest keep their last picture. L1 opens any of them full screen. Host tests with 20 and 40 people. [unverified]
 - **Vertical video stays upright**: the picture is turned the way its sender says. [unverified]
@@ -96,6 +106,8 @@ Compared with upstream dcord. Each line carries a status:
 - **Video off switch**: Settings, Voice, Video feeds: Off, Thumbnails only (default) or Full. [unverified]
 - **Video stops when the app is not in front**; the call's sound stays on. [verified on console]
 - Decoding is **software** (FFmpeg in the core), not the console's hardware decoder. Its load next to a game was not measured.
+  A hardware decode experiment is in the build behind the prefs `video_hwdec` and `video_yuv_shader`, off by default; it was
+  never used in a real call. [experimental]
 
 ### Voice
 
@@ -124,18 +136,19 @@ Tested only on FW 13.60 (CFI-1215A). Everything not marked verified is untested 
 
 ## What is verified and what is not
 
-The released build is **ovl26** (`0.6.0-alpha.2-dev+g3d76169-ovl26`).
+The released build is **ovl35** (`0.6.0-alpha.2-dev+gb09c978-ovl35`).
 
-**ovl26 has now been launched and runs on the FW 13.60 test console (CFI-1215A)** (2026-12-03). It was installed and read
-back first (257 files, 0 mismatches). The owner reports that it works; the console's core.log shows the running core report
-`0.6.0-alpha.2-dev+g3d76169-ovl26`, connect to Discord and stay up, with no error or crash lines. **That is all this
-confirms.** No individual feature below was tested on ovl26 yet, so every feature tag in this document is unchanged. The
-"Seen on a console" column is what the logs of *earlier* builds of this fork show on the same FW
-13.60 console. Treat everything in the last column as unproven.
+**ovl35 was installed on the FW 13.60 test console (CFI-1215A) and read back (257 files, 0 mismatches), but has not been
+launched.** Its five overlay changes pass tests on a PC; **how they look is visually unverified**, because the overlay is
+drawn by the PS5's system UI. Dcord must be closed and opened again to pick up a new build. The previous release, ovl26,
+was launched on the same console (2026-12-03): the core connected to Discord and stayed up with no error lines. The
+"Seen on a console" column is what the logs of *earlier* builds of this fork show on the same FW 13.60 console. Treat
+everything in the last column as unproven.
 
 | Feature | Seen on a FW 13.60 console | Unverified |
 |---|---|---|
-| **ovl26 launches and runs** | **Yes, ovl26 itself (2026-12-03):** core reports `...g3d76169-ovl26`, gateway READY, events flowing, no errors in its log | Everything below, on ovl26 |
+| **ovl35 overlay changes** (call order, channel tree, Friend Activity, Friends, UTF-8 names) | No: installed and read back only | All of it, and how it looks |
+| **Launches and runs** | ovl26 (2026-12-03): core reports `...g3d76169-ovl26`, gateway READY, events flowing, no errors in its log | ovl35 has not been launched |
 | Core starts, stays connected to Discord | Yes (ovl21, ovl22, ovl24) | QR sign-in on this build |
 | Hearing a voice call, end-to-end encrypted | Yes (ovl21, ovl22, ovl24; one call with 25 other people on ovl21). On ovl22 the sound was lost twice until a rejoin | The fixes since then: ovl23 and ovl24 for lost calls, ovl26 for crackling |
 | Your microphone in a call | Packets from a USB headset's microphone were sent (ovl24) | How it sounds to others; gain levels; other microphones |
@@ -179,7 +192,8 @@ Details and known problems: [RELEASE-NOTES.md](RELEASE-NOTES.md).
    Not `/data/homebrew/PPSA99072/PPSA99072/eboot.bin`.
 7. Set permissions **777, recursive**, on `/data/homebrew/PPSA99072`.
 8. Open **Dcord** on the home screen. Scan the QR code with the Discord mobile app (Settings, Scan QR Code).
-9. Check the version in Settings, About: `0.6.0-alpha.2-dev+g3d76169-ovl26`.
+9. Check the version in Settings, About: `0.6.0-alpha.2-dev+gb09c978-ovl35`. If Dcord was already running, close it and open
+   it again first: a running Dcord keeps the old build.
 
 Every check, the back-up and the roll-back: **[INSTALL.md](INSTALL.md)**.
 
@@ -243,7 +257,7 @@ Linux (or WSL) with clang 18, cmake and ninja. Toolchain details: [tools/build/R
 
 ```sh
 git clone https://github.com/ousset123465-create/dcord && cd dcord
-git checkout 3d76169             # the commit the ovl26 binaries were built from
+git checkout b09c978             # the commit the ovl35 binaries were built from
 make deps                        # pinned PS5 payload SDK and libraries
 make dave                        # Discord's end-to-end encryption library, patched (slow, once)
 make ffmpeg                      # H.264 for received video, AAC for the AirPods microphone
@@ -256,7 +270,7 @@ make test && make -C overlay test
 ```
 
 Without `make dave` the build still passes, but every voice call fails. Without `make ffmpeg` received video is not
-decoded. The release itself was built with `tools/build/build26.sh` and `stage26.sh`. `make test` is known to stop at
+decoded. The release itself was built with `tools/build/build35.sh` and `stage35.sh`. `make test` is known to stop at
 `game-audio-tsan-test` on hosts with address randomisation on.
 
 | Part | Folder | What it does |
