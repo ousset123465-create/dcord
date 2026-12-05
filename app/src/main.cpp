@@ -27,6 +27,7 @@
 #include "gfx/renderer.hpp"
 #include "gfx/yuv_pass.hpp"
 #include "gfx/yuv_video.hpp"
+#include "../../src/video_upload.h"
 #include "platform/ps5/audio_out.hpp"
 #include "platform/ps5/display_egl.hpp"
 #include "platform/ps5/ime.hpp"
@@ -586,6 +587,22 @@ int main()
     // Live camera tiles (src/video_policy.h): two textures per tile like the viewer (an upload
     // never rewrites the one a frame in flight may read), freed when the tile goes.
     std::map<std::string, VideoTextures> thumb_tex;
+    // Tile pictures waiting for their upload (src/video_upload.h): only the newest per tile, uploaded
+    // while the frame's tile budget lasts (VUP_BUDGET_US, less what the watched stream's upload took).
+    struct ThumbPending
+    {
+        discord::Client::VideoFrame f;
+        vup_item it{};
+    };
+    std::map<std::string, ThumbPending> thumb_pending;
+    vup_cost vup;
+    vup_cost_init(&vup);
+    struct
+    {
+        std::int64_t window_us = 0;
+        unsigned frames = 0, uploads = 0, coalesced = 0, deferred = 0, over = 0;
+        std::uint64_t max_us = 0, watch_max_us = 0;
+    } vup_log;
     startup.mark("client-setup", sys::monotonic_us());
     ps5::Pad pad;
     pad.open();
@@ -866,6 +883,7 @@ int main()
             yuv_probed = probe.r8 && probe.rg8 && probe.pass_ok ? 1 : 0;
             client.set_yuv_supported(yuv_probed == 1);
         }
+        std::int64_t watch_upload_us = 0; // the watched stream's upload this frame
         {
             std::string watched;
             const discord::VideoViewer::State vs = client.video_state(watched);
@@ -879,7 +897,7 @@ int main()
                                       : video_frame.rgba.size() >=
                                             static_cast<std::size_t>(video_frame.width) * video_frame.height * 4))
             {
-                const std::int64_t up0 = video_frame.hw ? sys::monotonic_us() : 0;
+                const std::int64_t up0 = sys::monotonic_us();
                 if (video_frame.yuv) // prefs video_yuv_shader: planes + the GPU pass into the same two textures
                     yuv_into(video_frame, video_tex.tex, video_tex.front, video_tex.w, video_tex.h, video_planes);
                 else if (video_frame.width != video_tex.w || video_frame.height != video_tex.h || !video_tex.tex[0])
@@ -899,8 +917,10 @@ int main()
                 video_tex.seq = video_frame.seq;
                 video_tex.src_w = video_frame.src_width;
                 video_tex.src_h = video_frame.src_height;
+                const std::int64_t up1 = sys::monotonic_us();
+                watch_upload_us = up1 - up0; // the tiles' budget this frame is what is left (video_upload.h)
                 if (video_frame.hw)
-                    hw_uploaded(video_frame, up0, sys::monotonic_us(), false);
+                    hw_uploaded(video_frame, up0, up1, false);
             }
             snapshot.video.user_id = watched;
             snapshot.video.state = static_cast<int>(vs);
@@ -936,31 +956,88 @@ int main()
             hw_uploaded(hw_test_frame, up0, sys::monotonic_us(), true);
         }
         {
+            // Tile pictures (src/video_upload.h): a newer picture replaces one still waiting; this frame
+            // uploads only what fits its tile budget, the longest waiting first, so a frame never
+            // carries every tile's 12.5 ms upload at once and no tile starves another.
             for (discord::Client::VideoFrame &f : client.take_thumb_frames())
             {
                 if (f.width <= 0 || f.rgba.size() < static_cast<std::size_t>(f.width) * f.height * 4)
                     continue;
-                VideoTextures &t = thumb_tex[f.user_id];
-                if (f.width != t.w || f.height != t.h || !t.tex[0])
+                ThumbPending &p = thumb_pending[f.user_id];
+                vup_log.coalesced += p.it.pending ? 1u : 0u;
+                vup_arrive(&p.it, static_cast<std::uint32_t>(f.width) * static_cast<std::uint32_t>(f.height) * 4u, 0);
+                p.f = std::move(f);
+            }
+            {
+                std::string keys[VUP_MAX];
+                vup_item items[VUP_MAX];
+                int n = 0;
+                for (auto &kv : thumb_pending)
+                    if (kv.second.it.pending && n < VUP_MAX)
+                        keys[n] = kv.first, items[n++] = kv.second.it;
+                const double budget = watch_upload_us >= static_cast<std::int64_t>(VUP_BUDGET_US)
+                                          ? 0.0
+                                          : static_cast<double>(VUP_BUDGET_US) - static_cast<double>(watch_upload_us);
+                int done[VUP_MAX];
+                double planned = 0.0;
+                const int k = vup_plan(items, n, &vup, budget, done, &planned);
+                std::uint64_t spent = 0;
+                for (int j = 0; j < k; ++j)
                 {
-                    for (std::uint32_t &x : t.tex)
+                    discord::Client::VideoFrame &f = thumb_pending[keys[done[j]]].f;
+                    VideoTextures &t = thumb_tex[f.user_id];
+                    const std::int64_t u0 = sys::monotonic_us();
+                    if (f.width != t.w || f.height != t.h || !t.tex[0])
                     {
-                        if (x)
-                            renderer.batch().destroy_texture(x);
-                        x = renderer.batch().create_texture(f.width, f.height, f.rgba.data());
+                        for (std::uint32_t &x : t.tex)
+                        {
+                            if (x)
+                                renderer.batch().destroy_texture(x);
+                            x = renderer.batch().create_texture(f.width, f.height, f.rgba.data());
+                        }
+                        t.w = f.width;
+                        t.h = f.height;
                     }
-                    t.w = f.width;
-                    t.h = f.height;
+                    else
+                    {
+                        t.front ^= 1;
+                        renderer.batch().update_texture(t.tex[t.front], f.width, f.height, f.rgba.data());
+                    }
+                    const std::uint64_t us = static_cast<std::uint64_t>(sys::monotonic_us() - u0);
+                    vup_learn(&vup, items[done[j]].bytes, us);
+                    spent += us;
+                    t.seq = f.seq;
+                    t.live = true;
                 }
-                else
+                vup_frame_end(items, n, done, k);
+                for (int i = 0; i < n; ++i)
+                    thumb_pending[keys[i]].it = items[i];
+                // [VUP] every 2 s: what the tiles cost per frame on this console (the model's seed is a guess).
+                const std::int64_t now_us = sys::monotonic_us();
+                vup_log.frames++;
+                vup_log.uploads += static_cast<unsigned>(k);
+                vup_log.deferred += static_cast<unsigned>(n - k);
+                vup_log.over += spent > VUP_BUDGET_US && k > 1 ? 1u : 0u;
+                vup_log.max_us = std::max(vup_log.max_us, spent);
+                vup_log.watch_max_us = std::max(vup_log.watch_max_us, static_cast<std::uint64_t>(watch_upload_us));
+                if (!vup_log.window_us)
+                    vup_log.window_us = now_us;
+                if (now_us - vup_log.window_us >= 2000000 && vup_log.uploads)
                 {
-                    t.front ^= 1;
-                    renderer.batch().update_texture(t.tex[t.front], f.width, f.height, f.rgba.data());
+                    sys::log("[VUP] tiles: %u uploads in %u frames, tile_us max %llu (budget %u), watched_us max %llu, "
+                             "deferred %u, coalesced %u, over-budget multi %u, ns/byte %.2f",
+                             vup_log.uploads, vup_log.frames, static_cast<unsigned long long>(vup_log.max_us),
+                             VUP_BUDGET_US, static_cast<unsigned long long>(vup_log.watch_max_us), vup_log.deferred,
+                             vup_log.coalesced, vup_log.over, vup.ns_per_byte);
+                    vup_log = {};
+                    vup_log.window_us = now_us;
                 }
-                t.seq = f.seq;
-                t.live = true;
             }
             const std::vector<std::string> active = client.thumb_users();
+            for (auto it = thumb_pending.begin(); it != thumb_pending.end();) // tiles that went: nothing waits
+                it = std::find(active.begin(), active.end(), it->first) != active.end() && it->second.it.pending
+                         ? std::next(it)
+                         : thumb_pending.erase(it);
             for (auto it = thumb_tex.begin(); it != thumb_tex.end();)
             {
                 if (std::find(active.begin(), active.end(), it->first) != active.end())

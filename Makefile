@@ -283,6 +283,7 @@ test: $(HOST_BUILD)/png-decode-test $(HOST_BUILD)/sdp-server-test $(HOST_BUILD)/
 	./$(HOST_BUILD)/video-au-test tests/data/video-320x180-cbp.h264 tests/data/capture-720p30.h264
 	./$(HOST_BUILD)/video-viewer-test
 	./$(HOST_BUILD)/video-policy-test
+	./$(HOST_BUILD)/video-crowd-test
 	./$(HOST_BUILD)/video-focus-test
 	./$(HOST_BUILD)/voice-wants-test
 	./$(HOST_BUILD)/voice-recovery-test
@@ -737,6 +738,7 @@ include tests/voice_recovery.mk
 include tests/dave_commit.mk
 include tests/av_pacing.mk
 include tests/call_scale.mk
+include tests/video_crowd.mk
 
 # The call grid, and the watched stream's quality (make test runs both).
 include tests/video_ui.mk
