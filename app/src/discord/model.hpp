@@ -516,7 +516,7 @@ struct Prefs
     // The one video switch (src/video_policy.h): 0 Off, 1 Thumbnails only (default), 2 Full. The
     // core derives video_receive / video_decode above from it.
     int video_mode = 1;
-    int video_hwdec = 0;       // deliverables-33: 0 off (default), 1/2 the app decodes the watched stream in hardware
+    int video_hwdec = 1;       // 0 off; 1 (default) the app decodes the watched stream in hardware when its probe is sound; 2 also stops the core's software decode of it
     int video_hwdec_synth = 0; // debug: the core's synthetic stream (user "1") is decoded too
     int video_yuv_shader = 0;  // deliverables-34: 0 off (default, RGBA from the CPU), 1 NV12 planes + GPU conversion
 

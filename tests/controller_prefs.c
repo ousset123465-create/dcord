@@ -116,9 +116,25 @@ int main(void)
     assert(fclose(old) == 0);
     prefs_load(directory, 1);
     assert(prefs_get("speaker") == 1 && prefs_get("microphone") == 1);
+    // feature/hwdecode-live: video_hwdec defaults to 1. A file saved before then holds "video_hwdec 0"
+    // that nobody chose: read as the default. A value set on purpose (Settings) stays.
+    assert(unlink(path) == 0);
+    prefs_load(directory, 1);
+    assert(prefs_get("video_hwdec") == 1 && prefs_get("video_hwdec_chosen") == 0); // no file: default on
+    old = fopen(path, "w");
+    assert(old && fputs("video_hwdec 0\nvideo_mode 2\n", old) >= 0);
+    assert(fclose(old) == 0);
+    prefs_load(directory, 1);
+    assert(prefs_get("video_hwdec") == 1 && prefs_get("video_mode") == 2);
+    assert(prefs_set("video_hwdec", 0) == 0 && prefs_get("video_hwdec_chosen") == 1);
+    prefs_load(directory, 1);
+    assert(prefs_get("video_hwdec") == 0); // chosen Off survives a reload
+    assert(prefs_set("video_hwdec", 2) == 0);
+    prefs_load(directory, 1);
+    assert(prefs_get("video_hwdec") == 2);
     assert(unlink(path) == 0);
     assert(rmdir(directory) == 0);
     puts("Controller/route preferences: defaults, integer bounds, per-user persistence, JSON, "
-         "disable reload and old-file Automatic defaults passed");
+         "disable reload, old-file Automatic defaults and video_hwdec default-on migration passed");
     return 0;
 }

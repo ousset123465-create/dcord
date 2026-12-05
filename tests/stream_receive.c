@@ -168,6 +168,7 @@ int main(int argc, char **argv)
     {
         static uint8_t batch[8 << 20];
         unsigned recs = 0;
+        assert(prefs_set("video_hwdec", 0) == 0); // the default is 1 since feature/hwdecode-live: off on purpose here
         assert(vau_video_au_read(FEED, 0, 0, 0, batch, sizeof batch, &recs) == 0); // off: nothing, no subscription
         assert(prefs_set("video_hwdec", 1) == 0);
         assert(vau_video_au_read(FEED, 0, 0, 0, batch, sizeof batch, &recs) == 0 && recs == 0); // subscribes

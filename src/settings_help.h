@@ -59,6 +59,10 @@ static const struct SettingHelp kSettingHelp[] = {
     {"mute_tv", "Mute TV when using a headset",
      "Keeps the TV silent while a USB or Bluetooth headset plays the game. Turn it off to hear the "
      "game on both."},
+    {"video_hwdec", "Hardware video decoding",
+     "Decodes the camera or stream you watch on the PS5's video hardware, which leaves more of the "
+     "console for everything else. If the hardware cannot decode a stream, Dcord switches back to "
+     "software decoding by itself. Turn this off if watched video stutters or stops."},
     // The last Voice row: what users would otherwise find out by surprise. Facts only; each one
     // traced in deliverables-28/BUILD-LOG.md (src/voice.c voice_join sets the console mute).
     // Sized for the help pane (about 370 px wide, wrapped by help_paragraph).

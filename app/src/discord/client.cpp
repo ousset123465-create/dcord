@@ -2699,7 +2699,7 @@ void Client::poll_voice()
             prefs.video_receive = clamp_num(num(p, "video_receive", 0.0), 0, 0, 1);
             prefs.video_decode = clamp_num(num(p, "video_decode", 0.0), 0, 0, 4);
             prefs.video_mode = clamp_num(num(p, "video_mode", 1.0), 1, 0, 2);
-            prefs.video_hwdec = clamp_num(num(p, "video_hwdec", 0.0), 0, 0, 2);
+            prefs.video_hwdec = clamp_num(num(p, "video_hwdec", 1.0), 1, 0, 2); // an older core without it: the default
             prefs.video_hwdec_synth = clamp_num(num(p, "video_hwdec_synth", 0.0), 0, 0, 1);
             prefs.video_yuv_shader = clamp_num(num(p, "video_yuv_shader", 0.0), 0, 0, 1);
             yuv_pref_ = prefs.video_yuv_shader;
