@@ -727,6 +727,7 @@ include tests/audio_devices.mk
 include tests/voice_recovery.mk
 include tests/dave_commit.mk
 include tests/av_pacing.mk
+include tests/call_scale.mk
 
 # The call grid, and the watched stream's quality (make test runs both).
 include tests/video_ui.mk
