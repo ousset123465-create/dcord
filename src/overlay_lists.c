@@ -269,6 +269,24 @@ int ovl_parse_user_value(const char *args, char *user, size_t cap, int *value, i
     return 1;
 }
 
+const char *ovl_shown_guild(const char *picked, const char *call_guild, const char *last_call)
+{
+    if (picked && picked[0])
+        return picked;
+    if (call_guild && call_guild[0])
+        return call_guild;
+    return last_call && last_call[0] ? last_call : NULL;
+}
+
+int ovl_last_call_update(char *last_call, size_t cap, const char *call_guild)
+{
+    if (!call_guild || !call_guild[0] || !is_id(call_guild, strlen(call_guild)) || strlen(call_guild) >= cap ||
+        strcmp(last_call, call_guild) == 0)
+        return 0; // a DM call, no call, or the same server: it stays
+    memcpy(last_call, call_guild, strlen(call_guild) + 1);
+    return 1;
+}
+
 static void copy(char *out, size_t cap, const char *s)
 {
     snprintf(out, cap, "%s", s ? s : "");

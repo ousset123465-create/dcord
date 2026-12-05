@@ -137,6 +137,14 @@ int ovl_parse_join(const char *args, char *guild, size_t gcap, char *channel, si
 // value when it is one id and one number in 0..max, 0 otherwise.
 int ovl_parse_user_value(const char *args, char *user, size_t cap, int *value, int max);
 
+// ---- ovl37: the server the Voice tab shows ----------------------------------------------------------
+// The one the panel picked ("guild <id>"), else the call's, else the server of the last call we were
+// in (kept across leaving the call and across a restart of the core), else NULL (the first server).
+const char *ovl_shown_guild(const char *picked, const char *call_guild, const char *last_call);
+// A call's server seen (call_guild, "" for a DM call or no call): last_call follows it. Returns 1 when
+// it changed (save it, and the panel's own pick gives way to the new call's server), else 0.
+int ovl_last_call_update(char *last_call, size_t cap, const char *call_guild);
+
 // ---- join with rollback ----------------------------------------------------------------------
 // The overlay asks to switch call: leave the current one, join the new one. voice_join/voice_leave
 // only queue, so the outcome is seen later in voice_state_json (state, channel, error): this machine

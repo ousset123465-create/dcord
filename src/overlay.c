@@ -1129,6 +1129,10 @@ static int lists_force = 1;  // build it on the next pass
 static int lists_rev;        // the panel's server picks so far: the feed changes with each
 static ovl_join join_job;    // a switch of call asked by the panel
 static char lists_error[64]; // the last failure, shown for a few seconds
+// ovl37: the server of the last call we were in, so after leaving it the Voice tab still lists that
+// server's channels (rejoin in two presses). Kept in a file so a restarted core remembers it too.
+#define LAST_CALL_FILE OVERLAY_DIR "/last_call_guild"
+static char last_call_guild[24];
 static uint64_t lists_error_until;
 
 static uint64_t mono_ms(void);
@@ -1424,7 +1428,27 @@ static void lists_tick(void)
     seen_version = version;
     built_at = now;
     snprintf(seen_head, sizeof seen_head, "%s", head);
-    const char *guild = lists_guild[0] ? lists_guild : c.guild[0] ? c.guild : NULL;
+    { // ovl37: remember the call's server; a new call's server takes over from the panel's own pick
+        static int loaded;
+        if (!loaded) {
+            loaded = 1;
+            char saved[32] = "";
+            FILE *f = fopen(LAST_CALL_FILE, "r");
+            if (f) {
+                if (!fgets(saved, sizeof saved, f))
+                    saved[0] = 0;
+                fclose(f);
+            }
+            saved[strcspn(saved, "\r\n")] = 0;
+            if (ovl_last_call_update(last_call_guild, sizeof last_call_guild, saved) && !in_call(&c))
+                gateway_subscribe(last_call_guild); // its voice states, as a pick of it would ask
+        }
+        if (in_call(&c) && ovl_last_call_update(last_call_guild, sizeof last_call_guild, c.guild)) {
+            overlay_write_file(LAST_CALL_FILE, last_call_guild);
+            lists_guild[0] = 0;
+        }
+    }
+    const char *guild = ovl_shown_guild(lists_guild, c.guild, last_call_guild);
     if (!chat_lists_snapshot(guild, &snap))
         memset(&snap, 0, sizeof snap); // not signed in yet: an empty feed (the panel says so)
     snap.rev = lists_rev;

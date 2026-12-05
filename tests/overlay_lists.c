@@ -255,6 +255,24 @@ static void commands(void)
     assert(snprintf(cmd, sizeof cmd, "uvol %s %d", "12345678901234567890", 200) <= 47);
 }
 
+// ovl37: the Voice tab's server after a call ends.
+static void shown_guild(void)
+{
+    char last[24] = "";
+    assert(ovl_shown_guild("", "", last) == NULL);                      // nothing yet: the first server
+    assert(!ovl_last_call_update(last, sizeof last, ""));                // no call
+    assert(ovl_last_call_update(last, sizeof last, "900") && !strcmp(last, "900")); // a call in 900
+    assert(!strcmp(ovl_shown_guild("", "900", last), "900"));
+    assert(!ovl_last_call_update(last, sizeof last, "900"));             // the same server: no save
+    assert(!strcmp(ovl_shown_guild("", "", last), "900"));               // left the call: still 900
+    assert(!ovl_last_call_update(last, sizeof last, "") && !strcmp(last, "900")); // a DM call keeps it
+    assert(!strcmp(ovl_shown_guild("111", "", last), "111"));            // the panel's own pick wins
+    assert(!strcmp(ovl_shown_guild("111", "900", last), "111"));
+    assert(!ovl_last_call_update(last, sizeof last, "12x") && !ovl_last_call_update(last, sizeof last, "123456789012345678901234"));
+    assert(ovl_last_call_update(last, sizeof last, "777") && !strcmp(ovl_shown_guild("", "", last), "777")); // a new call's server
+    assert(!ovl_last_call_update(last, sizeof last, NULL) && !strcmp(last, "777"));
+}
+
 static void join_machine(void)
 {
     ovl_join j;
@@ -447,6 +465,7 @@ static void call_records(void)
 int main(void)
 {
     call_records();
+    shown_guild();
     round_trip();
     friends_records();
     utf8_rules();

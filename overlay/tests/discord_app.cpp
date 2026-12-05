@@ -1500,6 +1500,21 @@ int main(){
         assert(shows("1 of 200 \xc2\xb7 first 200 of 230 listed"));
         on_gesture(oui::Gesture::ForcedClose,b);
     }
+    // ---- ovl37: after leaving a call the Voice tab keeps that server (the core keeps sending it) --------
+    {
+        reset();used=0;fake_held=0;assert(build(b));
+        std::uint64_t fr=900;on_tick(fr,b);
+        const char* tree="G\t900\t\t2\tRaid Hall\nV\t71\t0\t0\t64000\tLobby\t\nV\t72\t2\t0\t64000\tRaid\tMira, Theo\nV\t73\t0\t0\t64000\tAFK\t\n";
+        on_text("3|c|o|1||0|Raid|1:00|720p|0.5.5.1.0.3.1.1.1.0.0.1.1|1~~|11~~Mira~-",b);
+        on_lists((std::string("L\t1\t0\t900\t72\tok\t0\t3\n")+tree).c_str(),b);
+        on_gesture(oui::Gesture::Chord,b);set_page(3,b);for(int i=0;i<10;i++)on_tick(++fr,b);
+        on_pad(kDown,0,0,b);assert(vsel[0]==1&&shows("In call")&&shows("Raid Hall"));
+        on_text("3|-|o|1||0||||0.5.5.1.0.3.1.1.1.0.0.1.1|1~~|",b); // left the call
+        on_lists((std::string("L\t1\t0\t900\t\tok\t0\t3\n")+tree).c_str(),b); // the core: same server, no current
+        assert(page==3&&shows("Raid Hall")&&shows("Raid")&&!shows("In call")&&vsel[0]==1);
+        sent[0]=0;on_pad(kCross,0,0,b);assert(!std::strcmp(sent,"join 900 72")); // rejoin: one press
+        on_gesture(oui::Gesture::ForcedClose,b);
+    }
     // Bounded removal of this test's own flat temporary cache .
     DIR* dir=opendir(temp_dir);assert(dir);
     for(unsigned i=0;i<256;i++){
