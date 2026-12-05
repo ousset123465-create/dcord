@@ -424,7 +424,7 @@ TalkMark* talk_mark(const char* user,bool add){
     if(!add||ntmarks>=OVL_MAX_CALL||!user[0])return nullptr;
     TalkMark& m=tmarks[ntmarks++];m=TalkMark{};std::snprintf(m.user,sizeof m.user,"%s",user);return &m;
 }
-bool talking_now(const char* user){const TalkMark* m=talk_mark(user,false);return m&&frame_now<m->heard+kTalkHoldFrames;}
+[[maybe_unused]] bool talking_now(const char* user){const TalkMark* m=talk_mark(user,false);return m&&frame_now<m->heard+kTalkHoldFrames;}
 int talk_level(const char* user){const TalkMark* m=talk_mark(user,false);return m&&frame_now<m->heard+kTalkHoldFrames?m->level:0;}
 void hear(const char* user,int level){
     TalkMark* m=talk_mark(user,true);if(!m)return;
@@ -486,8 +486,8 @@ UserAudio* user_audio(const char* user,bool add){
     if(!add||nuaud>=OVL_MAX_CALL||!user[0])return nullptr;
     UserAudio& u=uaud[nuaud++];u=UserAudio{};std::snprintf(u.user,sizeof u.user,"%s",user);return &u;
 }
-bool user_audio_known(const char* user){return user_audio(user,false)!=nullptr;}
-bool user_audio_pending(const char* user){const UserAudio* u=user_audio(user,false);return u&&(u->want_volume>=0||u->want_muted>=0);}
+[[maybe_unused]] bool user_audio_known(const char* user){return user_audio(user,false)!=nullptr;}
+[[maybe_unused]] bool user_audio_pending(const char* user){const UserAudio* u=user_audio(user,false);return u&&(u->want_volume>=0||u->want_muted>=0);}
 // After build_crowd. fresh: lists.bin was just read, so its K records are the core's latest values: they
 // update the records, confirm what was asked, and say who left. Then every row takes its person's record.
 void sync_user_audio(bool fresh){
