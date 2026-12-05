@@ -25,6 +25,7 @@
 #include "prefs.h"
 #include "audio_route.h"
 #include "stream.h"
+#include "user_audio.h"
 #include "gateway.h"
 #include "http.h"
 #include "log.h"
@@ -1341,6 +1342,25 @@ static int friend_action(const char *args, int call, const char **why)
     return 0;
 }
 
+// ovl37, the call page's per-person actions: "umute <user> <0|1>", "uvol <user> <0..200>". This
+// console only (user_audio.h, as the app's call view and /api/voice/user): Discord is not told. lists.bin
+// is rebuilt at once so the panel sees the value it set.
+static int user_audio_command(const char *args, int mute, const char **why)
+{
+    char user[24];
+    int value = 0;
+    if (!ovl_parse_user_value(args, user, sizeof user, &value, mute ? 1 : UA_VOLUME_MAX)) {
+        *why = "not valid";
+        return -1;
+    }
+    if (ua_set(user, mute ? -1 : value, mute ? value : -1) != 0) {
+        *why = "too many people with their own volume";
+        return -1;
+    }
+    lists_force = 1;
+    return 0;
+}
+
 // One pass (the feed thread): the join's outcome, then lists.bin when something changed.
 static void lists_tick(void)
 {
@@ -1511,6 +1531,10 @@ static void run_command(const char *what)
         r = friend_action(what + 3, 0, &why); // the Friends tab: chat with a friend
     else if (strncmp(what, "call ", 5) == 0)
         r = friend_action(what + 5, 1, &why); // the Friends tab: call a friend (or join their DM call)
+    else if (strncmp(what, "umute ", 6) == 0)
+        r = user_audio_command(what + 6, 1, &why); // the call page: mute this person for me (or not)
+    else if (strncmp(what, "uvol ", 5) == 0)
+        r = user_audio_command(what + 5, 0, &why); // the call page: this person's volume for me
     else if (strcmp(what, "lists") == 0)
         lists_force = 1; // the Voice tab opened with no list yet
     else if (strcmp(what, "usb scan") == 0)

@@ -393,6 +393,32 @@ void build_crowd(){
         return;}
     for(int i=0;i<st.count&&ncrowd<OVL_MAX_CALL;i++){Caller& c=crowd[ncrowd++];c=Caller{};c.p=st.people[i];}
 }
+// ovl37: a person's actions (Cross on their row): Mute for me, Volume (0..200 %, this console's playback
+// of them, user_audio.h; Discord is not told), and Watch in app when they stream or have a camera on.
+// Drawn with the mini settings' row, toggle and slider widgets (no new widgets: the pool is 222 of 224).
+bool psheet=false;   // the call page shows a person's actions
+char puser[24]="";   // whose
+int prow=0;          // the focused action
+constexpr int kVolumeStep=10;
+// What was asked and not yet confirmed by a K record (a fast series of presses must not step back).
+struct UserPending { char user[24]=""; int volume=-1,muted=-1; std::uint64_t until=0; } upend;
+constexpr std::uint64_t kUserPendFrames=60*3;
+// fresh: crowd was just rebuilt from the core's feeds, so a value equal to the asked one is the core's
+// confirmation; otherwise (right after a press) crowd already holds our own guess and only takes it.
+void merge_pending(bool fresh){
+    if(!upend.user[0])return;
+    if(frame_now>=upend.until){upend=UserPending{};return;}
+    const bool confirmable=fresh&&lists_ok&&vlists.nk>0;
+    for(int i=0;i<ncrowd;i++){
+        Caller& c=crowd[i];
+        if(std::strcmp(c.p.id,upend.user))continue;
+        if(upend.volume>=0){if(confirmable&&c.volume==upend.volume)upend.volume=-1;else c.volume=upend.volume;}
+        if(upend.muted>=0){if(confirmable&&c.muted_me==(upend.muted!=0))upend.muted=-1;else c.muted_me=upend.muted!=0;}
+    }
+    if(upend.volume<0&&upend.muted<0)upend=UserPending{};
+}
+int find_person(const char* user){for(int i=0;i<ncrowd;i++)if(!std::strcmp(crowd[i].p.id,user))return i;return -1;}
+int person_actions(const Caller& c){return c.p.live||c.p.cam?3:2;}
 
 // The panel.
 char timer_shown[16]="\x01"; // the timer's text now
@@ -1763,6 +1789,39 @@ void status_flash(Builder& b,const char* text,const char* icon){
 const char* mic_word(char me){return me=='d'?"Deafened":me=='m'?"Muted":"Mic on";}
 const char* mic_art(char me){return me=='d'?"headphones_off":me=='m'?"mic_off":"mic";}
 
+// A person's actions, on the mini settings' widgets (render_settings has hidden them: settings is off).
+void render_person(Builder& b,const Caller& c){
+    const int n=person_actions(c);
+    const bool noting=watch_until&&b.now_ms()<watch_until&&!std::strcmp(watch_user,c.p.id);
+    if(prow>=n)prow=n-1;
+    for(int i=0;i<kSettingRows;i++){
+        const bool used=i<n;
+        const float y=kItemY+kItemStep*i;
+        if(used){
+            b.set_rect(set_bg[i],{kRowX,y,kRowW,kItemH});
+            setting_label(b,set_name[i],i==0?"Mute for me":i==1?"Volume":"Watch in app",kRowX+22,y,i==1?220:246,22,3,0);}
+        show(b,set_bg[i],used);show(b,set_name[i],used);show(b,set_chevron[i],false);
+        show(b,set_toggle[i],used&&i==0);show(b,set_value[i],used&&i>0);
+    }
+    art(b,set_toggle[0],c.muted_me?"toggle_on":"toggle_off");
+    b.set_rect(set_toggle[0],{kRowX+kRowW-82,kItemY+14,60,34});
+    // Volume: 0..200 %, the slider's middle is 100 % (as received).
+    const float frac=float(c.volume)/200.0f,tx=kRowX+250,vy=kItemY+kItemStep;
+    b.set_rect(slider_track[0],{tx,vy+27,170,8});
+    b.set_rect(slider_fill[0],{tx,vy+27,170*frac<8?8:170*frac,8});
+    b.set_rect(slider_knob[0],{tx+170*frac-13,vy+18,26,26});
+    char v[16];std::snprintf(v,sizeof v,"%d%%",c.volume);
+    b.set_text(set_value[1],v);b.set_text_style(set_value[1],21,0,c.muted_me?kDim:kText,2);
+    b.set_rect(set_value[1],{kRowX+430,vy+15,67,36});
+    for(int i=0;i<kSliders;i++){show(b,slider_track[i],i==0);show(b,slider_fill[i],i==0);show(b,slider_knob[i],i==0);}
+    if(n>2){
+        b.set_text(set_value[2],noting?"Open Discord to watch":media_badge(c.p));
+        b.set_text_style(set_value[2],21,0,noting?kText:kCoral,2);
+        b.set_rect(set_value[2],{kRowX+276,kItemY+kItemStep*2+15,kRowW-298,36});}
+    b.set_rect(set_focus,{kRowX,kItemY+kItemStep*prow,kRowW,kItemH});
+    show(b,set_focus,true);
+}
+
 void render(Builder& b){
     const bool in_call=st.state=='c'||st.state=='j';
 
@@ -1828,14 +1887,17 @@ void render(Builder& b){
         show(b,talk_avatar[i],on);show(b,talk_ring[i],on&&talks[i]);show(b,talk_name[i],on);show(b,talk_bars[i],on&&talks[i]);}
     show(b,card,card_on);
 
-    // A: the panel (call page, Chat, Mentions, or the mini settings).
-    const bool call_page=open&&!settings&&page==0;
+    // A: the panel (call page, Chat, Mentions, or the mini settings). ovl37: or a person's actions.
+    const int sheet_at=psheet&&in_call?find_person(puser):-1;
+    if(psheet&&sheet_at<0)psheet=false; // they left the call (or we did)
+    const bool sheet=open&&!settings&&page==0&&psheet;
+    const bool call_page=open&&!settings&&page==0&&!sheet;
     if(title_mode!=(settings?0:1)){ // the call page's title shares its line with the timer, under the tabs
         title_mode=settings?0:1;
         b.set_rect(title,settings?Rect{kDockX+37,kDockY+40,kDockW-74,54}:Rect{kDockX+37,kTitleY,kDockW-74-170,kTitleH});
         b.set_text_style(title,settings?40:32,1,kWhite);
         b.set_text_valign(title,settings?0:1);} // bottom-aligned with the timer on the call page only
-    b.set_text(title,settings?"Settings":in_call?st.call:"Not in a call");
+    b.set_text(title,settings?"Settings":sheet?crowd[sheet_at].p.name:in_call?st.call:"Not in a call");
     if(std::strcmp(st.timer,timer_shown)){
         const bool format=std::strlen(st.timer)!=std::strlen(timer_shown);
         std::snprintf(timer_shown,sizeof timer_shown,"%s",st.timer);b.set_text(timer,st.timer);
@@ -1903,13 +1965,10 @@ void render(Builder& b){
         b.set_text(head_sub,shown);b.set_rect(head_sub,{kRowX+8,more_y,kRowW-16,28});show(b,head_sub,true);}
     if(settings)place(b,0,settings_end());
     else if(page>0)place(b,0,pages_end);
+    else if(sheet)place(b,0,kItemY+kItemStep*(person_actions(crowd[sheet_at])-1)+kItemH);
     else if(in_call){
         place(b,tiles_top,tiles_top+kTileH);
-        if(fr>=0&&focused_media_user()){ // "Watch in app" is wider than "Select": Close and Settings move right
-            const float hy=tiles_top+kTileH+32+28;
-            b.set_rect(hint_text[0],{1392,hy+5,140,40});
-            b.set_rect(hint_icon[1],{1545,hy+1,37,37});b.set_rect(hint_text[1],{1590,hy+5,66,40});
-            b.set_rect(hint_icon[2],{1668,hy+5,78,28});b.set_rect(hint_text[2],{1754,hy+5,86,40});}}
+    }
     else place(b,0,kDockY+130);
     const bool tiles_on=call_page&&in_call;
     for(int i=0;i<kTiles;i++){show(b,tile[i],tiles_on);show(b,tile_icon[i],tiles_on);show(b,tile_label[i],tiles_on);}
@@ -1918,12 +1977,13 @@ void render(Builder& b){
     show(b,rule,open);
 
     render_settings(b);
+    if(sheet)render_person(b,crowd[sheet_at]);
 
     // Hints: Cross, Circle and Options (Chat and Mentions: the action, L1/R1, Close); their words follow the page.
     const bool lists=!settings&&page>0;
-    b.set_text(hint_text[0],settings?"Select":page==3?(vmode==1?"Show":"Join"):page==2?"Open":page==1?"Type":fr>=0&&focused_media_user()?"Watch in app":"Select");
+    b.set_text(hint_text[0],settings?"Select":page==3?(vmode==1?"Show":"Join"):page==2?"Open":page==1?"Type":"Select");
     art(b,hint_icon[0],!settings&&page==1?"glyph_triangle":"glyph_cross");
-    b.set_text(hint_text[1],settings&&!expanded?"Back":"Close");
+    b.set_text(hint_text[1],(settings&&!expanded)||sheet?"Back":"Close");
     const bool help_hint=settings&&!settings_help&&!expanded&&!recording&&selected_help();
     b.set_text(hint_text[2],help_hint?"Help":lists?"Tabs":"Settings");
     art(b,hint_icon[2],help_hint?"glyph_triangle":lists?"chip_l1r1":"chip_options");
@@ -1963,7 +2023,7 @@ void reset(){
     for(int m=0;m<kVoiceModes;m++){vsel[m]=vtop[m]=0;vsel_id[m][0]=0;}
     nvexp=nvrows=0;vsel_member[0]=0;for(ServerPick& p:vpicks)p.guild[0]=p.chan[0]=0;
     asel=atop=0;asel_id[0]=prof[0]=0;fsel=ftop=0;fsel_id[0]=fnote[0]=0;fnote_until=0;for(bool& d:row_dim)d=false;
-    ncrowd=ptop=tile_last=stick_y=0;
+    ncrowd=ptop=tile_last=stick_y=0;psheet=false;puser[0]=0;prow=0;upend=UserPending{};
     tabs_bg=tab_on=tab_badge=tab_count=head_icon=head_title=head_sub=men_focus=in_field=in_text=in_kb=empty_text=nullptr;
     for(void*& w:page_word)w=nullptr;
     for(MsgRow& r:mrow)r=MsgRow{};
@@ -2342,14 +2402,14 @@ void on_gesture(Gesture gesture,Builder& b){
         if(!open&&st.state=='x')return; // the core is gone: nothing to show or do
         open=!open;
     }
-    focus=0;stick=stick_y=0;tile_last=0;ptop=0;settings=false;settings_help=false;expanded=false;kb=false;page=0; // the draft stays
+    focus=0;stick=stick_y=0;tile_last=0;ptop=0;psheet=false;settings=false;settings_help=false;expanded=false;kb=false;page=0; // the draft stays
     b.set_capture(open);
     render(b);
 }
 
 // Switches the tab. Mentions seen: the badge goes and the core is told.
 void set_page(int to,Builder& b){
-    if(to!=page){reveal=2;pill_from=pill_x<0?pill_target():pill_x;slide_t=0;prof[0]=0;} // a profile card closes with its tab
+    if(to!=page){reveal=2;pill_from=pill_x<0?pill_target():pill_x;slide_t=0;prof[0]=0;psheet=false;} // a profile card (or a person's actions) closes with its tab
     page=to;
     if(page==2&&chat.unseen>0){chat.unseen=0;b.send("seen");}
     if(page>=3&&!lists_ok)b.send("lists"); // the core writes lists.bin on change: ask once when none came
@@ -2448,6 +2508,7 @@ void voice_pad(std::uint32_t down,Builder& b){
     render(b);
 }
 
+void person_pad(std::uint32_t down,float ly,Builder& b); // ovl37: a person's actions (below)
 void on_pad(std::uint32_t down,float lx,float ly,Builder& b){
     if(!open||recording||record_release||combo_save)return;
     const bool repeated=down&kPadRepeat;down&=~kPadRepeat; // the engine's repeat of a held button
@@ -2455,6 +2516,7 @@ void on_pad(std::uint32_t down,float lx,float ly,Builder& b){
     if(down&kOptionsButton){settings=!settings;settings_help=false;tab=row=0;expanded=false;render(b);return;}
     if(settings){settings_pad(down,b);return;}
     if((down&kCircle)&&prof[0]&&(page==kActivityPage||page==kFriendsPage)){prof[0]=0;render(b);return;} // the profile card: back to the list
+    if((down&kCircle)&&psheet&&page==0){psheet=false;render(b);return;} // ovl37: a person's actions: back to the list
     if(down&kCircle){on_gesture(Gesture::Chord,b);return;}
     if(down&(kL1|kR1)){ // a held L1/R1 does not cycle the tabs: only new presses switch
         const int by=((down&kR1)?1:0)-((down&kL1)?1:0);
@@ -2465,6 +2527,7 @@ void on_pad(std::uint32_t down,float lx,float ly,Builder& b){
     if(page==3){voice_pad(down,b);return;}
     if(page==kActivityPage){activity_pad(down,b);return;}
     if(page==kFriendsPage){friends_pad(down,b);return;}
+    if(psheet){person_pad(down,ly,b);return;}
     // The call page (ovl37): Up/Down (D-pad or stick; L2/R2 four at a time) go through everyone in the
     // call and down to the tiles; Left/Right move along the tiles. Before, Left/Right/Up/Down all
     // cycled the tiles and only people with a stream or camera in the four rows shown.
@@ -2480,8 +2543,40 @@ void on_pad(std::uint32_t down,float lx,float ly,Builder& b){
     if(moved)render(b);
     if((down&kCross)&&in){
         const int r=focused_row();
-        if(r>=0){if(focused_media_user())watch_in_app(r,b);} // status only: never plays anything here
+        if(r>=0){psheet=true;prow=0;std::snprintf(puser,sizeof puser,"%s",crowd[r].p.id);render(b);} // ovl37: their actions
         else if(focus<kTiles)b.send(kCommands[focus]);}
+}
+
+// ovl37: a person's actions. Up/Down pick one; Cross flips Mute for me (on Volume: back to 100 %; on Watch:
+// the note, as before: nothing plays here); Left/Right step the volume by 10 %; Circle goes back to the list.
+void person_pad(std::uint32_t down,float ly,Builder& b){
+    const int at=find_person(puser);
+    if(at<0){psheet=false;render(b);return;}
+    const Caller& c=crowd[at];
+    const int n=person_actions(c);
+    const int diry=ly<-kStickMove?-1:ly>kStickMove?1:0;
+    const int move=(diry&&diry!=stick_y?diry:0)+((down&kDown)?1:0)-((down&kUp)?1:0);
+    if(diry||(ly>-kStickRest&&ly<kStickRest))stick_y=diry;
+    const int change=((down&kRight)?1:0)-((down&kLeft)?1:0);
+    char command[48];
+    if(move){const int to=prow+move<0?0:prow+move>=n?n-1:prow+move;if(to!=prow){prow=to;render(b);}}
+    int volume=-1,muted=-1;
+    if(prow==1&&change){volume=c.volume+change*kVolumeStep;volume=volume<0?0:volume>200?200:volume;if(volume==c.volume)volume=-1;}
+    if(down&kCross){
+        if(prow==0)muted=c.muted_me?0:1;
+        else if(prow==1&&c.volume!=100)volume=100;
+        else if(prow==2){watch_in_app(at,b);return;}}
+    if(volume<0&&muted<0)return;
+    if(volume>=0)std::snprintf(command,sizeof command,"uvol %s %d",c.p.id,volume);
+    else std::snprintf(command,sizeof command,"umute %s %d",c.p.id,muted);
+    b.send(command);
+    if(std::strcmp(upend.user,c.p.id))upend=UserPending{};
+    std::snprintf(upend.user,sizeof upend.user,"%s",c.p.id);
+    if(volume>=0)upend.volume=volume;
+    if(muted>=0)upend.muted=muted;
+    upend.until=frame_now+kUserPendFrames;
+    merge_pending(false);
+    render(b);
 }
 
 // The core is gone (state x): close an open panel so the game gets its pad back.
@@ -2505,7 +2600,7 @@ void on_text(const char* line,Builder& b){
     char focused_user[24]="";const int focused_at=focused_row();
     {const char* u=focused_person_user();if(u)std::snprintf(focused_user,sizeof focused_user,"%s",u);}
     if(!parse(line,st))return;
-    build_crowd();
+    build_crowd();merge_pending(true);
     if(focused_user[0])refocus_person(focused_user,focused_at); // ovl35: the cursor stays on that person
     overlay::hook_diag::stage(overlay::hook_diag::text_feed,4); // parsed; reconcile UI state
     // Only the actual core echo acknowledges a save, before optimistic values merge.
@@ -2580,7 +2675,7 @@ void on_lists(const char* feed,Builder& b){
     {const char* u=focused_person_user();if(u)std::snprintf(focused_user,sizeof focused_user,"%s",u);}
     if(!ovl_lists_decode(feed,&vlists))return;
     lists_ok=true;
-    build_crowd(); // ovl37: the call's people (K records)
+    build_crowd();merge_pending(true); // ovl37: the call's people (K records)
     if(focused_user[0])refocus_person(focused_user,focused_at);
     overlay::hook_diag::stage(overlay::hook_diag::lists_feed,4); // parsed; reconcile selection
     { // Channels (a tree): the same person's row, else their channel's; it keeps its place in the window.

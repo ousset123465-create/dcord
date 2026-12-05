@@ -227,7 +227,10 @@ int main(){
     on_pad(0,0,0.9f,b);on_pad(0,0,0.9f,b);assert(focus==kTiles+1); // the stick down: one step while held
     on_pad(0,0,0,b);on_pad(kR2,0,0,b);assert(focus==kTiles+4); // R2: four at a time (clamped to the last)
     on_pad(kL2,0,0,b);assert(focus==kTiles);on_pad(kR2,0,0,b);on_pad(kR2,0,0,b);assert(focus==0); // past the last: the tiles
-    sent[0]=0;on_pad(kUp,0,0,b);on_pad(kCross,0,0,b);assert(!sent[0]); // Nova (no stream or camera): nothing to send
+    sent[0]=0;on_pad(kUp,0,0,b);on_pad(kCross,0,0,b);assert(!sent[0]); // ovl37: Nova's actions open, nothing sent yet
+    assert(psheet&&shows("Nova")&&shows("Mute for me")&&shows("Volume")&&shows("100%")&&!shows("Watch in app")&&!w(tile[0])->visible&&!w(row_bg[0])->visible);
+    assert(!std::strcmp(w(hint_text[1])->text,"Back")&&w(set_focus)->visible&&w(set_focus)->r.y==kItemY);
+    on_pad(kCircle,0,0,b);assert(!psheet&&open&&focus==kTiles+4&&w(row_bg[0])->visible); // Circle: back to the list, not closed
     on_pad(kDown,0,0,b);assert(focus==0);
     assert(w(tile_focus)->r.x==1347-6&&w(tile[0])->r.y==184+143*4+10+30&&w(dock_end)->r.y==1066-40&&w(dock_mid)->r.h==1066-34-80);
     on_pad(0x80,0,0,b);assert(!std::strcmp(sent,"mute"));
@@ -1305,16 +1308,21 @@ int main(){
         assert(focus==0&&!w(row_focus)->visible); // ovl37: Left/Right stay on the tiles
         on_pad(kUp,0,0,b);assert(focus==6&&focused_row()==2&&shows("Select")); // Ana, the bottom row: no media, still focusable
         on_pad(kUp,0,0,b);on_pad(kUp,0,0,b);
-        assert(focus==4&&focused_row()==0&&shows("Watch in app")&&w(row_focus)->visible&&!w(tile_focus)->visible);
+        assert(focus==4&&focused_row()==0&&shows("Select")&&w(row_focus)->visible&&!w(tile_focus)->visible);
         sent[0]=0;logs=0;
+        on_pad(kCross,0,0,b);assert(psheet&&shows("Watch in app")&&shows("LIVE")); // ovl37: Watch is one of her actions
+        on_pad(kDown,0,0,b);on_pad(kDown,0,0,b);on_pad(kDown,0,0,b);assert(prow==2&&w(set_focus)->r.y==kItemY+kItemStep*2);
         on_pad(kCross,0,0,b);
         assert(!sent[0]); // nothing goes to the core: no command, nothing played
         assert(logs==1&&std::strstr(logged,"WATCH in app: user=11 live=1 cam=0 overlay_video=0"));
-        assert(shows("Open Discord to watch")&&!w(row_badge[0])->visible);
+        assert(shows("Open Discord to watch"));
         fake_now+=kWatchMs;on_tick(++fr_no,b);
-        assert(!shows("Open Discord to watch")&&w(row_badge[0])->visible);
-        on_pad(kDown,0,0,b);assert(focus==5&&focused_row()==1&&shows("Watch in app"));
-        on_pad(kCross,0,0,b);assert(std::strstr(logged,"user=12 live=0 cam=1")&&!sent[0]);
+        assert(!shows("Open Discord to watch")&&shows("LIVE"));
+        on_pad(kCircle,0,0,b);assert(!psheet&&w(row_badge[0])->visible);
+        on_pad(kDown,0,0,b);assert(focus==5&&focused_row()==1);
+        on_pad(kCross,0,0,b);on_pad(kDown,0,0,b);on_pad(kDown,0,0,b);on_pad(kCross,0,0,b);
+        assert(std::strstr(logged,"user=12 live=0 cam=1")&&!sent[0]);
+        on_pad(kCircle,0,0,b);assert(!psheet&&focus==5);
         // Pref off (default): focused on a camera for a while, the frame file is never looked at.
         for(int i=0;i<10;i++){fake_now+=1000;on_tick(++fr_no,b);}
         assert(fake_stats==0&&!w(frame_img)->visible);
@@ -1385,13 +1393,42 @@ int main(){
             assert(w(row_focus)->visible&&w(row_focus)->r.y==kRowY+kRowStep*(i-ptop)-6);
             if(i==5)assert(!std::strcmp(w(row_badge[i-ptop])->text,"Muted for you"));
             if(i==7)assert(!std::strcmp(w(row_badge[i-ptop])->text,"CAM"));
-            if(i==12){logs=0;sent[0]=0;on_pad(kCross,0,0,b);assert(logs==1&&std::strstr(logged,"user=112 live=1"));}
+            if(i==12){logs=0;sent[0]=0;on_pad(kCross,0,0,b);on_pad(kDown,0,0,b);on_pad(kDown,0,0,b);on_pad(kCross,0,0,b);
+                      assert(logs==1&&std::strstr(logged,"user=112 live=1"));on_pad(kCircle,0,0,b);assert(!psheet);}
             on_pad(kDown,0,0,b);
         }
         assert(focus==0&&ptop==16&&shows("17\xe2\x80\x93""20 of 20 people \xc2\xb7 \xe2\x86\x91\xe2\x86\x93 to see all"));
         on_pad(kUp,0,0,b);assert(focus==kTiles+19);
         for(int i=0;i<5;i++)on_pad(kL2,0,0,b);
         assert(focus==kTiles&&ptop==0);
+        // ovl37, item 4 acceptance: select a user, mute them and change their volume from the overlay.
+        on_pad(kDown,0,0,b);on_pad(kDown,0,0,b);on_pad(kDown,0,0,b);assert(focus==kTiles+3); // Person 03: 150 %
+        sent[0]=0;on_pad(kCross,0,0,b);assert(psheet&&!std::strcmp(puser,"103")&&shows("Person 03")&&shows("150%")&&!sent[0]);
+        assert(!std::strcmp(w(title)->text,"Person 03")&&w(slider_knob[0])->visible&&w(set_toggle[0])->visible&&ends(w(set_toggle[0])->path,"toggle_off.png"));
+        on_pad(kCross,0,0,b);assert(!std::strcmp(sent,"umute 103 1")&&ends(w(set_toggle[0])->path,"toggle_on.png")); // optimistic
+        on_pad(kDown,0,0,b);assert(prow==1);
+        on_pad(kRight,0,0,b);assert(!std::strcmp(sent,"uvol 103 160")&&shows("160%"));
+        on_pad(kLeft,0,0,b);on_pad(kLeft,0,0,b);on_pad(kLeft,0,0,b);assert(!std::strcmp(sent,"uvol 103 130")&&shows("130%"));
+        const float knob=w(slider_knob[0])->r.x;on_pad(kLeft,0,0,b);assert(w(slider_knob[0])->r.x<knob);
+        for(int k=0;k<30;k++)on_pad(kLeft,0,0,b);
+        assert(!std::strcmp(sent,"uvol 103 0")&&shows("0%"));
+        sent[0]=0;on_pad(kLeft,0,0,b);assert(!sent[0]); // at 0: nothing more to send
+        // A feed from before the core applied it does not step the panel back (pending for 3 s).
+        on_lists(feed.c_str(),b);assert(shows("0%")&&crowd[3].volume==0&&crowd[3].muted_me);
+        // The core confirms (K: volume 0, muted 1): the row under the sheet says so.
+        std::string confirmed=feed;
+        {const auto at=confirmed.find("K\t103\t-\t150\t0");assert(at!=std::string::npos);confirmed.replace(at,std::strlen("K\t103\t-\t150\t0"),"K\t103\t-\t0\t1");}
+        on_lists(confirmed.c_str(),b);assert(!upend.user[0]&&crowd[3].volume==0&&crowd[3].muted_me);
+        on_pad(kCross,0,0,b);assert(!std::strcmp(sent,"uvol 103 100")&&shows("100%")); // Cross on Volume: back to 100 %
+        on_pad(kCircle,0,0,b);assert(!psheet&&focus==kTiles+3&&!std::strcmp(w(row_badge[3])->text,"Muted for you"));
+        on_lists(feed.c_str(),b);on_pad(kL2,0,0,b);on_pad(kR2,0,0,b);on_pad(kL2,0,0,b);assert(focus==kTiles);
+        // A tab switch closes the sheet; the person leaving the call closes it too.
+        on_pad(kCross,0,0,b);assert(psheet);on_pad(kR1,0,0,b);assert(!psheet&&page==1);on_pad(kL1,0,0,b);assert(page==0);
+        on_pad(kCross,0,0,b);assert(psheet&&!std::strcmp(puser,"100"));
+        {std::string left="L\t1\t0\t900\t500\tok\t3\n";
+         for(int i=1;i<20;i++){char one[96];std::snprintf(one,sizeof one,"K\t%d\t-\t100\t0\t\tPerson %02d\n",100+i,i);left+=one;}
+         on_lists(left.c_str(),b);assert(!psheet&&w(row_bg[0])->visible);
+         on_lists(feed.c_str(),b);on_pad(kL2,0,0,b);assert(focus==kTiles);}
         // Someone above the focus leaves: the focus stays on the same person.
         on_pad(kR2,0,0,b);on_pad(kR2,0,0,b);assert(focus==kTiles+8);
         std::string fewer="L\t1\t0\t900\t500\tok\t3\n";

@@ -234,6 +234,20 @@ static void commands(void)
     // The longest command still fits cmd.bin's 47 characters.
     char cmd[64];
     assert(snprintf(cmd, sizeof cmd, "join %s %s", "12345678901234567890", "12345678901234567890") <= 47);
+    // ovl37: "umute <user> <0|1>", "uvol <user> <0..200>" (the call page's per-person actions).
+    int v = -1;
+    assert(ovl_parse_user_value("1234567890 1", g, sizeof g, &v, 1) && !strcmp(g, "1234567890") && v == 1);
+    assert(ovl_parse_user_value(" 42  0 ", g, sizeof g, &v, 1) && !strcmp(g, "42") && v == 0);
+    assert(ovl_parse_user_value("42 200", g, sizeof g, &v, 200) && v == 200);
+    assert(ovl_parse_user_value("42 007", g, sizeof g, &v, 200) && v == 7);
+    v = -1;
+    assert(!ovl_parse_user_value("42 2", g, sizeof g, &v, 1) && !ovl_parse_user_value("42 201", g, sizeof g, &v, 200));
+    assert(!ovl_parse_user_value("42 -1", g, sizeof g, &v, 200) && !ovl_parse_user_value("42 1000", g, sizeof g, &v, 2000));
+    assert(!ovl_parse_user_value("42", g, sizeof g, &v, 200) && !ovl_parse_user_value("4x 10", g, sizeof g, &v, 200));
+    assert(!ovl_parse_user_value("42 10 3", g, sizeof g, &v, 200) && !ovl_parse_user_value("42 1a", g, sizeof g, &v, 200));
+    assert(!ovl_parse_user_value("123456789012345678901234 1", g, sizeof g, &v, 1) && !ovl_parse_user_value(NULL, g, sizeof g, &v, 1));
+    assert(v == -1); // refused: untouched
+    assert(snprintf(cmd, sizeof cmd, "uvol %s %d", "12345678901234567890", 200) <= 47);
 }
 
 static void join_machine(void)

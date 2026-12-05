@@ -127,6 +127,10 @@ int ovl_lists_encode(char *out, int cap, const ovl_lists *l);
 // only, 1..23 of them). "guild <id>": 1 and the id. "join <guild|0> <channel>": 1, guild "" for 0.
 int ovl_parse_guild(const char *args, char *guild, size_t cap);
 int ovl_parse_join(const char *args, char *guild, size_t gcap, char *channel, size_t ccap);
+// ovl37, the call page's per-person actions: "umute <user> <0|1>" and "uvol <user> <0..200>" (this
+// console's playback of that person, user_audio.h). args is what follows the word: 1 and the user and the
+// value when it is one id and one number in 0..max, 0 otherwise.
+int ovl_parse_user_value(const char *args, char *user, size_t cap, int *value, int max);
 
 // ---- join with rollback ----------------------------------------------------------------------
 // The overlay asks to switch call: leave the current one, join the new one. voice_join/voice_leave

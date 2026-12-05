@@ -245,6 +245,26 @@ int ovl_parse_join(const char *args, char *guild, size_t gcap, char *channel, si
     return 1;
 }
 
+int ovl_parse_user_value(const char *args, char *user, size_t cap, int *value, int max)
+{
+    const char *p = args ? args : "", *u, *v, *extra;
+    const size_t un = word(&p, &u), vn = word(&p, &v);
+    if (!is_id(u, un) || un >= cap || vn == 0 || vn > 3 || word(&p, &extra) != 0)
+        return 0;
+    int n = 0;
+    for (size_t i = 0; i < vn; i++) {
+        if (v[i] < '0' || v[i] > '9')
+            return 0;
+        n = n * 10 + (v[i] - '0');
+    }
+    if (n > max)
+        return 0;
+    memcpy(user, u, un);
+    user[un] = 0;
+    *value = n;
+    return 1;
+}
+
 static void copy(char *out, size_t cap, const char *s)
 {
     snprintf(out, cap, "%s", s ? s : "");
