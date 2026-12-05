@@ -222,7 +222,7 @@ $(HOST_BUILD)/%.o: %.c
 	@mkdir -p $(@D)
 	@$(HOST_CC) $(if $(filter .deps/%,$<),-w) $(HOST_CFLAGS) $(if $(filter src/% tests/%,$<),-Werror) -MMD -MP -c $< -o $@
 
-test: $(HOST_BUILD)/png-decode-test $(HOST_BUILD)/sdp-server-test $(HOST_BUILD)/data-logs-test $(HOST_BUILD)/aacp-control-test $(HOST_BUILD)/selftest $(HOST_BUILD)/browser-storage-test $(HOST_BUILD)/client-read-state-test $(HOST_BUILD)/client-core-connection-test $(HOST_BUILD)/client-num-test $(HOST_BUILD)/chat-embeds-test $(HOST_BUILD)/hub-model-test $(HOST_BUILD)/hub-nav-test $(HOST_BUILD)/gif-frames-test $(HOST_BUILD)/audio-settings-test $(HOST_BUILD)/mic-test $(HOST_BUILD)/usb-scan-test $(HOST_BUILD)/call-audio-test $(HOST_BUILD)/call-people-test $(HOST_BUILD)/video-frame-test $(HOST_BUILD)/video-au-test $(HOST_BUILD)/video-viewer-test \
+test: $(HOST_BUILD)/png-decode-test $(HOST_BUILD)/sdp-server-test $(HOST_BUILD)/data-logs-test $(HOST_BUILD)/aacp-control-test $(HOST_BUILD)/selftest $(HOST_BUILD)/browser-storage-test $(HOST_BUILD)/client-read-state-test $(HOST_BUILD)/client-core-connection-test $(HOST_BUILD)/client-num-test $(HOST_BUILD)/chat-embeds-test $(HOST_BUILD)/hub-model-test $(HOST_BUILD)/hub-nav-test $(HOST_BUILD)/gif-frames-test $(HOST_BUILD)/audio-settings-test $(HOST_BUILD)/chat-backspace-test $(HOST_BUILD)/mic-test $(HOST_BUILD)/usb-scan-test $(HOST_BUILD)/call-audio-test $(HOST_BUILD)/call-people-test $(HOST_BUILD)/video-frame-test $(HOST_BUILD)/video-au-test $(HOST_BUILD)/video-viewer-test \
 		$(HOST_BUILD)/voice-recovery-test $(HOST_BUILD)/voice-dave-readd-test $(HOST_BUILD)/voice-stress-test $(HOST_BUILD)/audio-pacing-test $(HOST_BUILD)/stream-resume-test $(HOST_BUILD)/voice-wants-test $(HOST_BUILD)/video-live-test $(HOST_BUILD)/call-layout-test $(HOST_BUILD)/video-watch-test $(HOST_BUILD)/video-policy-test $(HOST_BUILD)/video-focus-test $(HOST_BUILD)/video-badge-test $(HOST_BUILD)/ui-batch-test \
 		$(HOST_BUILD)/video-orient-test $(HOST_BUILD)/stream-watch-test $(HOST_BUILD)/chat-video-dates-test $(HOST_BUILD)/hub-perf-test \
 		$(HOST_BUILD)/pcm-clients-test $(HOST_BUILD)/pcm-engine-test $(HOST_BUILD)/controller-prefs-test $(HOST_BUILD)/audio-route-test \
@@ -274,6 +274,7 @@ test: $(HOST_BUILD)/png-decode-test $(HOST_BUILD)/sdp-server-test $(HOST_BUILD)/
 	./$(HOST_BUILD)/hub-nav-test
 	./$(HOST_BUILD)/gif-frames-test
 	./$(HOST_BUILD)/audio-settings-test
+	./$(HOST_BUILD)/chat-backspace-test
 	./$(HOST_BUILD)/mic-test
 	./$(HOST_BUILD)/usb-scan-test
 	./$(HOST_BUILD)/call-audio-test
@@ -503,6 +504,14 @@ $(HOST_BUILD)/gif-frames-test: tests/gif_frames.cpp app/src/discord/gif.hpp
 AUDIO_SETTINGS_TEST_SUPPORT = app/src/core/save_file.cpp app/src/core/version.cpp \
 	app/src/ui/theme.cpp app/src/ui/components/component.cpp app/src/ui/components/scroll_area.cpp \
 	app/src/screens/keyboard.cpp app/src/discord/emoji.cpp
+
+# Backspace in the chat field takes one whole character (an emoji with its tone, ZWJ parts, flag
+# or keycap) and leaves valid UTF-8 (tests/chat_backspace.cpp includes keyboard.cpp).
+$(HOST_BUILD)/chat-backspace-test: tests/chat_backspace.cpp app/src/screens/keyboard.cpp app/src/screens/keyboard.hpp \
+		app/src/discord/emoji.cpp app/src/discord/emoji.hpp
+	@mkdir -p $(@D)
+	$(CXX) $(HOST_LDFLAGS) $(HOST_CXXFLAGS) -std=c++20 -Wall -Wextra -Werror -g $(HOST_LEGACY_ASAN) -ffunction-sections -fdata-sections \
+		-Iapp/src -Wl,--gc-sections -o $@ $< app/src/discord/emoji.cpp
 
 $(HOST_BUILD)/audio-settings-test: tests/audio_settings.cpp src/settings_help.h src/settings_help_lookup.h overlay/src/app/overlay_buttons.hpp app/src/screens/settings.cpp app/src/screens/settings.hpp app/src/discord/model.hpp app/src/discord/audio_devices.hpp $(AUDIO_SETTINGS_TEST_SUPPORT)
 	@mkdir -p $(@D)

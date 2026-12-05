@@ -28,6 +28,7 @@ class Keyboard
     // initial: replaces the draft (editing a message); empty keeps the draft.
     void open(const std::string &title, const std::string &initial = {});
     void insert(const std::string &text); // at the end, where the caret is
+    void erase(); // backspace: the last character as a person sees one (a whole emoji, a flag)
     Result update(const hui::InputFrame &input, float dt, hui::ui::Feedback &feedback);
     void draw(DrawList &list) const;
     const std::string &text() const
@@ -45,7 +46,6 @@ class Keyboard
 
   private:
     void press(int row, int col, hui::ui::Feedback &feedback);
-    void erase();
     bool emoji_asked_ = false;
 
     const Ink &ink_;

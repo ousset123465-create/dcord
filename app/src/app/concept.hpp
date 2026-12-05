@@ -80,10 +80,10 @@ struct ArtSet
     // for it again downloads it again. Unset on the host.
     std::function<void(const std::string &)> forget;
     // The system keyboard (console only; unset on the host). open() shows it
-    // with a title; poll() answers 0 while it is up (or none), 1 with the
-    // typed text in out, 2 when it was cancelled.
+    // with a title and the draft to go on editing; poll() answers 0 while it
+    // is up (or none), 1 with the typed text in out, 2 when it was cancelled.
     // ponytail: rides on ArtSet as the screens' one platform-services handle.
-    std::function<bool(const std::string &title)> keyboard_open;
+    std::function<bool(const std::string &title, const std::string &initial)> keyboard_open;
     std::function<int(std::string &out)> keyboard_poll;
 };
 

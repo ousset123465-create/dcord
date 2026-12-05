@@ -82,6 +82,19 @@ std::string shifted(const char *key, bool shift)
     return out;
 }
 
+// The text ends inside a multi-byte letter: its lead byte is there, not all its continuations.
+bool awaits_continuation(const std::string &text)
+{
+    std::size_t tail = 0;
+    while (tail < 3 && tail < text.size() && (static_cast<unsigned char>(text[text.size() - 1 - tail]) & 0xc0) == 0x80)
+        ++tail;
+    if (tail == text.size())
+        return false;
+    const unsigned char lead = static_cast<unsigned char>(text[text.size() - 1 - tail]);
+    const std::size_t need = lead >= 0xF0 ? 3 : lead >= 0xE0 ? 2 : lead >= 0xC0 ? 1 : 0;
+    return tail < need;
+}
+
 } // namespace
 
 void Keyboard::open(const std::string &title, const std::string &initial)
@@ -97,10 +110,8 @@ void Keyboard::open(const std::string &title, const std::string &initial)
 
 bool Keyboard::full() const
 {
-    std::size_t letters = 0;
-    for (const unsigned char c : text_)
-        letters += (c & 0xc0) != 0x80;
-    return letters >= 2000;
+    // Characters as a person counts them: an emoji with its tone or joined parts is one.
+    return discord::grapheme_count(text_) >= 2000;
 }
 
 void Keyboard::erase()
@@ -115,16 +126,9 @@ void Keyboard::erase()
             return;
         }
     }
-    for (std::size_t at = text_.size() > 40 ? text_.size() - 40 : 0; at < text_.size(); ++at)
-        if ((static_cast<unsigned char>(text_[at]) & 0xc0) != 0x80 && discord::emoji_length(text_, at) == text_.size() - at)
-        {
-            text_.erase(at);
-            return;
-        }
-    while (!text_.empty() && (static_cast<unsigned char>(text_.back()) & 0xc0) == 0x80)
-        text_.pop_back(); // continuation bytes of the last letter
-    if (!text_.empty())
-        text_.pop_back();
+    // Otherwise the last user-perceived character, whole: a letter with its accents, an
+    // emoji with its selector, skin tone, keycap, tags or ZWJ-joined parts, a flag.
+    text_.erase(discord::last_grapheme(text_));
 }
 
 void Keyboard::insert(const std::string &text)
@@ -184,6 +188,14 @@ Keyboard::Result Keyboard::update(const hui::InputFrame &input, float dt, hui::u
     {
         for (const char c : input.typed)
         {
+            // A letter's later bytes (they may come a frame apart) only finish the one begun;
+            // a letter turned away at the limit takes them with it.
+            if ((static_cast<unsigned char>(c) & 0xc0) == 0x80)
+            {
+                if (awaits_continuation(text_))
+                    text_ += c;
+                continue;
+            }
             if (c == '\n')
             {
                 if (text_.find_first_not_of(" \n") == std::string::npos)

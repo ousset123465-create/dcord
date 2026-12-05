@@ -32,6 +32,14 @@ int emoji_index(std::string_view text);
 // Bytes of the emoji sequence that starts at text[at] (with its skin tone, joined parts,
 // keycap or flag), 0 when none starts there. Plain digits, # and * are not emoji.
 std::size_t emoji_length(std::string_view text, std::size_t at);
+// User-perceived characters (grapheme clusters, after Unicode's UAX #29 for the cases chat
+// meets): a letter with its combining marks, an emoji with its selector, skin tone, keycap,
+// tags and ZWJ-joined parts, a flag's two regional indicators. Ill-formed bytes stand alone.
+// The byte after the cluster that starts at text[at].
+std::size_t grapheme_end(std::string_view text, std::size_t at);
+// Where the last cluster begins (0 for empty text): backspace erases from here.
+std::size_t last_grapheme(std::string_view text);
+std::size_t grapheme_count(std::string_view text);
 // Text as written (a draft) as it is drawn: each emoji, Unicode or a server's <:name:id>,
 // becomes kEmojiMark, listed in order in emojis.
 std::string mark_emoji(const std::string &raw, std::vector<Emoji> &emojis);

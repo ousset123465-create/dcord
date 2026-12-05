@@ -365,7 +365,9 @@ bool Chat::start_typing(const discord::Snapshot &s, hui::ui::Feedback &feedback)
     for (const discord::Message &m : messages(s))
         if (!reply_to_.empty() && m.id == reply_to_)
             title = "Replying to " + author_name(s, m);
-    if (ink_.art.keyboard_open && ink_.art.keyboard_open(title))
+    // The draft goes into the system keyboard too, so what waits in the bar (an emoji
+    // picked with L3) can be erased there; before, it opened empty and the draft stayed.
+    if (ink_.art.keyboard_open && ink_.art.keyboard_open(title, keys_.text()))
         mode_ = Mode::typing; // the system keyboard, where the console lets us have it
     else
     {
@@ -1063,7 +1065,13 @@ bool Chat::update(const discord::Snapshot &s, const hui::InputFrame &input, floa
             mode_ = Mode::browse;
             focus_ = -1;
         }
-        else if (state != 0) // cancelled or empty
+        else if (state == 1) // everything erased: the draft goes, and with it the reply
+        {
+            keys_.clear();
+            reply_to_.clear();
+            mode_ = Mode::browse;
+        }
+        else if (state != 0) // cancelled
         {
             if (keys_.text().empty())
                 reply_to_.clear();
@@ -1077,9 +1085,22 @@ bool Chat::update(const discord::Snapshot &s, const hui::InputFrame &input, floa
     if (mode_ == Mode::browse && !input.typed.empty())
     {
         std::string text;
+        bool erased = false;
         for (const char c : input.typed)
-            if (c != '\b' && c != '\n' && c != '\r' && c != '\x1b')
+            if (c == '\b' && text.empty() && !keys_.text().empty())
+            {
+                keys_.erase(); // Backspace on the bar's draft, a whole emoji at a time
+                erased = true;
+            }
+            else if (c != '\b' && c != '\n' && c != '\r' && c != '\x1b')
                 text += c;
+        if (erased && text.empty())
+        {
+            if (keys_.text().empty())
+                reply_to_.clear();
+            feedback.play(hui::audio::Cue::erase);
+            return true;
+        }
         if (!text.empty() && !can_send(s))
             feedback.play(hui::audio::Cue::error);
         else if (!text.empty())
