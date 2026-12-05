@@ -37,6 +37,7 @@
 #include "voice_video.h"
 #include "video_decode.h"
 #include "video_policy.h"
+#include "video_keyreq.h"
 #include "video_frame.h"
 #include "stream_watch.h"
 #include <stdatomic.h>
@@ -1571,6 +1572,7 @@ typedef struct {
     int orient;         // the orientation applied to its pictures (video_orient.h), -1 not logged yet
     int hw_seq_known;   // video_hwdec: the RTP sequence number after the last forwarded unit is known
     uint16_t hw_next_seq;
+    int64_t pli_since;  // when it started wanting a keyframe (video_keyreq.h orders by it), 0 not
 } video_stream;
 
 // ---- DAVE decrypt of a reassembled unit (voice_video.h) --------------------------------
@@ -2525,6 +2527,8 @@ static void *video_main(void *arg)
     unsigned gen = 0, stream_gen = 0, live_gen = 0, n_seen = 0;
     unsigned st_open_fail = 0, st_bad = 0, st_other_pt = 0, st_unmapped_rtx = 0, st_pli = 0, st_pli_fail = 0;
     int64_t st_at = now_ms();
+    static vkr_pacer video_pacer; // keyframe requests across the call (video_keyreq.h)
+    vkr_init(&video_pacer);
     for (;;) {
         pthread_mutex_lock(&vq_mu);
         if (!vq_count) {
@@ -2638,10 +2642,29 @@ static void *video_main(void *arg)
             if (s)
                 vrtp_push(&s->rx, &h, plain + h.off, now);
         }
+        // Keyframe requests, paced across the call (video_keyreq.h): a page of new tiles, a camera
+        // joining or a backlog no longer sends every PLI in the same tick (each answered by a
+        // 100-370 packet keyframe, all arriving together). First keyframes go first.
+        vkr_cand kc[VRX_MAX];
         for (int i = 0; i < VRX_MAX; i++) {
+            kc[i].want = 0;
             if (!vs[i].used)
                 continue;
             vrtp_poll(&vs[i].rx, now);
+            if (!vs[i].rx.want_pli) {
+                vs[i].pli_since = 0;
+                continue;
+            }
+            if (!vs[i].pli_since)
+                vs[i].pli_since = now;
+            kc[i].want = 1;
+            kc[i].urgent = vs[i].stream || vs[i].rx.st.keyframes == 0; // the watched Go Live, or no picture yet
+            kc[i].since_ms = vs[i].pli_since;
+            kc[i].last_ms = vs[i].rx.last_pli_ms;
+        }
+        for (int i; (i = vkr_pick(&video_pacer, kc, VRX_MAX, now)) >= 0;) {
+            kc[i].want = 0;
+            vs[i].pli_since = 0;
             if (vrtp_take_keyframe_request(&vs[i].rx, now)) {
                 uint8_t pli[12];
                 size_t pn = vs[i].stream ? 0 : vrtp_build_pli(pli, self_ssrc, vs[i].rx.ssrc);

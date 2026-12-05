@@ -18,6 +18,7 @@
 #include "video_live.h"
 #include "video_policy.h"
 #include "video_upload.h"
+#include "video_keyreq.h"
 
 #define UI_FRAME_US 16667.0
 #define MAX_CAMS 24
@@ -340,11 +341,295 @@ static void test_layers(void)
     assert(oa.tile_max_us <= VUP_BUDGET_US);
 }
 
+// ---- the core's receive path, millisecond by millisecond (c, d) ------------------------------------
+// The video thread of voice_audio.c as a model: the cameras on the live list (VLIVE_BUDGET, the page in
+// view) and the watched stream send 30 fps; a P frame is 6 packets (watched 20), a keyframe 120 (watched
+// 250), sent over 10 ms. Datagrams queue (VQ_SLOTS 1024; overflow loses them) for one thread that has
+// 1 ms of time per ms: 5 us a datagram, 1 ms to decode a P frame, 5 ms a keyframe. A broken or missing
+// frame makes the stream wait for a keyframe and want a PLI; a PLI is answered by a keyframe 50 ms later.
+// Rules compared: PLI pacing (before: per stream only; after: video_keyreq.h), the backlog skip (before:
+// every stream when the queue passes VDEC_BACKLOG; after: video_recover.h), the stall watch (before:
+// none; after: video_recover.h).
+#define SIM_STREAMS (VLIVE_BUDGET + 1) // slot VLIVE_BUDGET: the watched stream
+#define SIM_Q 1024
+#define SIM_BACKLOG (SIM_Q / 2)
+#define SIM_RTT 50
+#define SIM_MS 12000
+
+typedef struct {
+    int cams, scroll_ms, join_ms;
+    int loss_peer, loss_from, loss_to;   // camera index, 30 % of its frames lost in [from, to)
+    int slow_peer, slow_from, slow_to;   // its decode takes 30 ms a frame
+    int wedge_peer, wedge_at;            // its decoder gives no picture until closed
+    int pacer, recover;                  // the new rules
+} sim_cfg;
+typedef struct {
+    int max_pli_100ms, max_key_pkts_50ms, q_peak;
+    unsigned overflow, plis, innocent_skips;
+    double innocent_gap_ms, first_pic_ms, culprit_back_ms;
+    unsigned resyncs, reopens;
+} sim_out;
+
+typedef struct {
+    int on, cam, have_key_ever, need_key, skip, want, wedged, unwedged;
+    int64_t since, last_pli, key_at, last_pic, view_at, first_pic;
+    unsigned frame;
+    int frame_broken;
+} sim_st;
+typedef struct {
+    short s;
+    unsigned frame;
+    unsigned char last, key;
+} sim_pkt;
+
+#define WANT(x) do { if (!(x)->want) (x)->want = 1, (x)->since = t; } while (0)
+static unsigned lcg = 12345;
+static unsigned rnd(void) { return lcg = lcg * 1103515245u + 12345u, (lcg >> 16) & 0x7fff; }
+
+static sim_out run_core(sim_cfg c)
+{
+    sim_out o;
+    memset(&o, 0, sizeof o);
+    lcg = 12345;
+    static sim_pkt q[SIM_Q];
+    int qh = 0, qn = 0;
+    sim_st st[SIM_STREAMS];
+    memset(st, 0, sizeof st);
+    vkr_pacer pacer;
+    vkr_init(&pacer);
+    static int pli_at[SIM_MS], key_pkts_at[SIM_MS];
+    memset(pli_at, 0, sizeof pli_at);
+    memset(key_pkts_at, 0, sizeof key_pkts_at);
+    int cams = c.cams, page = 0;
+    double busy = 0.0; // thread time owed (ms)
+    // A stream's outgoing frame: packets queued over the next ms (key: 12 a ms over 10 ms).
+    int sending[SIM_STREAMS], send_key[SIM_STREAMS];
+    unsigned send_frame[SIM_STREAMS];
+    memset(sending, 0, sizeof sending);
+    const int64_t culprit_end = c.loss_peer >= 0 ? c.loss_to : c.slow_peer >= 0 ? c.slow_to : c.wedge_peer >= 0 ? c.wedge_at : -1;
+    const int culprit = c.loss_peer >= 0 ? c.loss_peer : c.slow_peer >= 0 ? c.slow_peer : c.wedge_peer;
+    o.culprit_back_ms = -1.0;
+    for (int t = 0; t < SIM_MS; t++) {
+        // The live list: the page in view (scroll, join), the watched stream always.
+        int repage = t == 0;
+        if (c.join_ms && t == c.join_ms)
+            cams++, repage = 1;
+        if (c.scroll_ms && t && t % c.scroll_ms == 0)
+            page++, repage = 1;
+        if (repage) {
+            const int pages = (cams + VLIVE_BUDGET - 1) / VLIVE_BUDGET, first = (page % pages) * VLIVE_BUDGET;
+            int want_cam[VLIVE_BUDGET], nw = 0;
+            for (int k = first; k < cams && nw < VLIVE_BUDGET; k++)
+                want_cam[nw++] = k;
+            for (int i = 0; i < VLIVE_BUDGET; i++) { // who left: memory and decoder go (video_live_apply)
+                int keep = 0;
+                for (int k = 0; k < nw; k++)
+                    keep |= st[i].on && st[i].cam == want_cam[k];
+                if (!keep)
+                    memset(&st[i], 0, sizeof st[i]);
+            }
+            for (int k = 0; k < nw; k++) {
+                int have = 0;
+                for (int i = 0; i < VLIVE_BUDGET; i++)
+                    have |= st[i].on && st[i].cam == want_cam[k];
+                for (int i = 0; !have && i < VLIVE_BUDGET; i++)
+                    if (!st[i].on) {
+                        memset(&st[i], 0, sizeof st[i]);
+                        st[i].on = 1, st[i].cam = want_cam[k], st[i].need_key = 1, st[i].want = 1, st[i].since = t;
+                        st[i].last_pli = -1, st[i].key_at = -1, st[i].view_at = t, st[i].first_pic = -1;
+                        have = 1;
+                    }
+            }
+            if (t == 0) {
+                sim_st *w = &st[VLIVE_BUDGET];
+                w->on = 1, w->cam = 1000, w->need_key = 1, w->want = 1, w->since = 0, w->last_pli = -1, w->key_at = -1;
+                w->first_pic = -1;
+            }
+        }
+        // Senders: a frame every 33 ms (phase per camera); a keyframe if one was asked for.
+        for (int i = 0; i < SIM_STREAMS; i++) {
+            sim_st *x = &st[i];
+            if (!x->on)
+                continue;
+            const int big = i == VLIVE_BUDGET;
+            if ((t + x->cam * 7) % 33 == 0) {
+                const int key = x->key_at >= 0 && t >= x->key_at;
+                if (key)
+                    x->key_at = -1;
+                sending[i] = key ? (big ? 250 : 120) : (big ? 20 : 6);
+                send_key[i] = key;
+                send_frame[i] = ++x->frame;
+                const int lost = c.loss_peer == x->cam && t >= c.loss_from && t < c.loss_to && rnd() % 100 < 30;
+                if (lost)
+                    sending[i] = 0, x->frame_broken = 1; // the whole frame (and the stream's sequence) broken
+            }
+            const int now_pkts = send_key[i] ? (sending[i] < 25 ? sending[i] : 25) : sending[i];
+            for (int k = 0; k < now_pkts; k++) {
+                sending[i]--;
+                if (send_key[i])
+                    key_pkts_at[t]++;
+                if (qn == SIM_Q) { // the queue is full: the datagram is lost (st_vq_full)
+                    o.overflow++;
+                    x->frame_broken = 1;
+                    continue;
+                }
+                sim_pkt *p = &q[(qh + qn++) % SIM_Q];
+                p->s = (short)i, p->frame = send_frame[i], p->last = sending[i] == 0, p->key = (unsigned char)send_key[i];
+            }
+        }
+        if (qn > o.q_peak)
+            o.q_peak = qn;
+        // The video thread: 1 ms of work a ms.
+        busy -= 1.0;
+        if (busy < 0.0)
+            busy = 0.0;
+        int active = 0;
+        for (int i = 0; i < SIM_STREAMS; i++)
+            active += st[i].on && !st[i].need_key;
+        while (qn && busy < 1.0) {
+            const sim_pkt p = q[qh];
+            qh = (qh + 1) % SIM_Q, qn--;
+            busy += 0.005;
+            sim_st *x = &st[p.s];
+            if (!x->on || !p.last)
+                continue;
+            // A whole frame: decode it, or skip it.
+            if (x->frame_broken) {
+                x->frame_broken = 0;
+                if (!p.key) {
+                    x->need_key = 1;
+                    WANT(x);
+                    continue;
+                }
+            }
+            if (p.key)
+                x->need_key = 0, x->skip = 0, x->have_key_ever = 1;
+            if (x->need_key) {
+                WANT(x);
+                continue;
+            }
+            if (!p.key && !x->skip) {
+                int skip = 0;
+                if (c.recover) {
+                } else
+                    skip = qn > SIM_BACKLOG; // every stream, whatever its share
+                if (skip) {
+                    x->skip = 1;
+                    WANT(x);
+                    if (x->cam != culprit)
+                        o.innocent_skips++;
+                }
+            }
+            if (x->skip) {
+                if (x->cam != culprit)
+                    o.innocent_skips++;
+                continue;
+            }
+            double cost = p.key ? 5.0 : 1.0;
+            if (x->cam == c.slow_peer && t >= c.slow_from && t < c.slow_to)
+                cost = 30.0;
+            busy += cost;
+            if (x->cam == c.wedge_peer && t >= c.wedge_at && !x->wedged && !x->unwedged)
+                x->wedged = 1;
+            if (x->wedged) { // no picture comes out
+                if (c.recover) {
+                }
+                continue;
+            }
+            if (x->first_pic < 0) {
+                x->first_pic = t;
+                if (p.s < VLIVE_BUDGET && x->view_at > 0 && t - x->view_at > o.first_pic_ms)
+                    o.first_pic_ms = t - x->view_at;
+            }
+            if (x->last_pic && x->cam != culprit && t > 1500 && t - x->last_pic > o.innocent_gap_ms)
+                o.innocent_gap_ms = t - x->last_pic;
+            if (culprit >= 0 && x->cam == culprit && t >= culprit_end && o.culprit_back_ms < 0 && x->last_pic < culprit_end)
+                o.culprit_back_ms = t - culprit_end;
+            x->last_pic = t;
+        }
+        // Keyframe requests.
+        vkr_cand cand[SIM_STREAMS];
+        for (int i = 0; i < SIM_STREAMS; i++) {
+            cand[i].want = st[i].on && st[i].want;
+            cand[i].urgent = !st[i].have_key_ever || i == VLIVE_BUDGET;
+            cand[i].since_ms = st[i].since;
+            cand[i].last_ms = st[i].last_pli;
+        }
+        for (;;) {
+            int pick = -1;
+            if (c.pacer)
+                pick = vkr_pick(&pacer, cand, SIM_STREAMS, t);
+            else
+                for (int i = 0; i < SIM_STREAMS && pick < 0; i++)
+                    if (cand[i].want && (cand[i].last_ms < 0 || t - cand[i].last_ms >= VRTP_PLI_MIN_MS))
+                        pick = i;
+            if (pick < 0)
+                break;
+            cand[pick].want = 0;
+            st[pick].want = 0, st[pick].last_pli = t, st[pick].key_at = t + SIM_RTT;
+            pli_at[t]++;
+            o.plis++;
+        }
+    }
+    for (int t = 0; t < SIM_MS; t++) {
+        int a = 0, b = 0;
+        for (int k = t; k < t + 100 && k < SIM_MS; k++)
+            a += pli_at[k];
+        for (int k = t; k < t + 50 && k < SIM_MS; k++)
+            b += key_pkts_at[k];
+        o.max_pli_100ms = a > o.max_pli_100ms ? a : o.max_pli_100ms;
+        o.max_key_pkts_50ms = b > o.max_key_pkts_50ms ? b : o.max_key_pkts_50ms;
+    }
+    return o;
+}
+
+static void print_core(const char *label, sim_out o)
+{
+    printf("  %-6s PLIs %3u (max %d in 100 ms) | keyframe packets max %4d in 50 ms | queue peak %4d, lost to overflow %4u | "
+           "other tiles: skipped frames %4u, longest freeze %5.0f ms | new tile first picture max %4.0f ms | "
+           "troubled peer back %5.0f ms after | resyncs %u reopens %u\n",
+           label, o.plis, o.max_pli_100ms, o.max_key_pkts_50ms, o.q_peak, o.overflow, o.innocent_skips,
+           o.innocent_gap_ms, o.first_pic_ms, o.culprit_back_ms, o.resyncs, o.reopens);
+}
+
+static void test_keyreq(void)
+{
+    printf("(c) keyframe requests: urgent one per %d ms, others one per %d ms, per stream one per %d ms\n",
+           VKR_URGENT_SPACING_MS, VKR_SPACING_MS, VRTP_PLI_MIN_MS);
+    {   // Unit: urgent first, spacing, per-stream limit.
+        vkr_pacer p;
+        vkr_init(&p);
+        vkr_cand c[3] = {{1, 0, 0, -1}, {1, 1, 5, -1}, {1, 1, 3, -1}};
+        assert(vkr_pick(&p, c, 3, 10) == 2); // the oldest urgent
+        c[2].want = 0;
+        assert(vkr_pick(&p, c, 3, 20) == -1); // spacing
+        assert(vkr_pick(&p, c, 3, 35) == 1);
+        c[1].want = 0;
+        assert(vkr_pick(&p, c, 3, 100) == -1 && vkr_pick(&p, c, 3, 185) == 0);
+        c[0].last_ms = 185;
+        assert(vkr_pick(&p, c, 3, 1000) == -1); // its own limit
+    }
+    // 12 cameras on at once, the page scrolling every 2 s, a camera joining at 5 s (on the page in view
+    // at that moment), the watched stream on. The backlog rule is the old one in both: this is (c) alone.
+    sim_cfg c = {12, 2000, 5000, -1, 0, 0, -1, 0, 0, -1, 0, 0, 0};
+    const sim_out b = run_core(c);
+    c.pacer = 1;
+    const sim_out a = run_core(c);
+    printf("  12 cameras, scroll every 2 s, a camera joins at 5 s:\n");
+    print_core("before", b);
+    print_core("after", a);
+    assert(a.max_pli_100ms <= 100 / VKR_URGENT_SPACING_MS);
+    assert(a.max_key_pkts_50ms <= b.max_key_pkts_50ms && a.q_peak <= b.q_peak && a.overflow <= b.overflow);
+    // A tile scrolled into view still gets its keyframe quickly: its first picture within 300 ms.
+    assert(a.first_pic_ms > 0 && a.first_pic_ms <= 300);
+}
+
 int main(void)
 {
     setvbuf(stdout, NULL, _IONBF, 0);
     test_uploads();
     test_layers();
+    test_keyreq();
     printf("video crowd: all passed\n");
     return 0;
 }
