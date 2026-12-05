@@ -424,18 +424,20 @@ class HwDecodePolicy
     // The startup probe, run once (later calls return the cached answer). probe: 0 sound, else a
     // failure with *why. Cheap by contract: no allocation, no decoder (HwDecoder::probe).
     template <typename Probe>
-    bool probe_once(Probe &&probe, std::int64_t now_us = 0, std::int64_t done_us = 0)
+    bool probe_once(Probe &&probe)
     {
         if (probed_)
             return probe_ok_;
         std::string why;
+        const std::uint64_t t0 = hw_now_us();
         const int rc = probe(&why);
+        const std::uint64_t t1 = hw_now_us();
         probed_ = true;
         probe_ok_ = rc == 0;
         probe_why_ = why;
         say(hw_fmt("[HWDEC] startup probe: %s%s%s us=%lld", probe_ok_ ? "sound, hardware decode is the default"
                                                                      : "unsound, software decode only",
-                   probe_ok_ ? "" : " - ", probe_ok_ ? "" : why.c_str(), static_cast<long long>(done_us - now_us)));
+                   probe_ok_ ? "" : " - ", probe_ok_ ? "" : why.c_str(), static_cast<long long>(t1 - t0)));
         return probe_ok_;
     }
     bool probed() const { return probed_; }

@@ -99,6 +99,13 @@ class HwBackend
     virtual bool dead() const = 0;
     virtual std::uint64_t direct_bytes() const = 0;
     virtual std::uint64_t flexible_bytes() const = 0;
+    // The cheap startup check (no allocation, no decoder): 0 sound, else an error with *why. A
+    // backend without one has nothing to check.
+    virtual int probe(std::string *why)
+    {
+        (void)why;
+        return 0;
+    }
 };
 
 // The decoder config for a stream of w x h: 1280x720 when it fits (52.6 MiB on the console in
@@ -355,7 +362,7 @@ class HwDecoder final : public HwBackend
 
     // The cheap startup probe: the sysmodule loads and all nine calls resolve inside the app's own
     // libSceVideodec2 text. Nothing is allocated and no decoder is created. 0, or an error with *why.
-    int probe(std::string *why)
+    int probe(std::string *why) override
     {
         if (dead_)
             return fail(why, "dead", kHwDead);

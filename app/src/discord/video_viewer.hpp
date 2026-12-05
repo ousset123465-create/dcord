@@ -178,6 +178,22 @@ class VideoViewer
         return true;
     }
 
+    // The frame source changes (software <-> the app's hardware decoder, prefs video_hwdec): the
+    // new source numbers its frames on its own, so the next frame from it is newer whatever its seq.
+    // Without this, hardware frames (1, 2, ...) after software ones (the core's seq, far higher)
+    // were all stale, and the viewer said "Stream ended" kEndedMs later. A request still in flight
+    // belongs to the old source: its answer is dropped (new generation). The state and the ended
+    // clock carry on.
+    void rebase(std::int64_t now)
+    {
+        if (state_ == State::idle)
+            return;
+        ++generation_;
+        in_flight_ = false;
+        seq_ = 0;
+        next_at_ = now;
+    }
+
     // The viewer's quality (VWATCH_*, src/video_watch.h); the next request carries it.
     void set_quality(int q) { quality_ = vwatch_choice(q); }
     int quality() const { return quality_; }
