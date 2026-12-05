@@ -11,6 +11,7 @@
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
+#include <time.h>
 #include <unistd.h>
 
 #include <cJSON.h>
@@ -18,6 +19,7 @@
 #include "chat.h"
 #include "guild_folders.h"
 #include "user_audio.h"
+#include "utf8_safe.h"
 
 // main.c's, which this test does not link (as tests/gateway.c).
 int core_sign_out(void)
@@ -313,6 +315,89 @@ static void test_chat(void)
     assert(strcmp(people[0].id, "10") == 0 && people[0].volume == 50 && people[0].local_mute == 1);
     assert(people[0].is_friend == 1 && people[0].request_out == 0);
     ua_clear();
+    // ovl35: a stable call order. Two join after ana; then each mutes, unmutes, turns a camera on:
+    // nobody moves. Only a leave takes a row out (the others keep their order) and a join adds one last.
+    dispatch("VOICE_STATE_UPDATE", "{\"user_id\":\"20\",\"guild_id\":\"900\",\"channel_id\":\"52\",\"self_mute\":false}");
+    dispatch("VOICE_STATE_UPDATE", "{\"user_id\":\"21\",\"guild_id\":\"900\",\"channel_id\":\"52\",\"self_mute\":false}");
+    for (int round = 0; round < 6; round++) {
+        const char *who = round % 3 == 0 ? "10" : round % 3 == 1 ? "20" : "21";
+        char ev[200];
+        snprintf(ev, sizeof ev, "{\"user_id\":\"%s\",\"guild_id\":\"900\",\"channel_id\":\"52\",\"self_mute\":%s,\"self_video\":%s}",
+                 who, round & 1 ? "true" : "false", round > 3 ? "true" : "false");
+        dispatch("VOICE_STATE_UPDATE", ev);
+        assert(chat_call_people("52", call, sizeof call, people, 4) == 3);
+        assert(!strcmp(people[0].id, "10") && !strcmp(people[1].id, "20") && !strcmp(people[2].id, "21"));
+    }
+    // The last states were kept, in place: 20 camera on and unmuted (round 4), 21 camera on and muted (round 5).
+    assert(people[1].cam == 1 && people[1].muted == 0 && people[2].cam == 1 && people[2].muted == 1);
+    dispatch("VOICE_STATE_UPDATE", "{\"user_id\":\"20\",\"guild_id\":\"900\",\"channel_id\":null}");
+    assert(chat_call_people("52", call, sizeof call, people, 4) == 2 && !strcmp(people[0].id, "10") && !strcmp(people[1].id, "21"));
+    dispatch("VOICE_STATE_UPDATE", "{\"user_id\":\"20\",\"guild_id\":\"900\",\"channel_id\":\"52\"}");
+    assert(chat_call_people("52", call, sizeof call, people, 4) == 3 && !strcmp(people[2].id, "20"));
+    // Moving to another channel takes the old state out (never two states of one user).
+    dispatch("VOICE_STATE_UPDATE", "{\"user_id\":\"20\",\"guild_id\":\"900\",\"channel_id\":\"51\"}");
+    assert(chat_call_people("52", call, sizeof call, people, 4) == 2);
+    assert(chat_call_people("51", call, sizeof call, people, 4) == 1 && !strcmp(people[0].id, "20"));
+    dispatch("VOICE_STATE_UPDATE", "{\"user_id\":\"20\",\"guild_id\":\"900\",\"channel_id\":null}");
+    dispatch("VOICE_STATE_UPDATE", "{\"user_id\":\"21\",\"guild_id\":\"900\",\"channel_id\":null}");
+    // ovl35, the Voice tab: every voice channel of the server, the empty one too, in Discord's order,
+    // and one U record a person (with their mute state) for the panel's expanded rows.
+    {
+        static ovl_lists lists;
+        dispatch("VOICE_STATE_UPDATE", "{\"user_id\":\"12\",\"guild_id\":\"900\",\"channel_id\":\"52\",\"self_deaf\":true,\"self_stream\":true}");
+        assert(chat_lists_snapshot("900", &lists) == 1 && !strcmp(lists.guild, "900"));
+        assert(lists.nv == 2 && !strcmp(lists.v[0].id, "52") && !strcmp(lists.v[1].id, "51"));
+        assert(lists.v[0].users == 2 && lists.v[1].users == 0 && lists.v[1].limit == 4 && !lists.v[1].who[0]);
+        assert(!strcmp(lists.v[1].name, "Empty room"));
+        assert(lists.nm == 2 && !strcmp(lists.m[0].channel, "52") && !strcmp(lists.m[0].user, "10") && !strcmp(lists.m[0].name, "ana"));
+        assert(!strcmp(lists.m[0].flags, "m") && /* muted in the order test above */ !strcmp(lists.m[1].user, "12") && !strcmp(lists.m[1].flags, "dL"));
+        static char feed[OVL_LISTS_MAX];
+        static ovl_lists back;
+        assert(ovl_lists_encode(feed, sizeof feed, &lists) > 0 && ovl_lists_decode(feed, &back));
+        assert(back.nv == 2 && back.nm == 2 && strstr(feed, "V\t51\t0\t4\t") && strstr(feed, "U\t52\t12\tdL\tcy\n"));
+        dispatch("VOICE_STATE_UPDATE", "{\"user_id\":\"12\",\"guild_id\":\"900\",\"channel_id\":null}");
+    }
+    // ovl35, item 5: server and channel names with accents and other scripts, sent raw (as Discord
+    // does) or as \u escapes (a surrogate pair for the emoji), keep every byte up to lists.bin; a
+    // 100-character name (Discord's limit) is cut on a character, never inside one.
+    {
+        static char ev[4096], longname[512];
+        longname[0] = 0;
+        for (int i = 0; i < 100; i++)
+            strcat(longname, "\xce\xa9"); // 100 x Omega: 200 bytes
+        snprintf(ev, sizeof ev,
+                 "{\"id\":\"950\",\"owner_id\":\"1\",\"name\":\"Caf\\u00e9 \\ud83c\\udfae \xe6\x97\xa5\xe6\x9c\xac\",\"roles\":[],"
+                 "\"channels\":[{\"id\":\"951\",\"type\":2,\"name\":\"\xd0\x93\xd0\xbe\xd0\xbb\xd0\xbe\xd1\x81 \xc3\xa9t\xc3\xa9\",\"position\":0}],"
+                 "\"voice_states\":[]}");
+        dispatch("GUILD_CREATE", ev);
+        snprintf(ev, sizeof ev,
+                 "{\"id\":\"960\",\"owner_id\":\"1\",\"name\":\"%s\",\"roles\":[],\"channels\":[{\"id\":\"961\",\"type\":2,"
+                 "\"name\":\"%s\",\"position\":0}],\"voice_states\":[]}", longname, longname);
+        dispatch("GUILD_CREATE", ev);
+        static ovl_lists lists, back;
+        static char feed[OVL_LISTS_MAX];
+        assert(chat_lists_snapshot("950", &lists) == 1 && lists.nv == 1);
+        const char *want = "Caf\xc3\xa9 \xf0\x9f\x8e\xae \xe6\x97\xa5\xe6\x9c\xac";
+        int g950 = -1, g960 = -1;
+        for (int i = 0; i < lists.ng; i++) {
+            if (!strcmp(lists.g[i].id, "950"))
+                g950 = i;
+            if (!strcmp(lists.g[i].id, "960"))
+                g960 = i;
+        }
+        assert(g950 >= 0 && g960 >= 0 && !strcmp(lists.g[g950].name, want));
+        assert(!strcmp(lists.v[0].name, "\xd0\x93\xd0\xbe\xd0\xbb\xd0\xbe\xd1\x81 \xc3\xa9t\xc3\xa9"));
+        assert(ovl_lists_encode(feed, sizeof feed, &lists) > 0 && utf8_valid(feed) && ovl_lists_decode(feed, &back));
+        assert(!strcmp(back.g[g950].name, want) && !strcmp(back.v[0].name, lists.v[0].name));
+        // The long one: char[64] in the snapshot cut it inside an Omega; lists.bin carries 24 whole ones.
+        assert(!utf8_valid(lists.g[g960].name) && strlen(lists.g[g960].name) == 63);
+        assert(utf8_valid(back.g[g960].name) && strlen(back.g[g960].name) == 48 && !strncmp(back.g[g960].name, longname, 48));
+        assert(chat_lists_snapshot("960", &lists) == 1 && ovl_lists_encode(feed, sizeof feed, &lists) > 0 && utf8_valid(feed));
+        chat_place place;
+        assert(chat_place_of("961", &place) && !strncmp(place.server, longname, 62) && strlen(place.server) == 63); // the cut the chat feed gets
+        dispatch("GUILD_DELETE", "{\"id\":\"950\"}");
+        dispatch("GUILD_DELETE", "{\"id\":\"960\"}");
+    }
 
     // Our request is accepted: friends now. Ben's request is withdrawn.
     dispatch("RELATIONSHIP_ADD", "{\"id\":\"12\",\"type\":1,\"user\":{\"id\":\"12\",\"username\":\"cy\"}}");
@@ -338,6 +423,60 @@ static void test_chat(void)
     assert(cJSON_GetObjectItem(p, "activity_type")->valueint == 2);
     assert(strcmp(cJSON_GetStringValue(cJSON_GetObjectItem(p, "activity_details")), "Some Song") == 0);
     cJSON_Delete(t);
+
+    // ovl35, the overlay's friends: every friend, online and recently messaged first (newest DM
+    // first), then the other online ones, then offline, each in Discord's order; and the friends in
+    // voice, a channel this account cannot see too (named only by its server).
+    {
+        dispatch("RELATIONSHIP_ADD", "{\"id\":\"15\",\"type\":1,\"user\":{\"id\":\"15\",\"username\":\"eve\"}}");
+        dispatch("RELATIONSHIP_ADD", "{\"id\":\"16\",\"type\":1,\"user\":{\"id\":\"16\",\"username\":\"fay\"}}");
+        dispatch("RELATIONSHIP_ADD", "{\"id\":\"17\",\"type\":1,\"user\":{\"id\":\"17\",\"username\":\"gus\"}}");
+        dispatch("PRESENCE_UPDATE", "{\"user\":{\"id\":\"15\"},\"status\":\"online\",\"activities\":[{\"type\":0,\"name\":\"Hades\"}]}");
+        dispatch("PRESENCE_UPDATE", "{\"user\":{\"id\":\"16\"},\"status\":\"idle\",\"activities\":[]}");
+        const long long now_ms = (long long)time(NULL) * 1000;
+        char ev[300];
+        const long long ago[3] = {86400000LL, 30LL * 86400000, 7200000LL}; // eve 1 day, fay 30 days, ana 2 hours
+        const char *who[3] = {"15", "16", "10"};
+        for (int i = 0; i < 3; i++) {
+            snprintf(ev, sizeof ev, "{\"id\":\"%d\",\"type\":1,\"last_message_id\":\"%llu\",\"recipients\":[{\"id\":\"%s\"}]}", 700 + i,
+                     (unsigned long long)(now_ms - ago[i] - 1420070400000LL) << 22, who[i]);
+            dispatch("CHANNEL_CREATE", ev);
+        }
+        dispatch("CALL_CREATE", "{\"channel_id\":\"701\",\"ringing\":[]}");
+        dispatch("VOICE_STATE_UPDATE", "{\"user_id\":\"15\",\"guild_id\":\"900\",\"channel_id\":\"58\"}"); // not one of ours
+        static ovl_lists lists;
+        assert(chat_lists_snapshot("900", &lists) == 1);
+        assert(lists.friends == 5 && lists.np == 5);
+        const char *order[5] = {"10", "15", "16", "12", "17"};
+        for (int i = 0; i < 5; i++)
+            assert(!strcmp(lists.p[i].user, order[i]));
+        assert(lists.p[0].status == 'd' && !strcmp(lists.p[0].flags, "rv") && !strcmp(lists.p[0].dm, "702"));
+        assert(!strcmp(lists.p[0].activity, "Listening to Spotify: Some Song") && !strcmp(lists.p[0].custom, "brb dinner"));
+        assert(lists.p[1].status == 'o' && !strcmp(lists.p[1].flags, "rv") && !strcmp(lists.p[1].activity, "Playing Hades"));
+        assert(lists.p[2].status == 'i' && !strcmp(lists.p[2].flags, "c") && !strcmp(lists.p[2].dm, "701"));
+        assert(lists.p[3].status == 'f' && !lists.p[3].dm[0] && !strcmp(lists.p[3].name, "cy") && lists.p[4].status == 'f');
+        int hidden = -1, seen = -1;
+        for (int i = 0; i < lists.nf; i++) {
+            if (!strcmp(lists.f[i].user, "15"))
+                hidden = i;
+            if (!strcmp(lists.f[i].user, "10"))
+                seen = i;
+        }
+        assert(hidden >= 0 && lists.f[hidden].kind == 'h' && !lists.f[hidden].channel[0] && !strcmp(lists.f[hidden].guild, "900"));
+        assert(!strcmp(lists.f[hidden].where, "Night \xc2\xb7 In a voice channel") && !lists.f[hidden].chan_name[0]);
+        assert(seen >= 0 && lists.f[seen].kind == 'g' && !strcmp(lists.f[seen].channel, "52") &&
+               !strcmp(lists.f[seen].where, "Night \xc2\xb7 Busy room") && !strcmp(lists.f[seen].chan_name, "Busy room"));
+        static char feed[OVL_LISTS_MAX];
+        static ovl_lists back;
+        assert(ovl_lists_encode(feed, sizeof feed, &lists) > 0 && ovl_lists_decode(feed, &back) && !strstr(feed, "\t58\t"));
+        assert(back.np == 5 && back.friends == 5 && back.f[hidden].kind == 'h');
+        dispatch("VOICE_STATE_UPDATE", "{\"user_id\":\"15\",\"guild_id\":\"900\",\"channel_id\":null}");
+        // The Friends tab's chat and call: the one-to-one DM of a friend, none for one without.
+        char dm[24];
+        assert(chat_dm_channel("15", dm, sizeof dm) && !strcmp(dm, "700") && chat_dm_channel("10", dm, sizeof dm) && !strcmp(dm, "702"));
+        assert(!chat_dm_channel("17", dm, sizeof dm) && !chat_dm_channel(NULL, dm, sizeof dm) && !chat_dm_channel("15", dm, 3));
+        assert(chat_call_active("701") && !chat_call_active("700"));
+    }
 
     // A settings update about something else keeps the folders; one with folders replaces them.
     const long before = chat_tree_version();

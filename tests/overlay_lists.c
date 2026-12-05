@@ -45,6 +45,14 @@ static void sample(ovl_lists *l)
     snprintf(l->f[1].channel, sizeof l->f[1].channel, "777"); // a DM call: guild ""
     snprintf(l->f[1].name, sizeof l->f[1].name, "Theo");
     snprintf(l->f[1].where, sizeof l->f[1].where, "Direct call");
+    l->nm = 2;
+    snprintf(l->m[0].channel, sizeof l->m[0].channel, "222");
+    snprintf(l->m[0].user, sizeof l->m[0].user, "900");
+    snprintf(l->m[0].flags, sizeof l->m[0].flags, "mC");
+    snprintf(l->m[0].name, sizeof l->m[0].name, "Mira");
+    snprintf(l->m[1].channel, sizeof l->m[1].channel, "222");
+    snprintf(l->m[1].user, sizeof l->m[1].user, "902");
+    snprintf(l->m[1].name, sizeof l->m[1].name, "Th\xc3\xa9o\tx"); // flags "" goes out as "-"
 }
 
 static void round_trip(void)
@@ -56,9 +64,12 @@ static void round_trip(void)
     assert(strstr(feed, "V\t222\t2\t10\t64000\tGeneral\tMira, Theo\n"));
     assert(strstr(feed, "V\t223\t0\t0\t0\tRaid night late\t\n"));
     assert(strstr(feed, "G\t111\ta_abc\t3\tNight Shift\n"));
-    assert(strstr(feed, "F\t901\t0\t777\t\tTheo\tDirect call\n"));
-    // Order: header, channels, servers, friends.
-    assert(strstr(feed, "\nV\t") < strstr(feed, "\nG\t") && strstr(feed, "\nG\t") < strstr(feed, "\nF\t"));
+    assert(strstr(feed, "F\t901\t0\t777\t\tTheo\tDirect call\td\t\t\n")); // ovl35: kind, server, channel name
+    assert(strstr(feed, "F\t900\t111\t222\t900_hash\tMira\tNight Shift \xc2\xb7 General\tg\t\t\n"));
+    assert(strstr(feed, "U\t222\t900\tmC\tMira\n") && strstr(feed, "U\t222\t902\t-\tTh\xc3\xa9o x\n"));
+    // Order: header, channels, their people, servers, friends.
+    assert(strstr(feed, "\nV\t") < strstr(feed, "\nU\t") && strstr(feed, "\nU\t") < strstr(feed, "\nG\t") &&
+           strstr(feed, "\nG\t") < strstr(feed, "\nF\t"));
     assert(ovl_lists_decode(feed, &out));
     assert(out.rev == 7 && !strcmp(out.guild, "111") && !strcmp(out.current, "222") && !strcmp(out.status, "ok"));
     assert(out.ng == 2 && out.nv == 2 && out.nf == 2);
@@ -68,6 +79,7 @@ static void round_trip(void)
     assert(!strcmp(out.v[1].name, "Raid night late") && !out.v[1].who[0]);
     assert(!strcmp(out.f[0].guild, "111") && !strcmp(out.f[0].avatar, "900_hash") && !strcmp(out.f[0].where, "Night Shift \xc2\xb7 General"));
     assert(!out.f[1].guild[0] && !strcmp(out.f[1].channel, "777")); // wire 0: a DM call
+    assert(out.nm == 2 && !strcmp(out.m[0].flags, "mC") && !strcmp(out.m[1].flags, "-") && !strcmp(out.m[1].name, "Th\xc3\xa9o x"));
     // Re-encoding the decoded lists gives the same bytes (ahash is core-only and was empty).
     static char again[OVL_LISTS_MAX];
     assert(ovl_lists_encode(again, sizeof again, &out) == n && !strcmp(again, feed));
@@ -76,6 +88,74 @@ static void round_trip(void)
     snprintf(in.status, sizeof in.status, "error:Channel is full");
     ovl_lists_encode(feed, sizeof feed, &in);
     assert(ovl_lists_decode(feed, &out) && !strcmp(out.status, "error:Channel is full"));
+}
+
+// ovl35: the friends in voice with their kind (a hidden channel), the friends list and its total.
+static void friends_records(void)
+{
+    sample(&in);
+    in.friends = 3;
+    ovl_friend *h = &in.f[in.nf++];
+    memset(h, 0, sizeof *h);
+    snprintf(h->user, sizeof h->user, "903");
+    snprintf(h->guild, sizeof h->guild, "111");
+    snprintf(h->channel, sizeof h->channel, "999"); // the core sends none; the encoder never does either
+    snprintf(h->name, sizeof h->name, "Sam");
+    snprintf(h->where, sizeof h->where, "Night Shift \xc2\xb7 In a voice channel");
+    snprintf(h->server, sizeof h->server, "Night Shift");
+    snprintf(h->chan_name, sizeof h->chan_name, "secret");
+    h->kind = 'h';
+    in.f[0].kind = 'g';
+    snprintf(in.f[0].server, sizeof in.f[0].server, "Night Shift");
+    snprintf(in.f[0].chan_name, sizeof in.f[0].chan_name, "General");
+    in.np = 2;
+    memset(in.p, 0, sizeof in.p[0] * 2);
+    snprintf(in.p[0].user, sizeof in.p[0].user, "900");
+    in.p[0].status = 'o';
+    snprintf(in.p[0].flags, sizeof in.p[0].flags, "rv");
+    snprintf(in.p[0].dm, sizeof in.p[0].dm, "555");
+    snprintf(in.p[0].avatar, sizeof in.p[0].avatar, "900_hash");
+    snprintf(in.p[0].name, sizeof in.p[0].name, "Mira");
+    snprintf(in.p[0].activity, sizeof in.p[0].activity, "Playing Hades");
+    snprintf(in.p[0].custom, sizeof in.p[0].custom, "brb\tdinner");
+    snprintf(in.p[1].user, sizeof in.p[1].user, "904");
+    in.p[1].status = 0; // anything else is offline
+    snprintf(in.p[1].name, sizeof in.p[1].name, "\xe5\xb1\xb1\xe7\x94\xb0");
+    const int n = ovl_lists_encode(feed, sizeof feed, &in);
+    assert(n > 0 && !strncmp(feed, "L\t1\t7\t111\t222\tok\t3\n", 19));
+    assert(strstr(feed, "F\t903\t111\t\t\tSam\tNight Shift \xc2\xb7 In a voice channel\th\tNight Shift\t\n")); // no id, no name
+    assert(!strstr(feed, "secret") && !strstr(feed, "999"));
+    assert(strstr(feed, "F\t900\t111\t222\t900_hash\tMira\tNight Shift \xc2\xb7 General\tg\tNight Shift\tGeneral\n"));
+    assert(strstr(feed, "P\t900\to\trv\t555\t900_hash\tMira\tPlaying Hades\tbrb dinner\n"));
+    assert(strstr(feed, "P\t904\tf\t\t0\t\t\xe5\xb1\xb1\xe7\x94\xb0\t\t\n"));
+    assert(strstr(feed, "\nF\t") < strstr(feed, "\nP\t")); // the friends list last
+    assert(ovl_lists_decode(feed, &out) && out.friends == 3 && out.nf == 3 && out.np == 2);
+    assert(out.f[2].kind == 'h' && !out.f[2].channel[0] && !strcmp(out.f[2].guild, "111") && !strcmp(out.f[2].server, "Night Shift"));
+    assert(out.f[1].kind == 'd' && out.f[0].kind == 'g' && !strcmp(out.f[0].chan_name, "General"));
+    assert(out.p[0].status == 'o' && !strcmp(out.p[0].dm, "555") && !strcmp(out.p[0].custom, "brb dinner"));
+    assert(out.p[1].status == 'f' && !out.p[1].dm[0] && !strcmp(out.p[1].name, "\xe5\xb1\xb1\xe7\x94\xb0"));
+    // An older core's F record (six fields): the kind follows the guild; an h record without a user is dropped,
+    // a g record without a channel too; a P record without a user too; a junk status is offline.
+    assert(ovl_lists_decode("L\t1\t1\t5\t\tok\nF\t1\t0\t777\t\tTheo\tDirect call\nF\t2\t5\t6\t\tA\tS \xc2\xb7 C\n"
+                            "F\t\t5\t\t\tX\tY\th\t\t\nF\t3\t5\t\t\tZ\tW\tg\t\t\nF\t4\t5\t77\t\tH\tW\th\tS\tC\n"
+                            "P\t\to\nP\t8\tz\t\t\t\tN\t\t\n", &out));
+    assert(out.friends == 0 && out.nf == 3 && out.f[0].kind == 'd' && out.f[1].kind == 'g' && out.f[2].kind == 'h' &&
+           !out.f[2].channel[0] && out.np == 1 && out.p[0].status == 'f');
+    // A big friends list is cut, never the rest: whole records, under the cap.
+    memset(&in, 0, sizeof in);
+    in.nv = 1;
+    snprintf(in.v[0].id, sizeof in.v[0].id, "1");
+    in.np = OVL_MAX_ROSTER;
+    in.friends = 900;
+    for (int i = 0; i < OVL_MAX_ROSTER; i++) {
+        snprintf(in.p[i].user, sizeof in.p[i].user, "%d", 5000 + i);
+        memset(in.p[i].name, 'n', 47);
+        memset(in.p[i].activity, 'a', 63);
+        memset(in.p[i].custom, 'c', 63);
+        memset(in.p[i].avatar, 'k', 63);
+    }
+    const int m = ovl_lists_encode(feed, 9000, &in);
+    assert(m > 0 && m < 9000 && ovl_lists_decode(feed, &out) && out.nv == 1 && out.np > 0 && out.np < OVL_MAX_ROSTER && out.friends == 900);
 }
 
 static void limits(void)
@@ -106,14 +186,19 @@ static void limits(void)
     }
     for (int i = 0; i < OVL_MAX_FRIENDS; i++) {
         snprintf(in.f[i].channel, sizeof in.f[i].channel, "%d", 3000 + i);
+        snprintf(in.f[i].user, sizeof in.f[i].user, "%d", 4000 + i); // ovl35: a friend record needs its user
         memset(in.f[i].name, 'f', 63);
         memset(in.f[i].where, 'x', 79);
     }
     int n = ovl_lists_encode(feed, sizeof feed, &in);
     assert(n > 0 && n < OVL_LISTS_MAX && ovl_lists_decode(feed, &out));
-    assert(out.nv == OVL_MAX_CHANNELS && out.ng == OVL_MAX_GUILDS && out.nf == OVL_MAX_FRIENDS); // all fit in 12 KB
-    n = ovl_lists_encode(feed, 4500, &in); // a smaller buffer: friends, then servers go
-    assert(n > 0 && n < 4500 && ovl_lists_decode(feed, &out));
+    assert(out.nv == OVL_MAX_CHANNELS && out.ng == OVL_MAX_GUILDS && out.nf == OVL_MAX_FRIENDS); // all fit
+    // U records without a channel or a user are dropped; an old panel (no U) skips them all.
+    assert(ovl_lists_decode("L\t1\t1\t5\t\tok\nU\t\t9\t-\tX\nU\t8\t\t-\tY\nU\t8\t9\tm\tZ\n", &out) && out.nm == 1 &&
+           !strcmp(out.m[0].name, "Z") && !strcmp(out.m[0].flags, "m"));
+    n = ovl_lists_encode(feed, sizeof feed, &in); // in is unchanged: the next checks start from it
+    n = ovl_lists_encode(feed, 7000, &in); // a smaller buffer: friends, then servers go (48 channels take ~6.1 KB)
+    assert(n > 0 && n < 7000 && ovl_lists_decode(feed, &out));
     assert(out.nv == OVL_MAX_CHANNELS && out.ng > 0 && out.ng < OVL_MAX_GUILDS && out.nf == 0);
     n = ovl_lists_encode(feed, 2000, &in); // smaller still: the first channels only
     assert(n > 0 && n < 2000 && ovl_lists_decode(feed, &out) && out.nv > 0 && out.nv < OVL_MAX_CHANNELS && !out.ng);
@@ -129,7 +214,7 @@ static void limits(void)
            out.g[0].in_voice == 0 && out.nf == 0); // second header ignored
     static char many[OVL_LISTS_MAX * 2];
     int at = snprintf(many, sizeof many, "L\t1\t1\t\t\tok\n");
-    for (int i = 0; i < 40; i++)
+    for (int i = 0; i < OVL_MAX_CHANNELS + 8; i++)
         at += snprintf(many + at, sizeof many - (size_t)at, "V\t%d\t0\t0\t0\tRoom\t\n", i + 1);
     assert(ovl_lists_decode(many, &out) && out.nv == OVL_MAX_CHANNELS);
 }
@@ -232,9 +317,74 @@ static void gain(void)
     assert(ovl_volume_clamp(101) == 100 && ovl_volume_clamp(-1) == 0 && ovl_volume_clamp(55) == 55);
 }
 
+// ovl35: src/utf8_safe.h, and lists.bin always well-formed whatever the core's buffers did to a name.
+static void utf8_rules(void)
+{
+    // Well-formed text passes byte for byte: accents, Greek, Cyrillic, CJK, Hangul, Arabic, emoji (4 bytes).
+    const char *good[] = {"Caf\xc3\xa9 Cr\xc3\xa8me", "\xce\x95\xce\xbb\xce\xbb\xce\xac\xce\xb4\xce\xb1",
+                          "\xd0\x9c\xd0\xbe\xd1\x81\xd0\xba\xd0\xb2\xd0\xb0", "\xe6\x97\xa5\xe6\x9c\xac\xe8\xaa\x9e",
+                          "\xed\x95\x9c\xea\xb5\xad", "\xd8\xb9\xd8\xb1\xd8\xa8\xd9\x8a",
+                          "\xf0\x9f\x8e\xae Gamers", "e\xcc\x81 (combining)", "\xef\xbb\xbf\xe2\x80\x8b zero width"};
+    for (size_t i = 0; i < sizeof good / sizeof *good; i++) {
+        char out[128], copy[128];
+        assert(utf8_valid(good[i]));
+        assert(utf8_copy(out, sizeof out, good[i], 127, 1) == strlen(good[i]) && !strcmp(out, good[i]));
+        snprintf(copy, sizeof copy, "%s", good[i]);
+        utf8_sanitize(copy);
+        assert(!strcmp(copy, good[i]));
+    }
+    // Ill-formed: each bad byte becomes '?'; a character cut at the end is dropped.
+    struct { const char *in, *out; } bad[] = {
+        {"Caf\xc3", "Caf"},                         // cut after the lead byte (snprintf into char[64])
+        {"\xe6\x97\xa5\xe6\x9c", "\xe6\x97\xa5"},   // a 3-byte character cut after two
+        {"\xf0\x9f\x8e", ""},                       // an emoji cut after three
+        {"a\x80z", "a?z"},                          // a stray continuation byte
+        {"a\xc3z", "a?z"},                          // a lead byte without its continuation
+        {"\xc0\xaf", "??"},                         // an overlong '/'
+        {"\xed\xa0\x80x", "???x"},                  // a surrogate (CESU-8)
+        {"\xf4\x90\x80\x80", "????"},               // past U+10FFFF
+        {"\xff\xfe", "??"},                         // never in UTF-8
+        {"Caf\xe9 x", "Caf? x"},                    // a Latin-1 byte: '?', not mojibake
+        {"Caf\xe9", "Caf"},                         // ... at the very end it reads as a cut character: dropped
+        {"\xc3\xa9\xc3", "\xc3\xa9"},               // good, then cut
+    };
+    for (size_t i = 0; i < sizeof bad / sizeof *bad; i++) {
+        char out[64], copy[64];
+        assert(!utf8_valid(bad[i].in));
+        utf8_copy(out, sizeof out, bad[i].in, 63, 1);
+        assert(!strcmp(out, bad[i].out) && utf8_valid(out));
+        snprintf(copy, sizeof copy, "%s", bad[i].in);
+        utf8_sanitize(copy);
+        assert(!strcmp(copy, bad[i].out));
+    }
+    // A cap never splits a character: 5 bytes of "ééé" keep two of them.
+    char small[6];
+    assert(utf8_copy(small, sizeof small, "\xc3\xa9\xc3\xa9\xc3\xa9", 63, 1) == 4 && !strcmp(small, "\xc3\xa9\xc3\xa9"));
+    assert(utf8_copy(small, sizeof small, "a\tb\nc\x7f", 63, 1) == 6 - 1 && !strcmp(small, "a b c")); // controls: spaces
+    // The encoder: a server name the core cut inside a character (63 bytes of 2-byte Greek) goes out whole
+    // characters only; a Latin-1 byte goes out as '?'. The decoder cleans an ill-formed feed the same way.
+    sample(&in);
+    memset(in.g[0].name, 0, sizeof in.g[0].name);
+    for (int i = 0; i < 31; i++)
+        memcpy(in.g[0].name + 2 * i, "\xce\xb1", 2);
+    in.g[0].name[62] = '\xce'; // the half character snprintf leaves in a char[64]
+    snprintf(in.g[1].name, sizeof in.g[1].name, "Caf\xe9 Club");
+    in.nm = 1;
+    memset(in.m[0].name, 'n', 46); // 46 bytes, then the lead byte of a 3-byte character a char[48] cut
+    in.m[0].name[46] = '\xe6';
+    in.m[0].name[47] = 0;
+    assert(ovl_lists_encode(feed, sizeof feed, &in) > 0 && utf8_valid(feed));
+    assert(ovl_lists_decode(feed, &out) && strlen(out.g[0].name) == 48 && utf8_valid(out.g[0].name));
+    assert(!strcmp(out.g[1].name, "Caf? Club") && utf8_valid(out.m[0].name) && strlen(out.m[0].name) == 46);
+    assert(ovl_lists_decode("L\t1\t1\t5\t\tok\nG\t9\t\t0\tCaf\xe9\xff\nV\t8\t0\t0\t0\t\xe6\x97\xa5\xe6\x9c\t\n", &out));
+    assert(!strcmp(out.g[0].name, "Caf??") && !strcmp(out.v[0].name, "\xe6\x97\xa5"));
+}
+
 int main(void)
 {
     round_trip();
+    friends_records();
+    utf8_rules();
     limits();
     commands();
     join_machine();

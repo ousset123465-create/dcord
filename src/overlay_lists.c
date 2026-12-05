@@ -1,27 +1,26 @@
 // SPDX-License-Identifier: AGPL-3.0-or-later
-// lists.bin v1, the overlay's join-with-rollback and its command arguments (overlay_lists.h).
+// lists.bin v1 (with ovl35's U records), the overlay's join-with-rollback and its command arguments (overlay_lists.h).
 // Pure C: no other part of the core, so tests/overlay_lists.c builds it alone.
 #include "overlay_lists.h"
+#include "utf8_safe.h"
 
 #include <stdio.h>
 #include <string.h>
 
 // At most n bytes of src (whole UTF-8 characters) at out[at]; control characters become spaces.
 // Returns the new length, or -1 when it does not fit in cap (one byte kept for the NUL).
+// ovl35: always well-formed UTF-8 (src/utf8_safe.h): a character the core's own buffers cut in
+// half is dropped, any other ill-formed byte becomes '?'.
 static int put_text(char *out, int cap, int at, const char *src, int n)
 {
-    if (at < 0)
+    if (at < 0 || n < 0)
         return -1;
-    int len = (int)strlen(src);
-    if (len > n) {
-        len = n;
-        while (len > 0 && ((unsigned char)src[len] & 0xc0) == 0x80)
-            len--; // src[len] begins the first character left out
-    }
+    char field[512]; // n is at most 63 here
+    const int len = (int)utf8_copy(field, sizeof field, src, (size_t)n, 1);
     if (at + len >= cap)
         return -1;
-    for (int i = 0; i < len; i++)
-        out[at++] = (unsigned char)src[i] < 0x20 || src[i] == 0x7f ? ' ' : src[i];
+    memcpy(out + at, field, (size_t)len);
+    at += len;
     out[at] = 0;
     return at;
 }
@@ -81,6 +80,10 @@ int ovl_lists_encode(char *out, int cap, const ovl_lists *l)
     n = put_text(one, oc, n, l->current, 23);
     n = put_char(one, oc, n, '\t');
     n = put_text(one, oc, n, l->status[0] ? l->status : "ok", 63);
+    if (l->friends > 0) { // ovl35: how many friends there are (the P records may stop short)
+        n = put_char(one, oc, n, '\t');
+        n = put_int(one, oc, n, l->friends);
+    }
     int full = 0;
     int at = append(out, cap, 0, one, n, &full);
     if (full) {
@@ -103,6 +106,19 @@ int ovl_lists_encode(char *out, int cap, const ovl_lists *l)
         n = put_text(one, oc, n, c->who, 64);
         at = append(out, cap, at, one, n, &full);
     }
+    // The people in them (ovl35): after the channels, before the servers.
+    for (int i = 0; !full && i < l->nm && i < OVL_MAX_MEMBERS; i++) {
+        const ovl_member *m = &l->m[i];
+        n = put_kind(one, oc, 'U');
+        n = put_text(one, oc, n, m->channel, 23);
+        n = put_char(one, oc, n, '\t');
+        n = put_text(one, oc, n, m->user, 23);
+        n = put_char(one, oc, n, '\t');
+        n = put_text(one, oc, n, m->flags[0] ? m->flags : "-", 3);
+        n = put_char(one, oc, n, '\t');
+        n = put_text(one, oc, n, m->name, 47);
+        at = append(out, cap, at, one, n, &full);
+    }
     for (int i = 0; !full && i < l->ng && i < OVL_MAX_GUILDS; i++) {
         const ovl_guild *g = &l->g[i];
         n = put_kind(one, oc, 'G');
@@ -117,18 +133,49 @@ int ovl_lists_encode(char *out, int cap, const ovl_lists *l)
     }
     for (int i = 0; !full && i < l->nf && i < OVL_MAX_FRIENDS; i++) {
         const ovl_friend *f = &l->f[i];
+        const char kind = f->kind == 'g' || f->kind == 'd' || f->kind == 'h' ? f->kind : f->guild[0] ? 'g' : 'd';
         n = put_kind(one, oc, 'F');
         n = put_text(one, oc, n, f->user, 23);
         n = put_char(one, oc, n, '\t');
         n = put_text(one, oc, n, f->guild[0] ? f->guild : "0", 23);
         n = put_char(one, oc, n, '\t');
-        n = put_text(one, oc, n, f->channel, 23);
+        n = put_text(one, oc, n, kind == 'h' ? "" : f->channel, 23); // a hidden channel's id never goes out
         n = put_char(one, oc, n, '\t');
         n = put_text(one, oc, n, f->avatar, 63);
         n = put_char(one, oc, n, '\t');
         n = put_text(one, oc, n, f->name, 48);
         n = put_char(one, oc, n, '\t');
         n = put_text(one, oc, n, f->where, 64);
+        // ovl35: the kind, the server and the channel's name (older panels stop reading at where).
+        const char kinds[2] = {kind, 0};
+        n = put_char(one, oc, n, '\t');
+        n = put_text(one, oc, n, kinds, 1);
+        n = put_char(one, oc, n, '\t');
+        n = put_text(one, oc, n, f->server, 48);
+        n = put_char(one, oc, n, '\t');
+        n = put_text(one, oc, n, kind == 'h' ? "" : f->chan_name, 48); // a hidden channel's name never goes out
+        at = append(out, cap, at, one, n, &full);
+    }
+    // The friends list (ovl35): last, so a big one is what gets cut, never the rest.
+    for (int i = 0; !full && i < l->np && i < OVL_MAX_ROSTER; i++) {
+        const ovl_person *p = &l->p[i];
+        const char status[2] = {p->status == 'o' || p->status == 'i' || p->status == 'd' ? p->status : 'f', 0};
+        n = put_kind(one, oc, 'P');
+        n = put_text(one, oc, n, p->user, 23);
+        n = put_char(one, oc, n, '\t');
+        n = put_text(one, oc, n, status, 1);
+        n = put_char(one, oc, n, '\t');
+        n = put_text(one, oc, n, p->flags, 7);
+        n = put_char(one, oc, n, '\t');
+        n = put_text(one, oc, n, p->dm[0] ? p->dm : "0", 23);
+        n = put_char(one, oc, n, '\t');
+        n = put_text(one, oc, n, p->avatar, 63);
+        n = put_char(one, oc, n, '\t');
+        n = put_text(one, oc, n, p->name, 47);
+        n = put_char(one, oc, n, '\t');
+        n = put_text(one, oc, n, p->activity, 63);
+        n = put_char(one, oc, n, '\t');
+        n = put_text(one, oc, n, p->custom, 63);
         at = append(out, cap, at, one, n, &full);
     }
     return at;

@@ -47,6 +47,9 @@ long chat_tree_version(void); // -1 before READY
 int chat_me_id(char *out, size_t cap);
 // 1 when a call exists in this DM (ringing or running), from the calls entries.
 int chat_call_active(const char *channel_id);
+// The one-to-one DM with user_id (its channel id into out). 0 when there is none yet (ovl35: the
+// overlay's Friends tab opens one first).
+int chat_dm_channel(const char *user_id, char *out, size_t cap);
 // The call in channel_id for the in-game overlay: its name (the room, a group DM's name, or
 // the other person) into name, and the others in it (not us) into out. Returns how many.
 typedef struct {
