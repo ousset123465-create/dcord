@@ -158,6 +158,24 @@ bool inline_picture(const discord::Attachment &a, float width)
     return a.image && !a.voice && width > discord::inline_image::kMinSide;
 }
 
+// An embed card (discord/embeds.hpp): an accent bar down its left, the site's name and the
+// title over the picture, all indented past the bar.
+constexpr float kEmbedIndent = 16.0f, kEmbedBar = 4.0f, kEmbedSiteLine = 26.0f, kEmbedTitleLine = 32.0f;
+
+float embed_head(const discord::Attachment &a)
+{
+    if (!a.embed)
+        return 0.0f;
+    return (a.embed_site.empty() ? 0.0f : kEmbedSiteLine) + (a.embed_title.empty() ? 0.0f : kEmbedTitleLine);
+}
+
+// The picture's size in the list: an embed's is fitted past the bar.
+discord::inline_image::Size picture_size(const discord::Attachment &a, float width)
+{
+    const float room = std::min(discord::inline_image::kMaxW, width - (a.embed ? kEmbedIndent : 0.0f));
+    return discord::inline_image::fit(discord::inline_image::source_size(a), room);
+}
+
 bool has_image(const discord::Message &m)
 {
     for (const discord::Attachment &a : m.attachments)
@@ -475,7 +493,7 @@ void Chat::stop_video(std::vector<discord::Request> &requests)
 float Chat::attachment_height(const discord::Attachment &a, float width) const
 {
     if (inline_picture(a, width))
-        return discord::inline_image::fit(discord::inline_image::source_size(a), std::min(discord::inline_image::kMaxW, width)).h;
+        return embed_head(a) + picture_size(a, width).h;
     return discord::video::is_video(a) ? kVideoH + 34.0f : kAttachH; // the still and the name under it
 }
 
@@ -608,7 +626,9 @@ float Chat::bubble_fit(const discord::Snapshot &s, const discord::Message &m, fl
     if (!m.reply_author.empty())
         w = std::max(w, 16.0f + ink_.fonts.regular.measure(m.reply_author + ": " + m.reply_text, 22.0f));
     for (const discord::Attachment &a : m.attachments)
-        w = std::max(w, inline_picture(a, 1e9f) ? discord::inline_image::fit(discord::inline_image::source_size(a)).w : 560.0f);
+        w = std::max(w, !inline_picture(a, 1e9f) ? 560.0f
+                        : a.embed           ? discord::inline_image::fit(discord::inline_image::source_size(a)).w + kEmbedIndent
+                                            : discord::inline_image::fit(discord::inline_image::source_size(a)).w);
     if (!m.stickers.empty())
         w = std::max(w, kStickerSize);
     float x = 0.0f; // the reactions wrap as drawn
@@ -1475,9 +1495,27 @@ void Chat::draw_message(const discord::Snapshot &s, DrawList &list, const Row &r
             // The whole picture at a sensible size (discord/inline_image.hpp), its own aspect; the
             // copy at exactly that size is asked for the first time this row is drawn, and kept in
             // the app's texture cache. The touchpad (or the menu's View image) opens it full screen.
-            const discord::inline_image::Size drawn =
-                discord::inline_image::fit(discord::inline_image::source_size(a), std::min(discord::inline_image::kMaxW, width));
-            const Rect pic{text_x, y + 6.0f, drawn.w, drawn.h};
+            const discord::inline_image::Size drawn = picture_size(a, width);
+            float pic_x = text_x;
+            if (a.embed) // a link preview, GIF or post: its site and title over the picture, a bar beside both
+            {
+                const float head = embed_head(a);
+                const float text_w = std::max(drawn.w, std::min(360.0f, width - kEmbedIndent));
+                list.rounded_rect({text_x, y + 6.0f, kEmbedBar, head + drawn.h}, 2.0f, kFaint);
+                pic_x += kEmbedIndent;
+                float base = y + 6.0f;
+                if (!a.embed_site.empty())
+                {
+                    ui::text(list, ink_.fonts.regular, fit(ink_.fonts.regular, a.embed_site, 20.0f, text_w), pic_x,
+                             base + 20.0f, 20.0f, kDim);
+                    base += kEmbedSiteLine;
+                }
+                if (!a.embed_title.empty())
+                    ui::text(list, ink_.fonts.semibold, fit(ink_.fonts.semibold, a.embed_title, 24.0f, text_w), pic_x,
+                             base + 24.0f, 24.0f, kText);
+                y += head;
+            }
+            const Rect pic{pic_x, y + 6.0f, drawn.w, drawn.h};
             hui::app::ArtSet::Remote tex{};
             if (ink_.art.remote)
                 tex = ink_.art.remote(discord::inline_image::url_for(a, drawn));

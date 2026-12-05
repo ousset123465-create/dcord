@@ -219,9 +219,14 @@ static const char *image_target(const char *url, char host[128])
     return allowed ? rest + hlen : NULL;
 }
 
+// The picture's URL, percent-encoded as the app sends it: as long as the request target the
+// server reads (2048). Embed pictures through images-ext carry the original URL in their path
+// (an Instagram one runs past 1 KB encoded), so 1024 refused them with 400.
+#define IMAGE_URL_MAX 2048
+
 static void api_image(int c, const char *query)
 {
-    char url[1024];
+    char url[IMAGE_URL_MAX];
     if (query_get(query, "url", url, sizeof url) != 0) {
         reply(c, "400 Bad Request", "text/plain", "url", 3);
         return;

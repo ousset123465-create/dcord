@@ -518,6 +518,20 @@ int main(void)
     assert(!allowed("http://cdn.discordapp.com/x"));              // TLS only
     assert(!allowed("https://cdn.discordapp.com/x\r\nHost: evil")); // no extra headers
     assert(!allowed("https://cdn.discordapp.com/x y"));
+    {
+        // An embed picture through images-ext, percent-encoded as the app sends it (about 1.5 KB,
+        // an Instagram post's length): read whole, decoded, and allowed.
+        char query[IMAGE_URL_MAX + 8], got[IMAGE_URL_MAX];
+        int n = snprintf(query, sizeof query, "url=https%%3A%%2F%%2Fimages-ext-1.discordapp.net%%2Fexternal%%2Fh%%2F"
+                                              "%%253Fstp%%253Ddst-jpg%%2Fhttps%%2Fscontent.cdninstagram.com%%2Fv");
+        while (n < 1500)
+            n += snprintf(query + n, sizeof query - (size_t)n, "%%2Fseg");
+        assert(query_get(query, "url", got, 1024) != 0); // the old buffer refused it
+        assert(query_get(query, "url", got, sizeof got) == 0);
+        url_decode(got);
+        assert(strncmp(got, "https://images-ext-1.discordapp.net/external/h/%3Fstp%3Ddst-jpg/https/", 70) == 0);
+        assert(allowed(got));
+    }
 
     char out[512];
     rest_reply(200, "{\"id\":\"1\"}", out, sizeof out);
