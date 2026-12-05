@@ -114,6 +114,9 @@ int vau_speaking_fd(void);
 void vau_speaking_drain(void);
 // Users heard in the last 300 ms, and us while we send. Returns how many were written.
 int vau_speaking(char ids[][VAU_ID], int max);
+// ovl38: the others heard in the last 300 ms (not us; the same test as vau_speaking), each with the peak
+// (0..32768) of their last decoded frame. Every peer, not eight: the overlay's call page marks any row.
+int vau_speaking_levels(char ids[][VAU_ID], int *peaks, int max);
 
 // External routes retain availability until their owner releases it. Automatic
 // priority: controller PCM, Remote Play, USB headset, BT, console/app.

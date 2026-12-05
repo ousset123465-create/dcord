@@ -25,7 +25,8 @@
 //   K <user_id> <flags> <volume> <muted_for_me> <avatar_key> <name>   ovl37: everyone in our call but us,
 //       in the call's join order (the core's text line carries eight at most). flags as U; volume 0..200
 //       (this console's playback of them, user_audio.h; 100 as received), muted_for_me 0 or 1. Only while
-//       in a call. Talking is not here (it changes several times a second): the text line has it.
+//       in a call. Talking is not here (it changes several times a second): the text line has it (ovl38: its
+//       talk field, below, for everyone in the call).
 //   P <user_id> <status> <flags> <dm_channel|0> <avatar_key> <name> <activity> <custom>   ovl35: every
 //       friend, in the Friends tab's order (the core sorts: online and recently messaged first, then the
 //       rest online, then offline). status: o online, i idle, d do not disturb, f offline. flags: r a
@@ -209,7 +210,92 @@ static inline int ovl_volume_step(int v, int dir)
     return ovl_volume_clamp(v);
 }
 
-// ---- the decoder (shared with the panel) -------------------------------------------------------
+// ---- ovl38: who is speaking, per user (the text line's optional 14th field, "talk") ------------------
+// The line's people field carries eight people with a t flag; this field carries EVERYONE heard in the
+// call in the last 300 ms (voice_audio.c vau_speaking_levels: a decoded frame from them, SPEAK_MS), with a
+// loudness level, so the call page can mark any row (all of them come from lists.bin K records):
+//   <user_id>.<level>,<user_id>.<level>,...   at most OVL_TALK_MAX, in the engine's order; "" nobody.
+//   level 1..OVL_TALK_LEVELS from the peak of their last decoded 20 ms frame (ovl_talk_level): 1 heard
+//   (silence frames too), up to 5 loud. Older panels ignore the field (they read 13 fields).
+// Us (self) is not in it: the line's me field and the talking card already cover our own mic.
+#define OVL_TALK_MAX 16
+#define OVL_TALK_LEVELS 5
+typedef struct {
+    char user[24];
+    int level; // 1..OVL_TALK_LEVELS
+} ovl_talker;
+
+// The level of a decoded frame's peak (0..32768): about one step per 10 dB above -42 dBFS.
+static inline int ovl_talk_level(int peak)
+{
+    static const int steps[OVL_TALK_LEVELS - 1] = {256, 1024, 4096, 12000}; // -42, -30, -18, -8.7 dBFS
+    int level = 1;
+    for (int i = 0; i < OVL_TALK_LEVELS - 1; i++)
+        level += peak >= steps[i];
+    return level;
+}
+
+static inline int ovl_talk_id(const char *s, size_t n)
+{
+    if (n == 0 || n > 23)
+        return 0;
+    for (size_t i = 0; i < n; i++)
+        if (s[i] < '0' || s[i] > '9')
+            return 0;
+    return 1;
+}
+
+// The field for n talkers into out (cap bytes, NUL-terminated); whole entries only. Returns its length.
+static inline int ovl_talk_encode(char *out, int cap, const ovl_talker *t, int n)
+{
+    int at = 0;
+    if (cap <= 0)
+        return 0;
+    out[0] = 0;
+    for (int i = 0, kept = 0; i < n && kept < OVL_TALK_MAX; i++) {
+        const size_t un = strlen(t[i].user);
+        if (!ovl_talk_id(t[i].user, un))
+            continue;
+        const int level = t[i].level < 1 ? 1 : t[i].level > OVL_TALK_LEVELS ? OVL_TALK_LEVELS : t[i].level;
+        const int need = (kept ? 1 : 0) + (int)un + 2;
+        if (at + need >= cap)
+            break;
+        if (kept)
+            out[at++] = ',';
+        memcpy(out + at, t[i].user, un);
+        at += (int)un;
+        out[at++] = '.';
+        out[at++] = (char)('0' + level);
+        out[at] = 0;
+        kept++;
+    }
+    return at;
+}
+
+// The field into out (at most max); malformed entries are skipped. Returns how many.
+static inline int ovl_talk_decode(const char *field, ovl_talker *out, int max)
+{
+    int n = 0;
+    const char *p = field ? field : "";
+    while (*p && n < max) {
+        const char *e = strchr(p, ',');
+        const size_t len = e ? (size_t)(e - p) : strlen(p);
+        const char *dot = (const char *)memchr(p, '.', len);
+        if (dot && ovl_talk_id(p, (size_t)(dot - p)) && (size_t)(dot - p) + 2 == len && dot[1] >= '1' &&
+            dot[1] <= '0' + OVL_TALK_LEVELS) {
+            memcpy(out[n].user, p, (size_t)(dot - p));
+            out[n].user[dot - p] = 0;
+            out[n].level = dot[1] - '0';
+            n++;
+        }
+        p += len;
+        if (*p == ',')
+            p++;
+    }
+    return n;
+}
+
+// ---- the decoder (shared with the panel)-------------------------------------------------------
 // The next tab-separated field of *p into out (cut to cap-1 bytes on a whole UTF-8 character); *p
 // moves past it. Stops at a tab or the end of the record.
 static inline void ovl_field(const char **p, const char *end, char *out, size_t cap)

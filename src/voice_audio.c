@@ -258,6 +258,7 @@ typedef struct {
     char user[VAU_ID];
     uint32_t ssrc;
     int64_t heard_ms;
+    int peak; // ovl38: the peak of the last decoded frame (0..32768), for vau_speaking_levels
     OpusDecoder *dec;
     DAVEDecryptorHandle dave; // audio only (rx, identify)
     // Video has its own decryptor (video_frame). A decryptor keeps one nonce window per key: when
@@ -3190,6 +3191,14 @@ static void rx(void)
         peer_push(p, pcm);
         st_decoded++;
         p->heard_ms = now_ms();
+        { // ovl38: how loud (the overlay's per-row level); 1920 samples, no more work than the copy
+            int peak = 0;
+            for (int k = 0; k < 2 * VAU_FRAME; k++) {
+                const int a = pcm[k] < 0 ? -pcm[k] : pcm[k];
+                peak = a > peak ? a : peak;
+            }
+            p->peak = peak;
+        }
     }
     if (i >= RX_AUDIO_BUDGET)
         st_budget_hits++; // more waits: the next tick (20 ms) takes it, the socket keeps it meanwhile
@@ -3724,6 +3733,20 @@ int vau_speaking(char ids[][VAU_ID], int max)
     for (int i = 0; i < MAX_PEERS && n < max; i++)
         if (peers[i].used && peers[i].heard_ms && t - peers[i].heard_ms <= SPEAK_MS)
             snprintf(ids[n++], VAU_ID, "%s", peers[i].user);
+    pthread_mutex_unlock(&mu);
+    return n;
+}
+
+int vau_speaking_levels(char ids[][VAU_ID], int *peaks, int max)
+{
+    int n = 0;
+    int64_t t = now_ms();
+    pthread_mutex_lock(&mu);
+    for (int i = 0; i < MAX_PEERS && n < max; i++)
+        if (peers[i].used && peers[i].user[0] && peers[i].heard_ms && t - peers[i].heard_ms <= SPEAK_MS) {
+            snprintf(ids[n], VAU_ID, "%s", peers[i].user);
+            peaks[n++] = peers[i].peak;
+        }
     pthread_mutex_unlock(&mu);
     return n;
 }

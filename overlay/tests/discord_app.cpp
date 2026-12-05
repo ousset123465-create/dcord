@@ -1512,6 +1512,81 @@ int main(){
         std::fprintf(stderr,"ovl38 call of 20: %d of 20 reached by the cursor\n",reached);
         on_gesture(oui::Gesture::ForcedClose,b);
     }
+    // ---- ovl38: who is speaking, shown in place (the rows never move; scroll and cursor untouched) ----
+    // The line as the core now writes it (selftest test_overlay_line: empty audio field, then talk).
+    {
+        reset();used=0;fake_held=0;sends.clear();assert(build(b));
+        assert(used==222); // no new widget: ring, wash, coral icon and its height are the row's own
+        std::uint64_t fr=3000;on_tick(fr,b);
+        std::string people;
+        for(int i=0;i<8;i++){char one[48];std::snprintf(one,sizeof one,"%s%d~~Caller %02d~-",i?",":"",300+i,i);people+=one;}
+        int secs=0;
+        auto line=[&](const char* talk){std::string t="3|c|o|1||0|Talk|2:";char s2[8];std::snprintf(s2,sizeof s2,"%02d",secs++%60);
+            t+=s2;t+="|720p|0.5.5.1.0.3.1.1.1.0.0.1.1|1~~|"+people+"||"+talk;return t;};
+        auto feed_at=[&](const char* talk){fr+=12;on_tick(fr,b);on_text(line(talk).c_str(),b);}; // a line every 200 ms
+        std::string feed="L\t1\t0\t900\t500\tok\t3\n";
+        for(int i=0;i<20;i++){char one[96];std::snprintf(one,sizeof one,"K\t%d\t%s\t100\t0\t\tCaller %02d\n",300+i,i==9?"m":"-",i);feed+=one;}
+        on_text(line("").c_str(),b);on_lists(feed.c_str(),b);on_gesture(oui::Gesture::Chord,b);
+        assert(st.talk_wire&&st.ntalk==0&&ncrowd==20);
+        for(int k=0;k<12&&focus!=kTiles;k++)on_pad(kUp,0,0,b);
+        for(int k=0;k<13;k++)on_pad(kDown,0,0,b);
+        const int focus0=focus,ptop0=ptop,r=13-ptop;assert(focus0==kTiles+13&&r>=0&&r<kRows);
+        auto same=[](const oui::Color& a,const oui::Color& c){return a.r==c.r&&a.g==c.g&&a.b==c.b&&a.a==c.a;};
+        auto order_kept=[&](){
+            if(focus!=focus0||ptop!=ptop0||ncrowd!=20)return false;
+            for(int i=0;i<20;i++){char id[8];std::snprintf(id,sizeof id,"%d",300+i);if(std::strcmp(crowd[i].p.id,id))return false;}
+            for(int i=0;i<kRows;i++){char n[16];std::snprintf(n,sizeof n,"Caller %02d",ptop+i);if(std::strcmp(w(row_name[i])->text,n))return false;}
+            return w(row_focus)->r.y==kRowY+kRowStep*r-6;};
+        const float icon_y=kRowY+kRowStep*r+48;
+        assert(!w(row_ring[r])->visible&&same(w(row_bg[r])->tint,oui::Color{})&&same(w(row_icon[r])->tint,kDim)&&w(row_icon[r])->r.h==36);
+        // Caller 13 speaks loudly, Caller 02 (scrolled off) quietly: 13's row lights where it is.
+        feed_at("313.5,302.2");
+        std::fprintf(stderr,"ovl38 speaking: row %d (Caller 13) ring=%d wash=%d bar=%.0f px, focus/ptop kept=%d\n",r,w(row_ring[r])->visible,
+                     same(w(row_bg[r])->tint,kTalkWash),w(row_icon[r])->r.h,order_kept());
+        assert(w(row_ring[r])->visible&&same(w(row_bg[r])->tint,kTalkWash)&&same(w(row_icon[r])->tint,kCoral));
+        assert(w(row_icon[r])->r.h==36&&w(row_icon[r])->r.y==icon_y); // level 5: the full bar
+        assert(order_kept()&&talking_now("302"));
+        for(int i=0;i<kRows;i++)if(i!=r)assert(!w(row_ring[i])->visible&&same(w(row_bg[i])->tint,oui::Color{}));
+        // A gap between words (one feed without them): still marked, the level one step down (30 px).
+        feed_at("302.2");
+        assert(w(row_ring[r])->visible&&w(row_icon[r])->r.h==30&&w(row_icon[r])->r.y==icon_y+6&&order_kept());
+        // Flicker: 3 s of speech with a gap every other feed: the mark never goes off.
+        int offs=0;bool was=true;
+        for(int k=0;k<15;k++){feed_at(k%2?"313.3":"");const bool on=w(row_ring[r])->visible;offs+=was&&!on;was=on;assert(order_kept());}
+        std::fprintf(stderr,"ovl38 speaking with gaps every 200 ms for 3 s: %d off-blinks\n",offs);
+        assert(offs==0);
+        // Silence: it goes once its 0.75 s hold runs out (on the tick, without a new line), and only then.
+        feed_at("");
+        for(int k=0;k<20;k++){on_tick(++fr,b);}
+        assert(w(row_ring[r])->visible); // 32 frames since last heard
+        for(int k=0;k<20;k++){on_tick(++fr,b);}
+        assert(!w(row_ring[r])->visible&&same(w(row_bg[r])->tint,oui::Color{})&&same(w(row_icon[r])->tint,kDim)&&w(row_icon[r])->r.h==36);
+        assert(order_kept()&&ntmarks==0);
+        // Many people speaking in turn, 10 s: no row moves, the cursor and the window stay, nothing is sent.
+        const std::size_t sent_before=sends.size();
+        for(int k=0;k<50;k++){char t[64];std::snprintf(t,sizeof t,"%d.%d,%d.%d,%d.%d",300+k%20,1+k%5,300+(k*7)%20,5,300+(k*3)%20,2);
+            feed_at(t);assert(order_kept());}
+        assert(sends.size()==sent_before);
+        // Caller 09 is server-muted (m) yet heard (just unmuted): ring and wash, the mic_off icon keeps its size.
+        feed_at("309.5");
+        for(int k=0;k<12&&ptop>9;k++)on_pad(kUp,0,0,b);
+        {const int r9=9-ptop;assert(r9>=0&&r9<kRows&&w(row_ring[r9])->visible&&w(row_icon[r9])->r.h==36&&ends(w(row_icon[r9])->path,"mic_off.png"));}
+        // Scrolling while marks change: the cursor walks every row; marks follow the people, not the rows.
+        for(int k=0;k<12&&focus!=kTiles;k++){feed_at("300.4");on_pad(kUp,0,0,b);}
+        assert(focus==kTiles&&ptop==0&&w(row_ring[0])->visible&&!w(row_ring[1])->visible);
+        for(int i=1;i<20;i++){char t[16];std::snprintf(t,sizeof t,"%d.3",300+i);feed_at(t);on_pad(kDown,0,0,b);
+            assert(focus==kTiles+i&&focused_row()==i&&w(row_ring[i-ptop])->visible);}
+        // An older core (no talk field): the line's t flags still mark the row, with the same hold.
+        for(int k=0;k<60;k++)on_tick(++fr,b);
+        for(int k=0;k<30&&focus!=kTiles;k++)on_pad(kUp,0,0,b);
+        assert(focus==kTiles&&ptop==0);
+        std::string old="3|c|o|1||0|Talk|3:00|720p|0.5.5.1.0.3.1.1.1.0.0.1.1|1~~|300~~Caller 00~-,301~~Caller 01~t";
+        fr+=12;on_tick(fr,b);on_text(old.c_str(),b);
+        assert(!st.talk_wire&&talking_now("301")&&w(row_ring[1])->visible&&!w(row_ring[0])->visible);
+        // Leaving the call: no marks.
+        on_text("3|-|o|1||0||||0.5.5.1.0.3.1.1.1.0.0.1.1|1~~|",b);assert(ntmarks==0);
+        on_gesture(oui::Gesture::ForcedClose,b);
+    }
     // ---- ovl38: muting B never un-mutes A (console report: mute A, mute B, A came back unmuted) --------
     // The panel kept one pending slot for the whole call: B's press dropped A's, and the next feed that
     // had not caught up yet (the 200 ms line, rebuilt from the last lists.bin) showed A unmuted again.

@@ -462,8 +462,38 @@ static void call_records(void)
     assert(ovl_lists_decode("L\t1\t1\t5\t\tok\nK\t7\t-\t100\t0\t\tSeven\nV\t8\t0\t0\t0\tRoom\t\n", &out) && out.nv == 1 && out.nk == 1);
 }
 
+// ovl38: the line's talk field (everyone heard in the call, with a level).
+static void talk_field(void)
+{
+    // Levels from a frame's peak: 1 heard (silence too), then about one step per 10 dB.
+    assert(ovl_talk_level(0) == 1 && ovl_talk_level(255) == 1 && ovl_talk_level(256) == 2 && ovl_talk_level(1024) == 3);
+    assert(ovl_talk_level(4096) == 4 && ovl_talk_level(11999) == 4 && ovl_talk_level(12000) == 5 && ovl_talk_level(32768) == 5);
+    ovl_talker in[20], out[OVL_TALK_MAX];
+    memset(in, 0, sizeof in);
+    for (int i = 0; i < 20; i++) {
+        snprintf(in[i].user, sizeof in[i].user, "%d", 100000000 + i);
+        in[i].level = i % 7; // 0 and 6 are clamped to 1 and 5
+    }
+    char f[OVL_TALK_MAX * 26];
+    const int len = ovl_talk_encode(f, sizeof f, in, 20);
+    assert(len == (int)strlen(f) && !strncmp(f, "100000000.1,100000001.1,100000002.2,", 36));
+    assert(ovl_talk_decode(f, out, OVL_TALK_MAX) == OVL_TALK_MAX); // at most 16 on the wire
+    assert(!strcmp(out[6].user, "100000006") && out[6].level == 5 && out[0].level == 1 && out[3].level == 3);
+    // A short buffer: whole entries only.
+    char small[24];
+    assert(ovl_talk_encode(small, sizeof small, in, 20) == 23 && !strcmp(small, "100000000.1,100000001.1"));
+    // Bad ids are not sent; bad entries are skipped on reading.
+    ovl_talker bad[2] = {{"12a", 3}, {"77", 2}};
+    assert(ovl_talk_encode(f, sizeof f, bad, 2) == 4 && !strcmp(f, "77.2"));
+    assert(ovl_talk_decode("5.3,x.2,6.9,7.,8.22,123456789012345678901234.1,,9.5", out, OVL_TALK_MAX) == 2);
+    assert(!strcmp(out[0].user, "5") && out[0].level == 3 && !strcmp(out[1].user, "9") && out[1].level == 5);
+    assert(ovl_talk_decode("", out, OVL_TALK_MAX) == 0 && ovl_talk_decode(NULL, out, OVL_TALK_MAX) == 0);
+    assert(ovl_talk_encode(f, sizeof f, in, 0) == 0 && f[0] == 0);
+}
+
 int main(void)
 {
+    talk_field();
     call_records();
     shown_guild();
     round_trip();
@@ -473,7 +503,7 @@ int main(void)
     commands();
     join_machine();
     gain();
-    puts("overlay lists: K records (99 people, volume, muted for me), lists.bin v1 round trip and limits, commands, join rollback (error, timeout, "
+    puts("overlay lists: ovl38 talk field (levels, 16 at most, whole entries, bad ones skipped), K records (99 people, volume, muted for me), lists.bin v1 round trip and limits, commands, join rollback (error, timeout, "
          "cancel, restore) and Discord volume gain 0/100 passed");
     return 0;
 }

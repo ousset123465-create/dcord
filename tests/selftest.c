@@ -903,6 +903,21 @@ static void test_overlay_line(void)
     }
     const int n = overlay_line(line, sizeof line, 'c', 'o', 1, "", 0, "A room", "1:00:00", "1080p", "", &none, many, 40, "");
     assert(n <= 2047 && (int)strlen(line) == n && line[n - 2] == '~' && line[n - 1] == '-');
+    // ovl38: the talk field, 14th: after the audio field, or after an empty one when there is no audio.
+    {
+        char t[512];
+        overlay_person two[2] = {{"11", "", "Mira", '-', 0, 0}, {"12", "", "Kenji", 't', 0, 0}};
+        int m = overlay_line(t, sizeof t, 'c', 'o', 1, "", 0, "R", "1:00", "", "0.5", &none, two, 2, "");
+        m = overlay_line_talk(t, sizeof t, m, 0, "12.4,113.2");
+        assert(m == (int)strlen(t) && !strcmp(t, "3|c|o|1||0|R|1:00||0.5|0~~|11~~Mira~-,12~~Kenji~t||12.4,113.2"));
+        m = overlay_line(t, sizeof t, 'c', 'o', 1, "", 0, "R", "1:00", "", "0.5", &none, two, 2, "0.0.0.0;in:0:");
+        m = overlay_line_talk(t, sizeof t, m, 1, "12.4");
+        assert(!strcmp(t, "3|c|o|1||0|R|1:00||0.5|0~~|11~~Mira~-,12~~Kenji~t|0.0.0.0;in:0:|12.4"));
+        const int before = (int)strlen(t);
+        assert(overlay_line_talk(t, sizeof t, before, 1, "") == before && (int)strlen(t) == before); // nobody: nothing
+        assert(overlay_line_talk(t, before + 5, before, 1, "12.4,13.5") == before && (int)strlen(t) == before); // no room: nothing
+        assert(overlay_line_talk(t, sizeof t, 0, 0, "12.4") == 0); // no line: nothing
+    }
     usb_headset_device usb[3] = {{0}};
     usb[0].vid = 4660; usb[0].pid = 22136; usb[0].can_record = 1;
     snprintf(usb[0].name, sizeof usb[0].name, "Mic|,;:~%% é");

@@ -41,7 +41,7 @@
 // Avatars: round PNGs the core keeps in the overlay's av/ folder.
 //
 // The core's line (src/overlay.c), at most 2047 bytes, fields split by '|':
-//   3|<state>|<me>|<glance>|<live>|<viewers>|<call>|<timer>|<quality>|<settings>|<headsets>|<people>|<audio>
+//   3|<state>|<me>|<glance>|<live>|<viewers>|<call>|<timer>|<quality>|<settings>|<headsets>|<people>|<audio>|<talk>
 //   state  c in a call, j joining, - none, x the core quit (nothing opens)
 //   me     o mic on, m muted (user or system UMM), d deafened
 //   glance 1 show the talking card               live  Go Live's time, "" when off
@@ -58,6 +58,11 @@
 //          optional trailing field; percent-escaped UTF-8 names, at most six options each
 //          choice 0 is Automatic (<active device>), at most 39 UTF-8 bytes including closing parenthesis
 //          legacy vid.pid prefixes remain readable
+//   talk   ovl38, optional (an empty audio field comes first when there is none): everyone heard in the
+//          call in the last 300 ms, "<user_id>.<level 1-5>,..." (src/overlay_lists.h ovl_talk_encode, 16 at
+//          most, "" nobody). The call page marks those rows in place (ring, coral wash, the bars icon as a
+//          level bar), held 0.75 s so words never blink a row; rows never reorder. Without the field (an
+//          older core) the people's t flags mark the first eight.
 // The worker is built without the C++ library: plain buffers only.
 
 #include <cstdio>
@@ -298,6 +303,9 @@ struct State {
     int audio_vid[2]{},audio_pid[2]{}; bool audio_wire=false;
     Person people[8];
     int count=0;
+    // ovl38: the talk field (14th, optional): everyone heard in the call with a level 1..5. talk_wire: the
+    // core sends the field (then it is the whole truth, also when empty); an older core: the t flags only.
+    ovl_talker talk[OVL_TALK_MAX]={}; int ntalk=0; bool talk_wire=false;
 };
 
 State st;
@@ -400,6 +408,46 @@ void build_crowd(){
         return;}
     for(int i=0;i<st.count&&ncrowd<OVL_MAX_CALL;i++){Caller& c=crowd[ncrowd++];c=Caller{};c.p=st.people[i];}
     crowd_line_only=st.count>=kLinePeople;
+}
+// ovl38: who is speaking, shown IN PLACE on each row (never by moving rows: in ovl35 a "talkers first"
+// order moved rows under the cursor). A mark per user id, from the line's talk field (everyone in the call,
+// with a level) or, from an older core, the line's t flags. Hysteresis: a mark goes on at once (the core
+// already needs a decoded frame within 300 ms) and stays on until kTalkHoldFrames after the last time the
+// person was heard, so the gaps between words never blink a row. The level rises at once and falls one step
+// a feed (200 ms). Marks never touch crowd, focus or ptop: scrolling and the cursor do not see them.
+struct TalkMark { char user[24]=""; std::uint64_t heard=0; int level=0; };
+TalkMark tmarks[OVL_MAX_CALL]; int ntmarks=0;
+constexpr std::uint64_t kTalkHoldFrames=45; // 0.75 s at 60 frames
+const Color kTalkWash{1.0f,0.86f,0.80f,1};  // the row's background while its person speaks (coral wash)
+TalkMark* talk_mark(const char* user,bool add){
+    for(int i=0;i<ntmarks;i++)if(!std::strcmp(tmarks[i].user,user))return &tmarks[i];
+    if(!add||ntmarks>=OVL_MAX_CALL||!user[0])return nullptr;
+    TalkMark& m=tmarks[ntmarks++];m=TalkMark{};std::snprintf(m.user,sizeof m.user,"%s",user);return &m;
+}
+bool talking_now(const char* user){const TalkMark* m=talk_mark(user,false);return m&&frame_now<m->heard+kTalkHoldFrames;}
+int talk_level(const char* user){const TalkMark* m=talk_mark(user,false);return m&&frame_now<m->heard+kTalkHoldFrames?m->level:0;}
+void hear(const char* user,int level){
+    TalkMark* m=talk_mark(user,true);if(!m)return;
+    const int fall=m->level>1?m->level-1:1;
+    m->level=level>fall?level:fall; // up at once, down a step a feed
+    m->heard=frame_now;
+}
+// on_text, after parse: this line's speakers.
+void note_talkers(){
+    if(st.state!='c'&&st.state!='j'){ntmarks=0;return;}
+    for(int i=0;i<ntmarks;i++){ // not heard in this line: the level steps down while the mark holds
+        bool now=false;
+        if(st.talk_wire){for(int k=0;k<st.ntalk&&!now;k++)now=!std::strcmp(st.talk[k].user,tmarks[i].user);}
+        else for(int k=0;k<st.count&&!now;k++)now=st.people[k].flag=='t'&&!std::strcmp(st.people[k].id,tmarks[i].user);
+        if(!now&&tmarks[i].level>1)--tmarks[i].level;}
+    if(st.talk_wire)for(int i=0;i<st.ntalk;i++)hear(st.talk[i].user,st.talk[i].level);
+    else for(int i=0;i<st.count;i++)if(st.people[i].flag=='t')hear(st.people[i].id,3); // an older core: no level
+}
+// on_tick: a mark whose hold ran out goes (the rows redraw once then, not every frame).
+bool expire_talk(){
+    bool gone=false;
+    for(int i=0;i<ntmarks;)if(frame_now>=tmarks[i].heard+kTalkHoldFrames){tmarks[i]=tmarks[--ntmarks];gone=true;}else ++i;
+    return gone;
 }
 // on_text: a full line and no K records (lists.bin not read, empty, or from a core without them).
 void note_line_only(Builder& b){
@@ -707,8 +755,11 @@ bool parse(const char* line,State& s){
         const MediaFlags f=decode_person_flags(q);
         who.flag=f.base;who.live=f.live;who.cam=f.cam;
     }
+    s.talk_wire=std::strchr(p,'|')!=nullptr; // a field after audio (audio never holds a '|')
     char audio[1440];field(&p,audio,sizeof audio);
     parse_audio(audio,s);
+    char talk[OVL_TALK_MAX*26];field(&p,talk,sizeof talk);
+    s.ntalk=ovl_talk_decode(talk,s.talk,OVL_TALK_MAX);
     return true;
 }
 
@@ -2070,11 +2121,18 @@ void render(Builder& b){
             const Person& who=crowd[at].p;
             set_avatar(b,row_avatar[i],who);
             b.set_text(row_name[i],who.name);
-            art(b,row_icon[i],who.flag=='m'?"mic_off":who.flag=='d'?"headphones_off":"bars");
-            b.set_tint(row_icon[i],who.flag=='t'?kCoral:kDim);}
+            art(b,row_icon[i],who.flag=='m'?"mic_off":who.flag=='d'?"headphones_off":"bars");}
+        // ovl38: speaking in place: the ring round the avatar, the row's coral wash, and the bars icon in
+        // coral as a level bar (12..36 px tall from its foot, by level 1..5). The row stays where it is.
+        const int level=used?talk_level(crowd[at].p.id):0;
+        const bool talk=level>0;
+        const float ry=kRowY+kRowStep*i,bar=talk&&crowd[at].p.flag!='m'&&crowd[at].p.flag!='d'?12.0f+6.0f*float(level-1):36.0f;
+        b.set_tint(row_icon[i],talk?kCoral:kDim);
+        b.set_rect(row_icon[i],{kRowX+kRowW-66,ry+48+36-bar,36,bar});
+        b.set_tint(row_bg[i],talk?kTalkWash:Color{});
         const bool on=call_page&&used;
         show(b,row_bg[i],on);show(b,row_avatar[i],on);show(b,row_name[i],on);
-        show(b,row_icon[i],on);show(b,row_ring[i],on&&crowd[at].p.flag=='t');
+        show(b,row_icon[i],on);show(b,row_ring[i],on&&talk);
         char badge[64]="";
         if(used)person_note(crowd[at],badge,sizeof badge);
         b.set_text(row_badge[i],badge);
@@ -2176,7 +2234,7 @@ void reset(){
     for(int m=0;m<kVoiceModes;m++){vsel[m]=vtop[m]=0;vsel_id[m][0]=0;}
     nvexp=nvrows=0;vsel_member[0]=0;for(ServerPick& p:vpicks)p.guild[0]=p.chan[0]=0;
     asel=atop=0;asel_id[0]=prof[0]=0;fsel=ftop=0;fsel_id[0]=fnote[0]=0;fnote_until=0;for(bool& d:row_dim)d=false;
-    ncrowd=ptop=tile_last=stick_y=0;psheet=false;puser[0]=0;prow=0;nuaud=0;
+    ncrowd=ptop=tile_last=stick_y=0;psheet=false;puser[0]=0;prow=0;nuaud=0;ntmarks=0;
     tabs_bg=tab_on=tab_badge=tab_count=head_icon=head_title=head_sub=men_focus=in_field=in_text=in_kb=empty_text=nullptr;
     for(void*& w:page_word)w=nullptr;
     for(MsgRow& r:mrow)r=MsgRow{};
@@ -2756,6 +2814,7 @@ void on_text(const char* line,Builder& b){
     if(!parse(line,st))return;
     build_crowd();sync_user_audio(false); // ovl38: the line is not lists.bin: the records only apply
     note_line_only(b);
+    note_talkers(); // ovl38: speaking marks, by user id (the rows keep their order)
     if(focused_user[0])refocus_person(focused_user,focused_at); // ovl35: the cursor stays on that person
     overlay::hook_diag::stage(overlay::hook_diag::text_feed,4); // parsed; reconcile UI state
     // Only the actual core echo acknowledges a save, before optimistic values merge.
@@ -2893,6 +2952,7 @@ void on_tick(std::uint64_t frame,Builder& b){
             char command[48];std::snprintf(command,sizeof command,"set %s %d",combo_save==1?"overlay_combo":"overlay_open",combo_save==1?recorded_combo:1);
             b.send(command);combo_next=frame_now+60;}
     }else{const bool audio_busy=audio_pick.active;send_audio(b);if(!audio_busy)resend_user_audio(b);} // one cmd.bin command a tick
+    if(expire_talk()&&open)render(b); // ovl38: a speaking mark's hold ran out: its row redraws once
     if(open&&slide_t<kSlide){ // the tab highlight slides to its tab
         const float t=float(++slide_t)/kSlide,e=1-(1-t)*(1-t);
         pill_x=pill_from+(pill_target()-pill_from)*e;

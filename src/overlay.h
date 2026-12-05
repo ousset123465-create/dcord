@@ -43,6 +43,11 @@ int overlay_glance_enabled(int mode, int talking);
 int overlay_line(char *out, int cap, char state, char me, int glance, const char *live, int viewers,
                  const char *call, const char *timer, const char *quality, const char *settings,
                  const overlay_headset *bt, const overlay_person *people, int count, const char *audio);
+// ovl38: appends the optional talk field (src/overlay_lists.h ovl_talk_encode: everyone heard in the call
+// with a level, "<id>.<1-5>,...") to a line overlay_line wrote (len bytes, has_audio: it ended with an audio
+// field; when not, an empty audio field goes first so talk stays the 14th field). Nothing for "" or when it
+// does not fit in cap-1 (the whole field or nothing). Returns the new length.
+int overlay_line_talk(char *line, int cap, int len, int has_audio, const char *talk);
 
 // Appended connected-device lists; names use percent-escaped UTF-8 bytes (ASCII wire).
 // Effective directional owners name choice 0; NULL/unknown owners show plain Automatic.

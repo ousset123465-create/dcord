@@ -173,6 +173,19 @@ int overlay_line(char *line, int cap, char state, char me, int glance, const cha
     return at;
 }
 
+int overlay_line_talk(char *line, int cap, int len, int has_audio, const char *talk)
+{
+    const int tn = talk ? (int)strlen(talk) : 0;
+    const int need = (has_audio ? 1 : 2) + tn;
+    if (len <= 0 || tn == 0 || len + need >= cap)
+        return len;
+    if (!has_audio)
+        line[len++] = '|'; // an empty audio field
+    line[len++] = '|';
+    memcpy(line + len, talk, (size_t)tn + 1);
+    return len + tn;
+}
+
 static const char *app_route_name[2] = {"TV / Controller", "TV / Controller"}; // [input]
 
 void overlay_audio_app_names(const char *output, const char *input)
@@ -786,6 +799,20 @@ static void compose(char *line, int cap, time_t *live_since)
     cJSON_Delete(hs);
     overlay_line(line, cap - 1, state, me, glance, live, live[0] ? stream_viewers() : 0, call, timer, quality, settings,
                  &bt, shown, count, outdated() ? "" : audio);
+    { // ovl38: who is speaking among everyone in the call, with a level (the call page's rows)
+        char ids[OVL_TALK_MAX][VAU_ID];
+        int peaks[OVL_TALK_MAX];
+        ovl_talker talk[OVL_TALK_MAX];
+        const int nt = state == 'c' ? vau_speaking_levels(ids, peaks, OVL_TALK_MAX) : 0;
+        for (int i = 0; i < nt; i++) {
+            snprintf(talk[i].user, sizeof talk[i].user, "%.23s", ids[i]);
+            talk[i].level = ovl_talk_level(peaks[i]);
+        }
+        char field[OVL_TALK_MAX * 26];
+        ovl_talk_encode(field, sizeof field, talk, nt);
+        const int len = (int)strlen(line);
+        overlay_line_talk(line, cap - 1, len, len && !outdated() && audio[0], field);
+    }
     // The beat: a digit after the state ("3|c7|...") that changes every second, so the line is
     // rewritten while the core lives; the overlay goes inert when it stops (crash, kill).
     const size_t len = strlen(line);
