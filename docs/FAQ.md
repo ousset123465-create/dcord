@@ -10,7 +10,7 @@ No PC or capture card is needed.
 
 ### Does Go Live work on firmware 13.60?
 
-The console's log of an earlier build (ovl21/ovl22, the same capture helper as ovl26 and ovl35) shows the encoder running for about
+The console's log of an earlier build (ovl21/ovl22, the same capture helper as ovl26) shows the encoder running for about
 18 minutes at 720p30 on FW 13.60 and stopping cleanly. The next session failed after 10 s
 (`sceAvcap2ReadVideo`), which is not fixed. 1080p, 60 fps and the freeze fix in ovl26 are **unverified on
 hardware**. Use H.264 (the default) at 720p30.

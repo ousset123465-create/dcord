@@ -18,7 +18,6 @@
 #include "../src/http.h"
 #include "../src/overlay.h"
 #include "../src/png_circle.h"
-#include "../src/utf8_safe.h"
 #include "../src/ratelimit.h"
 #include "../src/status.h"
 #include "../src/resample.h"
@@ -870,20 +869,9 @@ static void test_overlay_line(void)
     overlay_person p[3] = {{"1", "1_ab", "Ana", 'm', 0, 0}, {"2", "", "Ki|m,o~", '-', 0, 0}, {"3", "3_cd", "Mira", 't', 0, 0}};
     overlay_headset bt = {1, 2, "68:A5:93:5E:57:B2", {"68:A5:93:5E:57:B2", "00:1B:66:00:00:02"}, {"Air;Pods^", "Buds"}};
     overlay_line(line, sizeof line, 'c', 'o', 1, "", 0, "Raid Night", "42:10", "720p", "0.5.5", &bt, p, 3, "");
-    // In the order given, talking or not (ovl35: a stable order); the separators in a name become spaces.
+    // Talking first; the line's separators in a name become spaces.
     assert(strcmp(line, "3|c|o|1||0|Raid Night|42:10|720p|0.5.5|1~68:A5:93:5E:57:B2~68:A5:93:5E:57:B2^Air Pods ;"
-                        "00:1B:66:00:00:02^Buds|1~1_ab~Ana~m,2~~Ki m o ~-,3~3_cd~Mira~t") == 0);
-    // Whoever talks, the order of the people does not change (three talking, then others).
-    {
-        char a[4096], b2[4096];
-        overlay_person q[4] = {{"1", "", "Ana", 't', 0, 0}, {"2", "", "Bo", '-', 0, 0}, {"3", "", "Cy", 't', 0, 0}, {"4", "", "Di", 't', 0, 0}};
-        overlay_headset nb = {0};
-        overlay_line(a, sizeof a, 'c', 'o', 1, "", 0, "R", "", "", "", &nb, q, 4, "");
-        q[0].flag = '-'; q[1].flag = 't'; q[2].flag = 't'; q[3].flag = '-';
-        overlay_line(b2, sizeof b2, 'c', 'o', 1, "", 0, "R", "", "", "", &nb, q, 4, "");
-        assert(strstr(a, "|0~~|1~~Ana~t,2~~Bo~-,3~~Cy~t,4~~Di~t"));
-        assert(strstr(b2, "|0~~|1~~Ana~-,2~~Bo~t,3~~Cy~t,4~~Di~-"));
-    }
+                        "00:1B:66:00:00:02^Buds|3~3_cd~Mira~t,1~1_ab~Ana~m,2~~Ki m o ~-") == 0);
     overlay_headset none = {0};
     const char *settings = "0.5.5.1.0.12.1.2.1.4.1.2.3.10.1.65535";
     overlay_line(line, sizeof line, 'c', 'o', 1, "", 0, "Raid", "", "", settings, &none, p, 0, "");
@@ -1357,37 +1345,6 @@ static void test_overlay_feed(void)
     memset(&c, 0, sizeof c);
     n = overlay_chat_feed(feed, sizeof feed, &c, 1000); // nothing: just the header
     assert(!strcmp(feed, "H\t-\t\t\t\t\t0\t\t0\n"));
-    // ovl35: a server name cut inside a character by chat_place's char[64] (63 bytes of 2-byte Greek),
-    // and a Latin-1 byte in a name: chat.bin stays well-formed UTF-8, the half character dropped,
-    // the stray byte a '?'.
-    memset(&c, 0, sizeof c);
-    c.kind = 'c';
-    snprintf(c.chan, sizeof c.chan, "555");
-    snprintf(c.title, sizeof c.title, "#g\xc3\xa9n\xc3\xa9ral");
-    for (int i = 0; i < 31; i++)
-        memcpy(c.sub + 2 * i, "\xce\xa3", 2);
-    c.sub[62] = '\xce';
-    c.sub[63] = 0;
-    c.nmsg = 1;
-    snprintf(c.msgs[0].id, sizeof c.msgs[0].id, "1");
-    snprintf(c.msgs[0].name, sizeof c.msgs[0].name, "Jos\xe9");
-    snprintf(c.msgs[0].text, sizeof c.msgs[0].text, "ok");
-    n = overlay_chat_feed(feed, sizeof feed, &c, 1000);
-    assert(n > 0 && utf8_valid(feed) && strstr(feed, "\t#g\xc3\xa9n\xc3\xa9ral\t") && strstr(feed, "\tJos\t")); // a lone lead byte at the end reads as a cut character: dropped
-    {
-        char sub[80] = "";
-        for (int i = 0; i < 31; i++)
-            strcat(sub, "\xce\xa3");
-        assert(strstr(feed, sub) && !strstr(feed, "\xce\xa3\xce\t") && strstr(feed, "\xce\xa3\t")); // 31 whole, then the tab
-    }
-    // And text.bin: a call name and a person's name with bad bytes.
-    {
-        overlay_headset none = {0};
-        overlay_person q[1] = {{"9", "", "Ren\xe9\xc3", '-', 0, 0}};
-        char line[2048];
-        overlay_line(line, sizeof line, 'c', 'o', 1, "", 0, "Caf\xc3\xa9 \xe6\x97\xa5\xe6", "", "", "", &none, q, 1, "");
-        assert(utf8_valid(line) && strstr(line, "|Caf\xc3\xa9 \xe6\x97\xa5|") && strstr(line, "9~~Ren?~-"));
-    }
 
     // chat.bin goes in atomically: a temp file and a rename, and nothing is left over.
     const char *path = "build/host/chat-test.bin";

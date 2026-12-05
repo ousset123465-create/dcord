@@ -7,41 +7,24 @@
 // lists.bin v1: tab-separated records, each ended by a newline, at most OVL_LISTS_MAX bytes. Text
 // fields have control characters (tab, newline) replaced by spaces and are cut on whole UTF-8
 // characters. Unknown record kinds are skipped by the decoder (later versions may add some).
-//   L <v=1> <rev> <guild_id> <current_channel_id> <status> <friends>   header, first, exactly one
+//   L <v=1> <rev> <guild_id> <current_channel_id> <status>         header, first, exactly one
 //       status: "ok", "joining", or "error:<why>" (a join failed; shown for a few seconds)
-//       friends (ovl35, optional): how many friends the account has (the P records may be fewer)
 //   V <id> <users> <limit> <bitrate> <name> <who>                  voice channels of guild_id, in order
 //       limit 0: no limit; who: the names of the people in it, comma-separated, "" when empty
 //   G <id> <icon_hash> <in_voice> <name>                           servers, in the account's order
-//   F <user_id> <guild_id|0> <channel_id> <avatar_key> <name> <where> <kind> <server> <channel_name>
-//       friends in voice. kind (ovl35, optional): g a server channel we can see, d a DM call (guild 0),
-//       h a channel this account cannot see: channel "" and where "In a voice channel" (or
-//       "<server> · In a voice channel"), not joinable. Older panels drop h (no channel) and read the
-//       first six fields only.
-//   U <channel_id> <user_id> <flags> <name>                        ovl35: who is in each V channel, in the
-//       channel's join order. flags: m muted, d deafened, - neither; then L Go Live, C camera (optional)
-//   P <user_id> <status> <flags> <dm_channel|0> <avatar_key> <name> <activity> <custom>   ovl35: every
-//       friend, in the Friends tab's order (the core sorts: online and recently messaged first, then the
-//       rest online, then offline). status: o online, i idle, d do not disturb, f offline. flags: r a
-//       recent DM, c a call going on in our DM, v in voice somewhere (an F record says where).
-// The encoder writes L, then V, U, G, F and P records while they fit: when space runs out the
-// friends list goes first, then the friends in voice, the servers, the people, never the header.
-// Older panels skip U and P (unknown kinds).
+//   F <user_id> <guild_id|0> <channel_id> <avatar_key> <name> <where>   friends in a call (0: a DM call)
+// The encoder writes L, then V, G and F records while they fit: when space runs out the friends go
+// first, then servers, never the header.
 #pragma once
 #include <stddef.h>
 #include <stdint.h>
 #include <string.h>
 
-#include "utf8_safe.h" // ovl35: every decoded field is well-formed UTF-8
-
 #define OVL_LISTS_VERSION 1
-#define OVL_LISTS_MAX 32768 // bytes of lists.bin; the overlay worker reads no more (12288 before ovl35)
+#define OVL_LISTS_MAX 12288 // bytes of lists.bin; the overlay worker reads no more
 #define OVL_MAX_GUILDS 24
-#define OVL_MAX_CHANNELS 48 // the shown server's voice channels, in Discord's order (32 before ovl35)
-#define OVL_MAX_MEMBERS 96  // U records: the people in them
-#define OVL_MAX_FRIENDS 32  // F records: friends in voice (12 before ovl35)
-#define OVL_MAX_ROSTER 100  // P records: the friends list
-#define OVL_RECENT_DAYS 14  // a DM with a message this recent is "recently contacted"
+#define OVL_MAX_CHANNELS 32
+#define OVL_MAX_FRIENDS 12
 #define OVL_JOIN_TIMEOUT_MS 25000 // voice.c gives up a join after 20 s: its reason normally comes first
 
 typedef struct {
@@ -54,46 +37,22 @@ typedef struct {
     int users, limit, bitrate;
 } ovl_channel;
 
-// One person in one of the shown server's voice channels (U).
-typedef struct {
-    char channel[24], user[24], name[48];
-    char flags[4]; // "m", "d" or "-", then "L" / "C" when streaming / on camera
-} ovl_member;
-
 typedef struct {
     char user[24], guild[24], channel[24]; // guild "" (wire "0"): a DM call
     char avatar[64];                       // the overlay's av/ file stem, "" until fetched
     char ahash[40];                        // core only (not on the wire): the avatar hash
     char name[64], where[80];
-    char kind;                             // 'g', 'd' or 'h' (0 from an older core: g or d by guild)
-    char server[64], chan_name[64];        // "" when not known (a DM call, a hidden channel)
 } ovl_friend;
-
-// One friend in the friends list (P).
-typedef struct {
-    char user[24];
-    char status;    // 'o', 'i', 'd' or 'f'
-    char flags[8];  // any of r, c, v
-    char dm[24];    // the one-to-one DM's channel, "" when there is none yet
-    char avatar[64];
-    char ahash[40]; // core only (not on the wire): the avatar hash
-    char name[48], activity[64], custom[64];
-} ovl_person;
 
 typedef struct {
     int rev;
     char guild[24], current[24], status[72];
-    int friends; // every friend of the account (the roster below may hold fewer)
     ovl_guild g[OVL_MAX_GUILDS];
     int ng;
     ovl_channel v[OVL_MAX_CHANNELS];
     int nv;
     ovl_friend f[OVL_MAX_FRIENDS];
     int nf;
-    ovl_member m[OVL_MAX_MEMBERS];
-    int nm;
-    ovl_person p[OVL_MAX_ROSTER];
-    int np;
 } ovl_lists;
 
 #ifdef __cplusplus
@@ -191,7 +150,6 @@ static inline void ovl_field(const char **p, const char *end, char *out, size_t 
     if (cap) {
         memcpy(out, s, n);
         out[n] = 0;
-        utf8_sanitize(out); // ovl35: a damaged or older feed never reaches a label ill-formed
     }
     *p = t < end ? t + 1 : t;
 }
@@ -215,7 +173,7 @@ static inline int ovl_number(const char *s)
 // 0 otherwise (out untouched).
 static inline int ovl_lists_decode(const char *feed, ovl_lists *out)
 {
-    static ovl_lists next; // tens of KB: off the small worker stacks (one decoder at a time)
+    static ovl_lists next; // ~19 KB: off the small worker stacks (one decoder at a time)
     if (!feed || strncmp(feed, "L\t", 2) != 0)
         return 0;
     memset(&next, 0, sizeof next);
@@ -241,8 +199,6 @@ static inline int ovl_lists_decode(const char *feed, ovl_lists *out)
             ovl_field(&q, end, next.guild, sizeof next.guild);
             ovl_field(&q, end, next.current, sizeof next.current);
             ovl_field(&q, end, next.status, sizeof next.status);
-            ovl_field(&q, end, f, sizeof f);
-            next.friends = ovl_number(f); // 0 from an older core
         } else if (kind == 'V' && next.nv < OVL_MAX_CHANNELS) {
             ovl_channel *c = &next.v[next.nv++];
             ovl_field(&q, end, c->id, sizeof c->id);
@@ -275,37 +231,8 @@ static inline int ovl_lists_decode(const char *feed, ovl_lists *out)
             ovl_field(&q, end, x->avatar, sizeof x->avatar);
             ovl_field(&q, end, x->name, sizeof x->name);
             ovl_field(&q, end, x->where, sizeof x->where);
-            ovl_field(&q, end, f, sizeof f);
-            x->kind = f[0] == 'g' || f[0] == 'd' || f[0] == 'h' ? f[0] : x->guild[0] ? 'g' : 'd';
-            ovl_field(&q, end, x->server, sizeof x->server);
-            ovl_field(&q, end, x->chan_name, sizeof x->chan_name);
-            if (x->kind == 'h')
-                x->channel[0] = 0; // never joinable, whatever came
-            if (!x->user[0] || (!x->channel[0] && x->kind != 'h'))
+            if (!x->channel[0])
                 next.nf--;
-        } else if (kind == 'U' && next.nm < OVL_MAX_MEMBERS) {
-            ovl_member *m = &next.m[next.nm++];
-            ovl_field(&q, end, m->channel, sizeof m->channel);
-            ovl_field(&q, end, m->user, sizeof m->user);
-            ovl_field(&q, end, m->flags, sizeof m->flags);
-            ovl_field(&q, end, m->name, sizeof m->name);
-            if (!m->channel[0] || !m->user[0])
-                next.nm--;
-        } else if (kind == 'P' && next.np < OVL_MAX_ROSTER) {
-            ovl_person *x = &next.p[next.np++];
-            ovl_field(&q, end, x->user, sizeof x->user);
-            ovl_field(&q, end, f, sizeof f);
-            x->status = f[0] == 'o' || f[0] == 'i' || f[0] == 'd' ? f[0] : 'f';
-            ovl_field(&q, end, x->flags, sizeof x->flags);
-            ovl_field(&q, end, x->dm, sizeof x->dm);
-            if (!strcmp(x->dm, "0"))
-                x->dm[0] = 0;
-            ovl_field(&q, end, x->avatar, sizeof x->avatar);
-            ovl_field(&q, end, x->name, sizeof x->name);
-            ovl_field(&q, end, x->activity, sizeof x->activity);
-            ovl_field(&q, end, x->custom, sizeof x->custom);
-            if (!x->user[0])
-                next.np--;
         }
     }
     if (!header)

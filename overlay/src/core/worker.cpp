@@ -9,7 +9,6 @@
 #include "../app/overlay_ui.hpp"
 #include "../app/overlay_buttons.hpp"
 #include "../app/overlay_app.cpp"
-#include "../../../src/utf8_safe.h" // ovl35: every label's text well-formed before mono_string_new
 #include <atomic>
 #include <cmath>
 #include <cstdarg>
@@ -126,7 +125,7 @@ std::uint32_t app_handle=0,root_scene_handle=0,scene_handle=0,scene_root_handle=
 bool removal_requested=false,cleanup_retry_used=false;
 constexpr std::size_t text_limit=2048;      // text.bin, bytes
 constexpr std::size_t chat_limit=16384;     // chat.bin, bytes
-constexpr std::size_t lists_limit=32768;    // lists.bin, bytes (src/overlay_lists.h OVL_LISTS_MAX; 12288 before ovl35)
+constexpr std::size_t lists_limit=12288;    // lists.bin, bytes (src/overlay_lists.h OVL_LISTS_MAX)
 char last_text[text_limit]{};                // UI thread only
 char last_chat[chat_limit]{};                // UI thread only
 char last_lists[lists_limit]{};              // UI thread only
@@ -419,17 +418,6 @@ void style_label(void* label,float height,int weight=0){
     (void)prop_set_int(class_label,label,"EnableStringifiedJsonWithId",no);
     (void)prop_set_int(class_label,label,"MaxLineCount",one);
 }
-// ovl35: a label's text as Mono can take it. mono_string_new refuses ill-formed UTF-8 (the label then
-// kept its old text); such text is cleaned by src/utf8_safe.h's rule (a cut character dropped, any
-// other bad byte '?') and the first few are noted. UI thread only (the static buffer).
-std::atomic<unsigned> label_text_cleaned{0};
-const char* label_text(const char* text){
-    if(!text||utf8_valid(text))return text;
-    static char clean[8192];
-    utf8_copy(clean,sizeof clean,text,sizeof clean-1,0);
-    if(label_text_cleaned.fetch_add(1,std::memory_order_relaxed)<3)note("UI label text was not UTF-8: cleaned");
-    return clean;
-}
 void* engine_add_label(void*,void* parent,const oui::Rect* r,const char* text){
     hook_diag::Scope diagnostic(hook_diag::add_label);
     void* owner=parent?slot_object(static_cast<std::uint32_t>(reinterpret_cast<std::uintptr_t>(parent)))
@@ -447,7 +435,7 @@ void* engine_add_label(void*,void* parent,const oui::Rect* r,const char* text){
        !prop_set_float(class_label,label,"Width",r->w)||
        !prop_set_float(class_label,label,"Height",r->h)||
        !prop_set_int(class_label,label,"Visible",shown)||
-       !prop_set(class_label,label,"Text",fn<void*(*)(void*,const char*)>(StringNew)(domain,label_text(text)))){
+       !prop_set(class_label,label,"Text",fn<void*(*)(void*,const char*)>(StringNew)(domain,text))){
         note("UI label props failed");return nullptr;}
     hook_diag::stage(hook_diag::add_label,3); // attach
     if(!append_child(owner,label)){note("UI label attach failed");return nullptr;}
@@ -458,7 +446,7 @@ bool engine_set_text(void*,void* widget,const char* text){
     void* label=slot_object(static_cast<std::uint32_t>(reinterpret_cast<std::uintptr_t>(widget)));
     if(!label||!text)return false;
     hook_diag::stage(hook_diag::set_text,2); // Mono string allocation
-    void* value=fn<void*(*)(void*,const char*)>(StringNew)(domain,label_text(text));
+    void* value=fn<void*(*)(void*,const char*)>(StringNew)(domain,text);
     hook_diag::stage(hook_diag::set_text,3); // managed Text setter
     return prop_set(class_label,label,"Text",value);}
 bool engine_set_visible(void*,void* widget,bool show){

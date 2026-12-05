@@ -49,7 +49,7 @@
 //             17 discord_volume (0..100) appended
 //             extra slots ignored; missing slots keep defaults
 //   headsets  on~connected addr~addr^name;...
-//   people id~avatar~name~flags,... (the call's join order since ovl35, never by who talks; flags[0] t talking, m muted, d deafened, -;
+//   people id~avatar~name~flags,... (talking first; flags[0] t talking, m muted, d deafened, -;
 //          then optional media markers in any order: L Go Live (self_stream), C camera on
 //          (self_video). A one-character flag (older cores) means neither; unknown ones are skipped.
 //          docs/OVERLAY-VIDEO-STATUS.md. The overlay shows status only: watching is the app's.)
@@ -327,7 +327,7 @@ bool expanded=false; // the focused row's choices are open
 int option=0;     // the focused choice
 int stick=0;      // the stick's last direction: -1 left, 1 right, 0 at rest
 int page=0;       // the tab: 0 Call, 1 Chat, 2 Mentions, 3 Voice
-constexpr int kPages=6,kMsgRows=4; // Call, Chat, Mentions, Voice, Activity, Friends (ovl35)
+constexpr int kPages=4,kMsgRows=4;
 int scroll=0;     // Chat: how many messages newer than the last row shown
 int men_sel=0,men_top=0; char men_id[24]=""; // Mentions: the selected one (kept by id) and the first row shown
 char last_focus[24]="";
@@ -336,33 +336,13 @@ std::uint64_t pend_until=0;
 constexpr std::uint64_t kPendFrames=60*4;
 // The Voice tab (lists.bin): what the core sent, the list shown and each list's selection (kept by id).
 ovl_lists vlists; bool lists_ok=false;
-constexpr int kVoiceModes=2; // ovl35: the friends in voice moved to their own tab (Activity)
-const char* const kVoiceModeNames[kVoiceModes]={"Channels","Servers"};
-int vmode=0; // 0 the server's voice channels, 1 the servers
+constexpr int kVoiceModes=3;
+const char* const kVoiceModeNames[kVoiceModes]={"Channels","Servers","Friends"};
+int vmode=0; // 0 the server's voice channels, 1 the servers, 2 friends in a call
 int vsel[kVoiceModes]={},vtop[kVoiceModes]={}; char vsel_id[kVoiceModes][24]={};
 char vpend[24]="",gpend[24]=""; // a join asked for (its channel), a server asked for
 std::uint64_t vpend_until=0,gpend_until=0;
 constexpr std::uint64_t kJoinFrames=60*30,kGuildFrames=60*4;
-// ovl35: the Channels list is a tree. Every voice channel of the server is a row (empty ones too); an
-// expanded one is followed by a row for each person in it (the core's U records, in join order).
-// Triangle (or Right / Left) expands and collapses; Cross joins the channel of the row. Channel ids
-// are global, so the set of expanded ones is each server's own and survives switching servers.
-constexpr int kExpandMax=48,kServerMemory=8;
-char vexp[kExpandMax][24]={}; int nvexp=0;  // expanded channels, oldest first
-struct VRow{int ch,mem;};                    // index into vlists.v, and into vlists.m (-1: the channel's own row)
-VRow vrows[OVL_MAX_CHANNELS+OVL_MAX_MEMBERS]; int nvrows=0;
-char vsel_member[24]="";                     // the selected person row's user ("" on a channel row)
-struct ServerPick{char guild[24],chan[24];}; // the channel last selected in each server, newest first
-ServerPick vpicks[kServerMemory]={};
-// ovl35: the Activity tab (page 4: the friends in voice, lists.bin F records) and a friend's profile
-// card (Triangle on a friend; Circle goes back to the list). Selections are kept by user id.
-constexpr int kActivityPage=4;
-int asel=0,atop=0; char asel_id[24]="";
-char prof[24]=""; // the friend whose profile shows ("" none)
-// ovl35: the Friends tab (page 5: every friend, lists.bin P records, in the core's order).
-constexpr int kFriendsPage=5;
-int fsel=0,ftop=0; char fsel_id[24]="";
-char fnote[72]=""; std::uint64_t fnote_until=0; // "Calling Mira..." and the like, under the title for a few seconds
 
 // The panel.
 char timer_shown[16]="\x01"; // the timer's text now
@@ -389,7 +369,7 @@ void* head_icon=nullptr; void* head_title=nullptr; void* head_sub=nullptr;
 struct MsgRow { void *bg,*avatar,*name,*time,*text,*chip,*loc; } mrow[kMsgRows]={};
 void* men_focus=nullptr; void* in_field=nullptr; void* in_text=nullptr; void* in_kb=nullptr;
 void* empty_text=nullptr;
-int rows_layout=0; bool row_mine[kMsgRows]={}; bool row_dim[kMsgRows]={}; int strip_page=-1,title_mode=1; // row_dim: an offline friend's dimmed avatar (ovl35)
+int rows_layout=0; bool row_mine[kMsgRows]={}; int strip_page=-1,title_mode=1;
 // A tab switch: the page's content is set at once but shown a frame later (PUI trims and lays
 // text out lazily: a fast switch drew the new text in the old layout, past the panel), and the
 // tab highlight slides over (ease-out, 8 frames).
@@ -435,7 +415,6 @@ void field(const char** p,char* out,std::size_t cap,char stop='|'){
     const char* end=std::strchr(*p,stop);
     std::size_t n=end?std::size_t(end-*p):std::strlen(*p);
     std::snprintf(out,cap,"%.*s",int(n),*p);
-    utf8_sanitize(out); // ovl35: a field cut by cap (or an old core's cut) never ends in half a character
     *p+=end?n+1:n;
 }
 
@@ -640,7 +619,6 @@ bool parse_chat(const char* feed,Chat& c){
     return true;
 }
 
-void set_page(int to,Builder& b); // ovl35: the Friends tab opens a chat (defined below, outside this namespace)
 namespace {
 
 // The panel is three slices (rounded top, a middle that stretches, rounded bottom), so it
@@ -668,7 +646,7 @@ void place(Builder& b,float tiles_top,float content_end){
     const Rect back_w[4]={{1390,hy+5,50,40},{1788,hy+5,62,40},{1687,hy+5,48,40},{1493,hy+5,96,40}};
     const Rect list_g[4]={{1347,hy+1,37,37},{1722,hy+1,37,37},{1528,hy+5,82,28},{0,0,1,1}};
     const Rect list_w[4]={{1392,hy+5,90,40},{1767,hy+5,100,40},{1618,hy+5,70,40},{0,0,1,1}};
-    const bool lists=!settings&&page>0,back=lists&&((page==1&&chat.focus[0])||page>=3); // Voice: Square cycles its lists; Activity: Profile
+    const bool lists=!settings&&page>0,back=lists&&((page==1&&chat.focus[0])||page==3); // Voice: Square cycles its lists
     for(int i=0;i<4;i++){
         b.set_rect(hint_icon[i],back?back_g[i]:lists?list_g[i]:call_g[i]);
         b.set_rect(hint_text[i],back?back_w[i]:lists?list_w[i]:call_w[i]);}
@@ -1076,15 +1054,11 @@ void render_kb(Builder& b){
 
 // The tabs, Chat and Mentions. The panel's top: the tab strip; under it Chat's header and four
 // messages and the input row, or Mentions' four rows (the same row widgets).
-constexpr float kStripY=46,kSegW=kRowW/kPages,kStripH=64,kTabOnW=kSegW-6; // kPages segments over the 519 px strip
+constexpr float kStripY=46,kSegW=129.75f,kStripH=64,kTabOnW=kSegW-6; // four segments over the 519 px strip
 constexpr float kTitleY=118,kTitleH=44; // the call page's title line, under the tab strip (the timer shares it)
 constexpr float kHeadY=124,kChatY=208,kChatH=126,kChatStep=136,kInputY=kChatY+kChatStep*kMsgRows+2,kInputH=72;
 constexpr float kMenY=124,kMenH=172,kMenStep=182;
-const char* const kPageNames[kPages]={"Call","Chat","Mentions","Voice","Activity","Friends"};
-// ovl35: five or six tabs share the 519 px strip: a smaller word, and Mentions' word moves further left
-// for its unread badge (the badge sits at the end of its narrower segment).
-constexpr int kTabFont=kPages<=4?21:kPages==5?19:17;
-constexpr float kBadgeShift=kPages<=4?14:16;
+const char* const kPageNames[kPages]={"Call","Chat","Mentions","Voice"};
 
 // "Night Shift \xc2\xb7 #raid-night" splits into the server and the channel; a DM has no
 // separator.
@@ -1117,10 +1091,10 @@ void render_tabs(Builder& b,bool on){
     b.set_rect(tabs_bg,{kRowX,kStripY,kRowW,kStripH});
     if(slide_t>=kSlide){pill_x=pill_target();b.set_rect(tab_on,{pill_x,kStripY+4,kTabOnW,56});} // else on_tick slides it
     for(int i=0;i<kPages;i++)
-        b.set_rect(page_word[i],{kRowX+kSegW*i-(i==2&&badge?kBadgeShift:0),kStripY+15,kSegW,36});
+        b.set_rect(page_word[i],{kRowX+kSegW*i-(i==2&&badge?14:0),kStripY+15,kSegW,36});
     if(strip_page!=page){
         strip_page=page;
-        for(int i=0;i<kPages;i++)b.set_text_style(page_word[i],kTabFont,3,i==page?kWhite:kDim,1);}
+        for(int i=0;i<kPages;i++)b.set_text_style(page_word[i],21,3,i==page?kWhite:kDim,1);}
     if(badge){
         const Rect r{kRowX+kSegW*3-34,kStripY+17,30,30}; // at the end of Mentions' segment
         char n[8];std::snprintf(n,sizeof n,chat.unseen>9?"9+":"%d",chat.unseen);
@@ -1152,56 +1126,8 @@ void layout_rows(Builder& b,int layout){
 }
 
 // The Voice tab (lists.bin): how many rows the list shown has, a row's id (its selection is kept by it).
-// Channels: the tree's rows (vrows); a person's row has its channel's id (vsel_member tells them apart).
-int vcount(int mode=-1){if(mode<0)mode=vmode;return mode==0?nvrows:vlists.ng;}
-const char* vid(int mode,int i){return mode==0?vlists.v[vrows[i].ch].id:vlists.g[i].id;}
-const char* vrow_member(int i){return vrows[i].mem>=0?vlists.m[vrows[i].mem].user:"";}
-bool channel_open(const char* id){
-    for(int i=0;i<nvexp;i++)if(!std::strcmp(vexp[i],id))return true;
-    return false;
-}
-void set_channel_open(const char* id,bool on){
-    int at=-1;
-    for(int i=0;i<nvexp;i++)if(!std::strcmp(vexp[i],id))at=i;
-    if(on==(at>=0)||!id[0]||std::strlen(id)>=sizeof vexp[0])return;
-    if(!on){for(int i=at;i+1<nvexp;i++)std::memcpy(vexp[i],vexp[i+1],sizeof vexp[0]);--nvexp;return;}
-    if(nvexp==kExpandMax){for(int i=0;i+1<nvexp;i++)std::memcpy(vexp[i],vexp[i+1],sizeof vexp[0]);--nvexp;} // the oldest closes
-    std::snprintf(vexp[nvexp++],sizeof vexp[0],"%s",id);
-}
-// The rows of the Channels tree from vlists and the expanded set.
-void build_vrows(){
-    nvrows=0;
-    for(int c=0;c<vlists.nv;c++){
-        vrows[nvrows++]={c,-1};
-        if(!channel_open(vlists.v[c].id))continue;
-        for(int m=0;m<vlists.nm;m++)
-            if(!std::strcmp(vlists.m[m].channel,vlists.v[c].id))vrows[nvrows++]={c,m};
-    }
-}
-// The Channels row of a channel (and a person in it, "" for the channel's own row); -1 when gone.
-int find_vrow(const char* chan,const char* member){
-    for(int i=0;i<nvrows;i++)
-        if(!std::strcmp(vid(0,i),chan)&&!std::strcmp(vrow_member(i),member))return i;
-    return -1;
-}
-void remember_vsel(int i){
-    if(i<0||i>=nvrows)return;
-    std::snprintf(vsel_id[0],sizeof vsel_id[0],"%s",vid(0,i));
-    std::snprintf(vsel_member,sizeof vsel_member,"%s",vrow_member(i));
-}
-// Each server's last selected channel, so coming back to it lands where the user was.
-void remember_server_pick(){
-    if(!vlists.guild[0]||!vsel_id[0][0])return;
-    int at=kServerMemory-1;
-    for(int i=0;i<kServerMemory;i++)if(!std::strcmp(vpicks[i].guild,vlists.guild)){at=i;break;}
-    for(int i=at;i>0;i--)vpicks[i]=vpicks[i-1];
-    std::snprintf(vpicks[0].guild,sizeof vpicks[0].guild,"%s",vlists.guild);
-    std::snprintf(vpicks[0].chan,sizeof vpicks[0].chan,"%s",vsel_id[0]);
-}
-const char* server_pick(const char* guild){
-    for(const ServerPick& p:vpicks)if(p.guild[0]&&!std::strcmp(p.guild,guild))return p.chan;
-    return "";
-}
+int vcount(int mode=-1){if(mode<0)mode=vmode;return mode==0?vlists.nv:mode==1?vlists.ng:vlists.nf;}
+const char* vid(int mode,int i){return mode==0?vlists.v[i].id:mode==1?vlists.g[i].id:vlists.f[i].user;}
 const char* guild_name(const char* id){
     for(int i=0;i<vlists.ng;i++)if(!std::strcmp(vlists.g[i].id,id))return vlists.g[i].name;
     return "";
@@ -1226,15 +1152,12 @@ void voice_head(Builder& b,bool wait){
     if(vmode==0){
         const char* name=guild_name(wait&&gpend[0]?gpend:vlists.guild);
         std::snprintf(title,sizeof title,"%s",name[0]?name:"Voice channels");
-    }else std::snprintf(title,sizeof title,"%s","Servers");
+    }else std::snprintf(title,sizeof title,"%s",vmode==1?"Servers":"Friends in a call");
     if(!wait&&!std::strncmp(status,"error:",6))std::snprintf(sub,sizeof sub,"Couldn't join: %s",status+6);
     else if(!wait&&(vpend[0]||!std::strcmp(status,"joining")))std::snprintf(sub,sizeof sub,"Joining\xe2\x80\xa6");
-    else if(vmode==0){ // where the cursor is (a list of 20+), and what Triangle does
-        if(!vlists.nv)std::snprintf(sub,sizeof sub,"Voice channels");
-        else{
-            const int at=nvrows?vrows[vsel[0]<nvrows?vsel[0]:nvrows-1].ch:0;
-            std::snprintf(sub,sizeof sub,"%d of %d \xc2\xb7 Triangle: who is in",at+1,vlists.nv);}}
-    else std::snprintf(sub,sizeof sub,"Cross shows a server's channels");
+    else if(vmode==0)std::snprintf(sub,sizeof sub,"Voice channels");
+    else if(vmode==1)std::snprintf(sub,sizeof sub,"Cross shows a server's channels");
+    else std::snprintf(sub,sizeof sub,vlists.nf==1?"%d friend":"%d friends",vlists.nf);
     b.set_text(head_title,title);b.set_text(head_sub,sub);
     art(b,head_icon,vmode==1?"hash_icon":"headphones");
     b.set_rect(head_icon,{kRowX+6,kHeadY,64,64});
@@ -1251,232 +1174,35 @@ int voice_rows(Builder& b){
         const int at=top+i;MsgRow& r=mrow[i];
         if(row_mine[i]){row_mine[i]=false;b.set_rect(r.text,{kRowX+112,kChatY+kChatStep*i+66,kRowW-112-20,44});}
         char when[32]="",text[96]="";const char* name="";bool mark=false;
-        if(vmode==0&&vrows[at].mem>=0){ // a person in an expanded channel
-            const ovl_member& m=vlists.m[vrows[at].mem];const ovl_channel& c=vlists.v[vrows[at].ch];name=m.name;
-            const MediaFlags f=decode_person_flags(m.flags);
-            std::snprintf(when,sizeof when,"%s",f.live?"LIVE":f.cam?"CAM":f.base=='d'?"Deafened":f.base=='m'?"Muted":"");
-            std::snprintf(text,sizeof text,"in %s",c.name);
+        if(vmode==0){
+            const ovl_channel& c=vlists.v[at];name=c.name;
             mark=vlists.current[0]&&!std::strcmp(c.id,vlists.current);
-            set_key_avatar(b,r.avatar,"");
-        }else if(vmode==0){
-            const ovl_channel& c=vlists.v[vrows[at].ch];name=c.name;
-            mark=vlists.current[0]&&!std::strcmp(c.id,vlists.current);
-            // The count always shows (an empty channel says 0), so a 20-channel list reads at a glance.
             if(mark)std::snprintf(when,sizeof when,"In call");
             else if(vpend[0]&&!std::strcmp(c.id,vpend))std::snprintf(when,sizeof when,"Joining\xe2\x80\xa6");
             else if(c.limit)std::snprintf(when,sizeof when,"%d/%d",c.users,c.limit);
-            else std::snprintf(when,sizeof when,"%d",c.users);
-            if(!c.users)std::snprintf(text,sizeof text,"Empty \xc2\xb7 Cross joins");
-            else if(channel_open(c.id))std::snprintf(text,sizeof text,c.users==1?"1 person below":"%d people below",c.users);
-            else std::snprintf(text,sizeof text,"%s",c.who);
+            else if(c.users)std::snprintf(when,sizeof when,"%d",c.users);
+            std::snprintf(text,sizeof text,"%s",c.who[0]?c.who:"No one here");
             art(b,r.avatar,"headphones");
-        }else{
+        }else if(vmode==1){
             const ovl_guild& g=vlists.g[at];name=g.name;
             mark=!std::strcmp(g.id,vlists.guild);
             if(mark)std::snprintf(when,sizeof when,"Shown");
             if(g.in_voice)std::snprintf(text,sizeof text,"%d in voice",g.in_voice);
             else std::snprintf(text,sizeof text,"No one in voice");
             art(b,r.avatar,"hash_icon");
+        }else{
+            const ovl_friend& f=vlists.f[at];name=f.name;
+            mark=vlists.current[0]&&!std::strcmp(f.channel,vlists.current);
+            if(mark)std::snprintf(when,sizeof when,"In call");
+            else if(vpend[0]&&!std::strcmp(f.channel,vpend))std::snprintf(when,sizeof when,"Joining\xe2\x80\xa6");
+            std::snprintf(text,sizeof text,"%s",f.where);
+            set_key_avatar(b,r.avatar,f.avatar);
         }
         art(b,r.bg,mark?"msg_row_me":"msg_row");
         b.set_text(r.name,name);b.set_text(r.time,when);b.set_text(r.text,text);
     }
     b.set_rect(men_focus,{kRowX,kChatY+kChatStep*(vsel[vmode]-top),kRowW,kChatH});
     return count;
-}
-
-// ---- ovl35: Friend Activity (page 4) and a friend's profile card ------------------------------------
-void render(Builder& b);
-const ovl_person* roster_of(const char* user){
-    for(int i=0;i<vlists.np;i++)if(!std::strcmp(vlists.p[i].user,user))return &vlists.p[i];
-    return nullptr;
-}
-const ovl_friend* voice_of(const char* user){
-    for(int i=0;i<vlists.nf;i++)if(!std::strcmp(vlists.f[i].user,user))return &vlists.f[i];
-    return nullptr;
-}
-const char* status_word(char s){return s=='o'?"Online":s=='i'?"Idle":s=='d'?"Do Not Disturb":"Offline";}
-bool has_flag(const ovl_person* p,char f){return p&&std::strchr(p->flags,f)!=nullptr;}
-// A friend in voice can be joined: a channel this account sees, or a DM call; not the one we are in.
-bool joinable(const ovl_friend& f){return f.kind!='h'&&f.channel[0]&&!(vlists.current[0]&&!std::strcmp(f.channel,vlists.current));}
-// The selection and the four-row window around it, for a list of n.
-void list_window(int n,int& sel,int& top){
-    if(sel>=n)sel=n>0?n-1:0;
-    if(sel<0)sel=0;
-    const int last_top=n>kMsgRows?n-kMsgRows:0;
-    if(top>last_top)top=last_top;
-    if(sel<top)top=sel;
-    if(sel>=top+kMsgRows)top=sel-kMsgRows+1;
-    if(top<0)top=0;
-}
-void list_head(Builder& b,const char* title,const char* sub,const char* icon,const char* avatar_key=nullptr){
-    b.set_text(head_title,title);b.set_text(head_sub,sub);
-    if(avatar_key)set_key_avatar(b,head_icon,avatar_key);else art(b,head_icon,icon);
-    b.set_rect(head_icon,{kRowX+6,kHeadY,64,64});
-    const float room=kRowW-88;
-    b.set_rect(head_title,{kRowX+88,kHeadY-2,room,38});
-    b.set_rect(head_sub,{kRowX+88,kHeadY+36,room,28});
-}
-void activity_head(Builder& b){
-    char sub[120];
-    const char* status=vlists.status;
-    if(!std::strncmp(status,"error:",6))std::snprintf(sub,sizeof sub,"Couldn't join: %s",status+6);
-    else if(vpend[0]||!std::strcmp(status,"joining"))std::snprintf(sub,sizeof sub,"Joining\xe2\x80\xa6");
-    else std::snprintf(sub,sizeof sub,vlists.nf==1?"1 friend in voice \xc2\xb7 Triangle: profile":"%d friends in voice \xc2\xb7 Triangle: profile",vlists.nf);
-    list_head(b,"Friend Activity",sub,"headphones");
-}
-// Each friend in voice: where (server and channel, a DM call, or "In a voice channel" when this
-// account cannot see it), the coral row when it is our call.
-int activity_rows(Builder& b){
-    list_window(vlists.nf,asel,atop);
-    const int n=vlists.nf,count=n-atop<kMsgRows?n-atop:kMsgRows;
-    for(int i=0;i<count;i++){
-        const ovl_friend& f=vlists.f[atop+i];MsgRow& r=mrow[i];
-        if(row_mine[i]){row_mine[i]=false;b.set_rect(r.text,{kRowX+112,kChatY+kChatStep*i+66,kRowW-112-20,44});}
-        const bool mark=vlists.current[0]&&f.channel[0]&&!std::strcmp(f.channel,vlists.current);
-        const char* when=mark?"In call":vpend[0]&&f.channel[0]&&!std::strcmp(f.channel,vpend)?"Joining\xe2\x80\xa6":
-                         f.kind=='d'?"DM call":f.kind=='h'?"Private":"";
-        art(b,r.bg,mark?"msg_row_me":"msg_row");
-        set_key_avatar(b,r.avatar,f.avatar);
-        b.set_text(r.name,f.name);b.set_text(r.time,when);b.set_text(r.text,f.where);
-    }
-    b.set_rect(men_focus,{kRowX,kChatY+kChatStep*(asel-atop),kRowW,kChatH});
-    return count;
-}
-// The profile card: who (status, custom status), what they are doing, where they are in voice.
-constexpr int kProfileRows=3;
-void profile_head(Builder& b){
-    const ovl_person* p=roster_of(prof);const ovl_friend* v=voice_of(prof);
-    const char* name=p?p->name:v?v->name:"Friend";
-    char sub[120];
-    std::snprintf(sub,sizeof sub,"%s \xc2\xb7 Circle: back",p?status_word(p->status):v?"In voice":"Friend");
-    list_head(b,name,sub,"avatar_none",p&&p->avatar[0]?p->avatar:v&&v->avatar[0]?v->avatar:"");
-}
-int profile_rows(Builder& b){
-    const ovl_person* p=roster_of(prof);const ovl_friend* v=voice_of(prof);
-    for(int i=0;i<kProfileRows;i++){
-        MsgRow& r=mrow[i];
-        if(row_mine[i]){row_mine[i]=false;b.set_rect(r.text,{kRowX+112,kChatY+kChatStep*i+66,kRowW-112-20,44});}
-        art(b,r.bg,"msg_row");
-        const char* name="";const char* when="";char text[160]="";
-        if(i==0){
-            name="Status";when=p?status_word(p->status):"";
-            std::snprintf(text,sizeof text,"%s",p&&p->custom[0]?p->custom:p&&p->status!='f'?"No custom status":"Offline");
-            if(p&&p->avatar[0])set_key_avatar(b,r.avatar,p->avatar);else set_key_avatar(b,r.avatar,v?v->avatar:"");
-        }else if(i==1){
-            name="Activity";
-            std::snprintf(text,sizeof text,"%s",p&&p->activity[0]?p->activity:"Nothing right now");
-            art(b,r.avatar,"golive");
-        }else{
-            name="Voice";
-            when=v&&joinable(*v)?"Triangle joins":v&&vlists.current[0]&&!std::strcmp(v->channel,vlists.current)?"In call":"";
-            std::snprintf(text,sizeof text,"%s",v?v->where:"Not in voice");
-            art(b,r.avatar,"headphones");
-        }
-        b.set_text(r.name,name);b.set_text(r.time,when);b.set_text(r.text,text);
-    }
-    return kProfileRows;
-}
-// Join a friend's channel (the Activity row, or the profile's Voice row).
-void join_friend(const ovl_friend& f,Builder& b){
-    if(!joinable(f)||voice_loading())return;
-    char command[64];
-    if(std::snprintf(command,sizeof command,"join %s %s",f.kind=='d'||!f.guild[0]?"0":f.guild,f.channel)>=48)return; // cmd.bin holds 47
-    b.send(command);
-    std::snprintf(vpend,sizeof vpend,"%s",f.channel);vpend_until=frame_now+kJoinFrames;
-    render(b);
-}
-void open_profile(const char* user,Builder& b){std::snprintf(prof,sizeof prof,"%s",user);render(b);}
-// ovl35, item 4: chat with a friend (the Chat tab shows their DM once the core has it) or call them.
-void friend_note(const char* text){std::snprintf(fnote,sizeof fnote,"%s",text);fnote_until=frame_now+60*5;}
-void message_friend(const char* user,Builder& b){
-    char command[64];
-    if(std::snprintf(command,sizeof command,"dm %s",user)>=48)return; // cmd.bin holds 47
-    b.send(command);
-    const ovl_person* p=roster_of(user);const ovl_friend* v=voice_of(user);
-    // The Chat tab waits for that DM (its channel when known; a new one comes in a moment).
-    std::snprintf(pend_chan,sizeof pend_chan,"%s",p&&p->dm[0]?p->dm:"new");
-    std::snprintf(pend_title,sizeof pend_title,"%s",p?p->name:v?v->name:"Friend");
-    std::snprintf(pend_sub,sizeof pend_sub,"Direct message");
-    pend_until=frame_now+kPendFrames;
-    scroll=0;last_focus[0]=0;
-    set_page(1,b);
-}
-void call_friend(const char* user,Builder& b){
-    char command[64];
-    if(std::snprintf(command,sizeof command,"call %s",user)>=48)return; // cmd.bin holds 47
-    b.send(command);
-    const ovl_person* p=roster_of(user);
-    char note[72];
-    std::snprintf(note,sizeof note,has_flag(p,'c')?"Joining the call with %s\xe2\x80\xa6":"Calling %s\xe2\x80\xa6",p?p->name:"them");
-    friend_note(note);
-    if(p&&p->dm[0]){std::snprintf(vpend,sizeof vpend,"%s",p->dm);vpend_until=frame_now+kJoinFrames;}
-    render(b);
-}
-// The profile card, from either tab: Cross opens the chat, Square calls, Triangle joins their voice channel.
-void profile_pad(std::uint32_t down,Builder& b){
-    const ovl_friend* v=voice_of(prof);
-    if(down&kCross){message_friend(prof,b);return;}
-    if(down&kSquare){call_friend(prof,b);return;}
-    if((down&kTriangle)&&v)join_friend(*v,b);
-}
-void activity_pad(std::uint32_t down,Builder& b){
-    if(prof[0]){profile_pad(down,b);return;}
-    const int n=vlists.nf;
-    const int move=((down&kDown)?1:0)-((down&kUp)?1:0);
-    if(move&&n){
-        const int to=asel+move<0?0:asel+move>=n?n-1:asel+move;
-        if(to!=asel){asel=to;std::snprintf(asel_id,sizeof asel_id,"%s",vlists.f[asel].user);render(b);}}
-    if(!n||asel>=n)return;
-    if(down&kTriangle){open_profile(vlists.f[asel].user,b);return;}
-    if(down&kCross)join_friend(vlists.f[asel],b);
-}
-
-// ---- ovl35: the Friends tab (page 5) -----------------------------------------------------------------
-int online_friends(){int n=0;for(int i=0;i<vlists.np;i++)n+=vlists.p[i].status!='f';return n;}
-void friends_head(Builder& b){
-    char sub[120];
-    const int total=vlists.friends>vlists.np?vlists.friends:vlists.np;
-    if(fnote_until&&frame_now<fnote_until)std::snprintf(sub,sizeof sub,"%s",fnote);
-    else if(!std::strncmp(vlists.status,"error:",6))std::snprintf(sub,sizeof sub,"Couldn't join: %s",vlists.status+6);
-    else if(total>vlists.np)std::snprintf(sub,sizeof sub,"%d online \xc2\xb7 first %d of %d",online_friends(),vlists.np,total);
-    else std::snprintf(sub,sizeof sub,"%d online of %d \xc2\xb7 Triangle: profile",online_friends(),total);
-    list_head(b,"Friends",sub,"avatar_none");
-}
-// Each friend: the avatar (dimmed when offline), the status on the right (Offline on every offline
-// row, so the two halves of the list read apart), and what they are doing or that a call is going on.
-int friends_rows(Builder& b){
-    list_window(vlists.np,fsel,ftop);
-    const int n=vlists.np,count=n-ftop<kMsgRows?n-ftop:kMsgRows;
-    for(int i=0;i<count;i++){
-        const ovl_person& p=vlists.p[ftop+i];MsgRow& r=mrow[i];
-        if(row_mine[i]){row_mine[i]=false;b.set_rect(r.text,{kRowX+112,kChatY+kChatStep*i+66,kRowW-112-20,44});}
-        const bool off=p.status=='f',call=has_flag(&p,'c');
-        const char* when=call?"Call":p.status=='o'?"Online":p.status=='i'?"Idle":p.status=='d'?"Busy":"Offline";
-        char text[140];
-        if(call)std::snprintf(text,sizeof text,"Call going on \xc2\xb7 Square joins");
-        else if(p.custom[0])std::snprintf(text,sizeof text,"%s",p.custom);
-        else if(p.activity[0])std::snprintf(text,sizeof text,"%s",p.activity);
-        else std::snprintf(text,sizeof text,"%s",off?"Offline":has_flag(&p,'v')?"In voice":status_word(p.status));
-        art(b,r.bg,call?"msg_row_me":"msg_row");
-        set_key_avatar(b,r.avatar,p.avatar);
-        if(row_dim[i]!=off){row_dim[i]=off;b.set_tint(r.avatar,off?kDim:kWhite);}
-        b.set_text(r.name,p.name);b.set_text(r.time,when);b.set_text(r.text,text);
-    }
-    b.set_rect(men_focus,{kRowX,kChatY+kChatStep*(fsel-ftop),kRowW,kChatH});
-    return count;
-}
-void friends_pad(std::uint32_t down,Builder& b){
-    if(prof[0]){profile_pad(down,b);return;}
-    const int n=vlists.np;
-    const int move=((down&kDown)?1:0)-((down&kUp)?1:0);
-    if(move&&n){
-        const int to=fsel+move<0?0:fsel+move>=n?n-1:fsel+move;
-        if(to!=fsel){fsel=to;std::snprintf(fsel_id,sizeof fsel_id,"%s",vlists.p[fsel].user);render(b);}}
-    if(!n||fsel>=n)return;
-    if(down&kTriangle){open_profile(vlists.p[fsel].user,b);return;}
-    if(down&kCross){message_friend(vlists.p[fsel].user,b);return;}
-    if(down&kSquare)call_friend(vlists.p[fsel].user,b);
 }
 
 // The rows' texts and pictures for the open tab; returns where the panel's content ends (0: neither tab).
@@ -1488,16 +1214,9 @@ float render_pages(Builder& b){
     const bool rows_men=men_on&&chat.nmen>0;
     const bool voice_on=shown&&page==3,vwait=voice_on&&voice_loading();
     const bool rows_voice=voice_on&&!vwait&&vcount()>0;
-    // ovl35: Activity (the friends in voice) and Friends (every friend), or one friend's profile card.
-    const bool fr_page=page==kFriendsPage;
-    const bool act_on=shown&&(page==kActivityPage||fr_page),await_=act_on&&!lists_ok,card=act_on&&prof[0];
-    const bool rows_act=act_on&&!await_&&(card||(fr_page?vlists.np:vlists.nf)>0);
-    const bool dim_rows=rows_act&&!card&&fr_page; // only the Friends rows dim an avatar
-    for(int i=0;i<kMsgRows;i++)if(row_dim[i]&&!dim_rows){row_dim[i]=false;b.set_tint(mrow[i].avatar,kWhite);}
     float end=0;
-    // Chat's (and Voice's, Activity's) header, Chat's input row.
-    const bool head=chat_on||voice_on||act_on;
-    show(b,head_icon,head);show(b,head_title,head);show(b,head_sub,head);
+    // Chat's (and Voice's) header, Chat's input row.
+    show(b,head_icon,chat_on||voice_on);show(b,head_title,chat_on||voice_on);show(b,head_sub,chat_on||voice_on);
     const bool input=chat_on&&chat_ready();
     show(b,in_field,input);show(b,in_text,input);show(b,in_kb,input);
     if(chat_on){
@@ -1524,10 +1243,9 @@ float render_pages(Builder& b){
         end=chat.kind=='-'&&!wait?kHeadY+64+40:kInputY+kInputH;
     }
     if(voice_on)voice_head(b,vwait);
-    if(act_on){if(card)profile_head(b);else if(fr_page)friends_head(b);else activity_head(b);}
     // The shared rows.
     int shown_rows=0;
-    if(rows_chat||rows_men||rows_voice||rows_act)layout_rows(b,rows_men?2:1); // Voice, Activity: Chat's geometry
+    if(rows_chat||rows_men||rows_voice)layout_rows(b,rows_men?2:1); // Voice: Chat's geometry
     if(rows_chat){
         const int first=chat.n-kMsgRows-scroll>0?chat.n-kMsgRows-scroll:0;
         shown_rows=chat.n-first<kMsgRows?chat.n-first:kMsgRows;
@@ -1556,27 +1274,24 @@ float render_pages(Builder& b){
     }else if(rows_voice){
         shown_rows=voice_rows(b);
         end=kChatY+kChatStep*(shown_rows-1)+kChatH;
-    }else if(rows_act){
-        shown_rows=card?profile_rows(b):fr_page?friends_rows(b):activity_rows(b);
-        end=kChatY+kChatStep*(shown_rows-1)+kChatH;
     }
     for(int i=0;i<kMsgRows;i++){
         MsgRow& r=mrow[i];
-        const bool on=i<shown_rows&&(rows_chat||rows_men||rows_voice||rows_act);
+        const bool on=i<shown_rows&&(rows_chat||rows_men||rows_voice);
         show(b,r.bg,on);show(b,r.avatar,on);show(b,r.name,on);show(b,r.time,on);show(b,r.text,on);
         show(b,r.chip,on&&rows_chat&&row_mine[i]);show(b,r.loc,on&&rows_men);
     }
-    show(b,men_focus,rows_men||rows_voice||(rows_act&&!card)); // the Voice and Activity tabs' cursor too
+    show(b,men_focus,rows_men||rows_voice); // the Voice tab's cursor too
     // The empty states.
-    const char* none=wait||vwait||await_?"Loading\xe2\x80\xa6":(chat_on&&chat.kind!='-'&&!chat.n)?"No messages yet":(men_on&&!chat.nmen)?"No mentions":
-                     voice_on&&!rows_voice?(vmode==0?"No voice channels":"No servers"):act_on&&!rows_act?(fr_page?"No friends yet":"No friends in voice"):nullptr;
+    const char* none=wait||vwait?"Loading\xe2\x80\xa6":(chat_on&&chat.kind!='-'&&!chat.n)?"No messages yet":(men_on&&!chat.nmen)?"No mentions":
+                     voice_on&&!rows_voice?(vmode==0?"No voice channels":vmode==1?"No servers":"No friends in a call"):nullptr;
     show(b,empty_text,none!=nullptr);
     if(none){
         b.set_text(empty_text,none);
-        const float y=chat_on||voice_on||act_on?kChatY+kChatStep*1:kMenY+20;
+        const float y=chat_on||voice_on?kChatY+kChatStep*1:kMenY+20;
         b.set_rect(empty_text,{kRowX,y,kRowW,44});}
     if(men_on&&!chat.nmen)end=kMenY+110;
-    if((voice_on&&!rows_voice)||(act_on&&!rows_act))end=kChatY+kChatStep+44+30;
+    if(voice_on&&!rows_voice)end=kChatY+kChatStep+44+30;
     if(reveal){ // the new page is laid out (and the panel sized for it); it shows next frame
         void* const heads[]={head_icon,head_title,head_sub,in_field,in_text,in_kb,men_focus,empty_text};
         for(void* w:heads)show(b,w,false);
@@ -1659,14 +1374,6 @@ int focused_row(){
     return focus-kTiles<n?rows[focus-kTiles]:-1;
 }
 const char* focused_media_user(){const int r=focused_row();return r>=0?st.people[r].id:nullptr;}
-// After a new line: the focus goes back onto the same person wherever their row is now (ovl35). The
-// core keeps the call's order stable, so this only matters when someone joins or leaves above them.
-// Gone, or no longer streaming: back to the first tile, as before.
-void refocus_person(const char* user){
-    int rows[kRows];const int n=media_rows(rows);
-    for(int i=0;i<n;i++)if(!std::strcmp(st.people[rows[i]].id,user)){focus=kTiles+i;return;}
-    if(focus>=kTiles)focus=0;
-}
 bool overlay_video_on(){return st.set[kOverlayVideo]==1;}
 
 // "Watch in app": nothing plays here. A short note in the row, and an overlay.log line.
@@ -1740,18 +1447,15 @@ void render(Builder& b){
     show(b,live_background,live_on&&live_background_ready);
     for(int i=0;i<10;i++){show(b,live_time_probes[i],live_on);show(b,live_count_probes[i],live_on);}
 
-    // C: who is talking; "Always" lists the call with the talkers first, with the ring and bars only
-    // on the talkers. The card takes no input, so its order may follow who talks; the call page's rows
-    // keep the core's stable order (ovl35). Keep the 56 px rings and 60 px row stride.
+    // C: who is talking; "Always" lists the call (talkers first, as the core sends them),
+    // with the ring and bars only on the talkers. Keep the 56 px rings and 60 px row stride.
     const bool always=st.set[3]==2;
     int talking=0;bool talks[kTalkRows]={};
-    for(int pass=0;pass<2;pass++)
-        for(int i=0;i<st.count&&talking<kTalkRows;i++){
-            const bool t=st.people[i].flag=='t';
-            if(pass==0?!t:(t||!always))continue;
+    for(int i=0;i<st.count&&talking<kTalkRows;i++)
+        if(always||st.people[i].flag=='t'){
             set_avatar(b,talk_avatar[talking],st.people[i]);
             b.set_text(talk_name[talking],st.people[i].name);
-            talks[talking]=t;
+            talks[talking]=st.people[i].flag=='t';
             ++talking;}
     const bool card_on=!open&&in_call&&st.glance&&st.set[3]!=0&&talking>0;
     const float ch=kCardPadding+60.0f*talking;
@@ -1862,24 +1566,9 @@ void render(Builder& b){
     art(b,hint_icon[2],help_hint?"glyph_triangle":lists?"chip_l1r1":"chip_options");
 
     b.set_text(hint_text[3],!settings&&page==3?kVoiceModeNames[(vmode+1)%kVoiceModes]:in_call?"Call chat":"Back");
-    art(b,hint_icon[3],"glyph_square");
-    bool act=settings?!settings_help:page==0||(page==1?chat_ready():page==3?vcount()>0&&!voice_loading():chat.nmen>0);
-    bool fourth=!settings&&!kb&&((page==1&&chat.focus[0])||page==3); // another chat than the default; Voice's next list
-    if(!settings&&prof[0]&&(page==kActivityPage||page==kFriendsPage)){ // ovl35, the card: Message, Back, Call
-        act=fourth=lists_ok;
-        b.set_text(hint_text[0],"Chat");b.set_text(hint_text[1],"Back"); // "Chat": the 50 px word slot of this layout
-        b.set_text(hint_text[3],"Call");}
-    else if(!settings&&page==kActivityPage){ // ovl35: Join (Cross), Close (Circle), Profile (Triangle)
-        const ovl_friend* v=asel<vlists.nf?&vlists.f[asel]:nullptr;
-        act=lists_ok&&v&&joinable(*v)&&!voice_loading();
-        b.set_text(hint_text[0],"Join");
-        fourth=lists_ok&&vlists.nf>0;
-        b.set_text(hint_text[3],"Profile");art(b,hint_icon[3],"glyph_triangle");}
-    else if(!settings&&page==kFriendsPage){ // ovl35: Chat (Cross), Close (Circle), Call (Square)
-        act=fourth=lists_ok&&vlists.np>0;
-        b.set_text(hint_text[0],"Chat");
-        b.set_text(hint_text[3],"Call");}
-    const bool hints[4]={act,true,!settings||help_hint,fourth};
+    const bool act=settings?!settings_help:page==0||(page==1?chat_ready():page==3?vcount()>0&&!voice_loading():chat.nmen>0);
+    const bool hints[4]={act,true,!settings||help_hint,
+        !settings&&!kb&&((page==1&&chat.focus[0])||page==3)}; // another chat than the default; Voice's next list
     for(int i=0;i<4;i++){
         const bool on=open&&hints[i];
         show(b,hint_icon[i],on);show(b,hint_text[i],on);}
@@ -1894,8 +1583,6 @@ void reset(){
     page=scroll=men_sel=men_top=0;men_id[0]=last_focus[0]=pend_chan[0]=0;pend_until=0;reveal=0;pill_x=-1;slide_t=99;
     std::memset(&vlists,0,sizeof vlists);lists_ok=false;vmode=0;vpend[0]=gpend[0]=0;vpend_until=gpend_until=0;
     for(int m=0;m<kVoiceModes;m++){vsel[m]=vtop[m]=0;vsel_id[m][0]=0;}
-    nvexp=nvrows=0;vsel_member[0]=0;for(ServerPick& p:vpicks)p.guild[0]=p.chan[0]=0;
-    asel=atop=0;asel_id[0]=prof[0]=0;fsel=ftop=0;fsel_id[0]=fnote[0]=0;fnote_until=0;for(bool& d:row_dim)d=false;
     tabs_bg=tab_on=tab_badge=tab_count=head_icon=head_title=head_sub=men_focus=in_field=in_text=in_kb=empty_text=nullptr;
     for(void*& w:page_word)w=nullptr;
     for(MsgRow& r:mrow)r=MsgRow{};
@@ -2031,7 +1718,7 @@ bool build(Builder& b){
     // The tabs, Chat and Mentions (placed in render_pages).
     tabs_bg=image(b,{kRowX,kStripY,kRowW,kStripH},"tabs_bg");
     tab_on=image(b,at,"tab_on");
-    for(int i=0;i<kPages;i++)page_word[i]=label(b,at,kTabFont,3,kDim,1,kPageNames[i]);
+    for(int i=0;i<kPages;i++)page_word[i]=label(b,at,21,3,kDim,1,kPageNames[i]);
     tab_badge=image(b,at,"badge_dot");
     tab_count=label(b,at,18,1,kWhite,1);
     head_icon=image(b,at,"hash_icon");
@@ -2281,10 +1968,10 @@ void on_gesture(Gesture gesture,Builder& b){
 
 // Switches the tab. Mentions seen: the badge goes and the core is told.
 void set_page(int to,Builder& b){
-    if(to!=page){reveal=2;pill_from=pill_x<0?pill_target():pill_x;slide_t=0;prof[0]=0;} // a profile card closes with its tab
+    if(to!=page){reveal=2;pill_from=pill_x<0?pill_target():pill_x;slide_t=0;}
     page=to;
     if(page==2&&chat.unseen>0){chat.unseen=0;b.send("seen");}
-    if(page>=3&&!lists_ok)b.send("lists"); // the core writes lists.bin on change: ask once when none came
+    if(page==3&&!lists_ok)b.send("lists"); // the core writes lists.bin on change: ask once when none came
     render(b);
 }
 
@@ -2326,53 +2013,24 @@ void men_pad(std::uint32_t down,Builder& b){
 // Voice: Square cycles channels / servers / friends; up/down select; Cross joins that channel (or that
 // friend's call), or on Servers shows that server's channels. The core does the leave and the join and
 // goes back to the call we were in when the new one fails (overlay.log says why).
-// Channels (ovl35): Triangle expands or collapses the selected channel (on a person: their channel);
-// Right expands, Left collapses. The selection stays on that channel's row and the window does not
-// jump: only when the row would leave the four shown does it scroll (voice_clamp).
-bool voice_tree_pad(std::uint32_t down,Builder& b){
-    if(vmode!=0||!nvrows||!(down&(kTriangle|kLeft|kRight)))return false;
-    int& sel=vsel[0];
-    if(sel>=nvrows)sel=nvrows-1;
-    const VRow row=vrows[sel];
-    const ovl_channel& c=vlists.v[row.ch];
-    const bool open_now=channel_open(c.id);
-    const bool want=(down&kTriangle)?!open_now:(down&kRight)!=0;
-    if(want==open_now||(want&&!c.users)){ // nothing to show, or already so
-        if(!want&&row.mem>=0){sel=find_vrow(c.id,"");remember_vsel(sel);render(b);}
-        return true;}
-    set_channel_open(c.id,want);
-    build_vrows();
-    sel=find_vrow(c.id,"");if(sel<0)sel=0; // on the channel's own row either way
-    remember_vsel(sel);
-    render(b);
-    return true;
-}
-
 void voice_pad(std::uint32_t down,Builder& b){
     if(down&kSquare){vmode=(vmode+1)%kVoiceModes;render(b);return;}
-    if(voice_tree_pad(down,b))return;
     const int n=vcount();int& sel=vsel[vmode];
     const int move=((down&kDown)?1:0)-((down&kUp)?1:0);
     if(move&&n){
         const int to=sel+move<0?0:sel+move>=n?n-1:sel+move;
-        if(to!=sel){
-            sel=to;
-            if(vmode==0)remember_vsel(sel);else std::snprintf(vsel_id[vmode],sizeof vsel_id[vmode],"%s",vid(vmode,sel));
-            render(b);}}
+        if(to!=sel){sel=to;std::snprintf(vsel_id[vmode],sizeof vsel_id[vmode],"%s",vid(vmode,sel));render(b);}}
     if(!(down&kCross)||!n||sel>=n||voice_loading())return;
     char command[64];
     if(vmode==1){
         const ovl_guild& g=vlists.g[sel];
         if(std::snprintf(command,sizeof command,"guild %s",g.id)>=48)return; // cmd.bin holds 47
         b.send(command);
-        remember_server_pick(); // the server we leave: where its cursor was
         std::snprintf(gpend,sizeof gpend,"%s",g.id);gpend_until=frame_now+kGuildFrames;
-        vmode=0;vsel[0]=vtop[0]=0;vsel_member[0]=0;
-        std::snprintf(vsel_id[0],sizeof vsel_id[0],"%s",server_pick(g.id)); // found again when its lists come
+        vmode=0;vsel[0]=vtop[0]=0;vsel_id[0][0]=0;
         render(b);return;}
-    // Channels: the row's channel (a person's row joins where they are), empty ones too.
-    const char* guild=vlists.guild;
-    const char* chan=vid(0,sel);
+    const char* guild=vmode==0?vlists.guild:vlists.f[sel].guild;
+    const char* chan=vmode==0?vlists.v[sel].id:vlists.f[sel].channel;
     if(!chan[0]||(vlists.current[0]&&!std::strcmp(chan,vlists.current)))return; // already in it
     if(std::snprintf(command,sizeof command,"join %s %s",guild[0]?guild:"0",chan)>=48)return; // cmd.bin holds 47
     b.send(command);
@@ -2386,7 +2044,6 @@ void on_pad(std::uint32_t down,float lx,float ly,Builder& b){
     if(kb){kb_pad(down,lx,ly,b);return;}
     if(down&kOptionsButton){settings=!settings;settings_help=false;tab=row=0;expanded=false;render(b);return;}
     if(settings){settings_pad(down,b);return;}
-    if((down&kCircle)&&prof[0]&&(page==kActivityPage||page==kFriendsPage)){prof[0]=0;render(b);return;} // the profile card: back to the list
     if(down&kCircle){on_gesture(Gesture::Chord,b);return;}
     if(down&(kL1|kR1)){ // a held L1/R1 does not cycle the tabs: only new presses switch
         const int by=((down&kR1)?1:0)-((down&kL1)?1:0);
@@ -2395,8 +2052,6 @@ void on_pad(std::uint32_t down,float lx,float ly,Builder& b){
     if(page==1){chat_pad(down,b);return;}
     if(page==2){men_pad(down,b);return;}
     if(page==3){voice_pad(down,b);return;}
-    if(page==kActivityPage){activity_pad(down,b);return;}
-    if(page==kFriendsPage){friends_pad(down,b);return;}
     const int dir=lx<-kStickMove?-1:lx>kStickMove?1:0;
     const int step=(dir&&dir!=stick?dir:0)+((down&(kRight|kDown))?1:0)-((down&(kLeft|kUp))?1:0);
     if(dir||(lx>-kStickRest&&lx<kStickRest))stick=dir;
@@ -2426,9 +2081,7 @@ void on_text(const char* line,Builder& b){
     if(same&&!combo_save&&st.state!='x'){alive_at=frame_now;return;}
     const int hold=st.set[5];
     overlay::hook_diag::stage(overlay::hook_diag::text_feed,3); // state parse
-    char focused_user[24]="";{const char* u=focused_media_user();if(u)std::snprintf(focused_user,sizeof focused_user,"%s",u);}
     if(!parse(line,st))return;
-    if(focused_user[0])refocus_person(focused_user); // ovl35: the cursor stays on that person
     overlay::hook_diag::stage(overlay::hook_diag::text_feed,4); // parsed; reconcile UI state
     // Only the actual core echo acknowledges a save, before optimistic values merge.
     if(combo_save==1&&st.set[kOpenCombo]==recorded_combo){combo_save=2;combo_next=0;}
@@ -2501,44 +2154,18 @@ void on_lists(const char* feed,Builder& b){
     if(!ovl_lists_decode(feed,&vlists))return;
     lists_ok=true;
     overlay::hook_diag::stage(overlay::hook_diag::lists_feed,4); // parsed; reconcile selection
-    { // Channels (a tree): the same person's row, else their channel's; it keeps its place in the window.
-        const int offset=vsel[0]-vtop[0];
-        build_vrows();
-        int found=vsel_id[0][0]?find_vrow(vsel_id[0],vsel_member):-1;
-        if(found<0&&vsel_id[0][0]&&vsel_member[0]){found=find_vrow(vsel_id[0],"");vsel_member[0]=0;} // they left: their channel
-        if(found>=0){vsel[0]=found;vtop[0]=found-offset>0?found-offset:0;}
-        else if(vsel_id[0][0]){vsel[0]=vtop[0]=0;vsel_id[0][0]=vsel_member[0]=0;} // it went: back to the top
-        if(vsel[0]>=nvrows)vsel[0]=nvrows>0?nvrows-1:0;
-    }
-    for(int m=1;m<kVoiceModes;m++){
+    for(int m=0;m<kVoiceModes;m++){
         int found=-1;
         for(int i=0;vsel_id[m][0]&&i<vcount(m);i++)if(!std::strcmp(vid(m,i),vsel_id[m])){found=i;break;}
         if(found>=0)vsel[m]=found;
         else if(vsel_id[m][0]){vsel[m]=0;vtop[m]=0;vsel_id[m][0]=0;} // it went: back to the top
         if(vsel[m]>=vcount(m))vsel[m]=vcount(m)>0?vcount(m)-1:0;
     }
-    { // Activity: the same friend; one who left voice gives the cursor to the row now in their place.
-        int found=-1;
-        for(int i=0;asel_id[0]&&i<vlists.nf;i++)if(!std::strcmp(vlists.f[i].user,asel_id)){found=i;break;}
-        if(found>=0)asel=found;
-        if(asel>=vlists.nf)asel=vlists.nf>0?vlists.nf-1:0;
-        if(found<0)std::snprintf(asel_id,sizeof asel_id,"%s",asel<vlists.nf?vlists.f[asel].user:"");
-        if(prof[0]&&!roster_of(prof)&&!voice_of(prof))prof[0]=0; // no longer a friend: the card closes
-    }
-    { // Friends: the list re-sorts as people come online; the cursor stays on the same friend, at the
-      // same place in the window (the rows around it move, not the cursor).
-        const int offset=fsel-ftop;
-        int found=-1;
-        for(int i=0;fsel_id[0]&&i<vlists.np;i++)if(!std::strcmp(vlists.p[i].user,fsel_id)){found=i;break;}
-        if(found>=0){fsel=found;ftop=found-offset>0?found-offset:0;}
-        if(fsel>=vlists.np)fsel=vlists.np>0?vlists.np-1:0;
-        if(found<0)std::snprintf(fsel_id,sizeof fsel_id,"%s",fsel<vlists.np?vlists.p[fsel].user:"");
-    }
     if(gpend[0]&&!std::strcmp(vlists.guild,gpend))gpend[0]=0; // the server asked for shows
     // The join's outcome: in that channel, or failed (the header says why; the core went back).
     if(vpend[0]&&((vlists.current[0]&&!std::strcmp(vlists.current,vpend))||!std::strncmp(vlists.status,"error:",6)))vpend[0]=0;
     overlay::hook_diag::stage(overlay::hook_diag::lists_feed,5); // widget updates
-    if(open&&page>=3)render(b);
+    if(open&&page==3)render(b);
     overlay::hook_diag::stage(overlay::hook_diag::lists_feed,6); // widget updates returned
 }
 
@@ -2586,7 +2213,6 @@ void on_tick(std::uint64_t frame,Builder& b){
     if(kb&&open&&kb_bar){ // the caret blinks (0.5 s on, 0.5 s off) while no key is pressed
         if(++kb_blink>=30&&kb_blink%30==0)show(b,kb_bar,(kb_blink/30)%2==0);}
     if(status_until&&b.now_ms()>=status_until)render_status(b); // the 5 s note ends
-    if(fnote_until&&frame_now>=fnote_until){fnote_until=0;if(open&&page==kFriendsPage)render(b);} // ovl35: "Calling ..." ends
     if(watch_until&&b.now_ms()>=watch_until){watch_until=0;watch_user[0]=0;if(open)render(b);} // the note ends
     { // experimental still frames: only with the pref on and a person with media focused (else no file access)
         const bool want=open&&!settings&&page==0&&!kb&&overlay_video_on();

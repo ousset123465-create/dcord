@@ -58,9 +58,9 @@ Over FTP or a file manager, copy these folders to your PC or to a backup folder 
 
 | Check | Expected |
 |---|---|
-| `/data/homebrew/PPSA99072/version.txt` | The release's version string; for ovl35 `0.6.0-alpha.2-dev+gb09c978-ovl35` |
+| `/data/homebrew/PPSA99072/version.txt` | The release's version string; for ovl26 `0.6.0-alpha.2-dev+g3d76169-ovl26` |
 | `/data/homebrew/PPSA99072/assets/BUILD-ID` | Two lines: `BUILD_ID=<build id>` and `CUSTOM=1` |
-| Number of files under `/data/homebrew/PPSA99072` | Same as the zip (ovl35: **257** files; `control.key` is added on first start) |
+| Number of files under `/data/homebrew/PPSA99072` | Same as the zip (ovl26: **257** files; `control.key` is added on first start) |
 | `assets/dcord.elf` and `assets/ps5-discord.elf` | Identical (same size and hash) |
 | Settings → About in the app | Shows the version and `Custom build <id> - upstream updates disabled` |
 

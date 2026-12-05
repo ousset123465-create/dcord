@@ -18,10 +18,10 @@ Discord mobile app. A third-party client can break Discord's Terms of Service an
 - ONLY TESTED ON FIRMWARE 13.60, one console, model CFI-1215A. Every other firmware is untested. Never update firmware to use it.
 - Required payloads: kstuff, elfldr (port 9021), ShadowMountPlus. ps5debug is not required. A PC is only needed to copy the files.
 - Title ID PPSA99072, installed to /data/homebrew/PPSA99072.
-- Current build: ovl35 (0.6.0-alpha.2-dev+gb09c978-ovl35), a prerelease. It was installed and read back on the test console, but had not been launched when it was released. New in ovl35 (overlay): stable in-call order, voice channels as an expandable tree with empty ones joinable, a Friend Activity tab, a Friends tab with chat and call, and a fix for names cut in the middle of a UTF-8 character. These are visually unverified. Dcord must be closed and reopened to pick up a new build.
+- Current build: ovl26 (0.6.0-alpha.2-dev+g3d76169-ovl26), a prerelease. It was installed and read back on the test console, but had not been launched when it was released.
 - Seen in console logs of earlier builds (ovl21 to ovl24) on 13.60: the Discord connection, hearing encrypted voice calls, sending from a USB headset's microphone, receiving and decoding cameras (256x144), decoding a watched Go Live (1280x704), one chat video, the Go Live encoder for about 18 minutes at 720p30, the overlay loading, taking the controller and switching voice channel (two switches).
 - Every added feature with a status marker is in the README, section What this fork adds.
-- Unverified on hardware: everything new in ovl35, the ovl26 fixes for crackling and frozen streams, DAVE recovery in real calls, overlay server switching, per-person volume, presence, microphone test, 1080p, 60 fps, Bluetooth headsets, the controller staying connected in Go Live.
+- Unverified on hardware: the ovl26 fixes for crackling and frozen streams, DAVE recovery in real calls, overlay server switching, per-person volume, presence, microphone test, 1080p, 60 fps, Bluetooth headsets, the controller staying connected in Go Live.
 - Known problem: a Go Live session can fail after a few seconds (sceAvcap2ReadVideo, seen once). Restart the console and reload the payloads.
 - Settings, Voice, Video feeds must be Full to watch streams in good quality (the default is Thumbnails only).
 

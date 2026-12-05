@@ -118,13 +118,12 @@ Decision points:
 
 ## Step 9 — Features and expectations (say these honestly)
 
-- The current build, ovl35, was installed and read back on the test console but **not launched** before the
-  release. Say so. Its overlay changes (call order, voice channel tree, Friend Activity, Friends tab, UTF-8 names) are
-  **visually unverified**. After copying a new build, Dcord must be closed and opened again to use it.
+- The current build, ovl26, was installed and read back on the test console but **not launched** before the
+  release. Say so.
 - Seen in console logs of earlier builds (ovl21 to ovl24) on 13.60: the Discord connection, hearing encrypted voice calls,
   sending from a USB headset's microphone, decoding cameras (256x144) and a watched Go Live (1280x704), the Go Live
   encoder for about 18 minutes at 720p30, the overlay loading, taking the controller and switching voice channel.
-- **Unverified on hardware:** everything new in ovl35, the ovl26 fixes (crackling, frozen streams), DAVE recovery in real calls, overlay
+- **Unverified on hardware:** the ovl26 fixes (crackling, frozen streams), DAVE recovery in real calls, overlay
   server switching, per-person volume (in the app's call screen), presence, microphone test, 1080p, 60 fps,
   Bluetooth headsets, `keep_pad` keeping the controller connected.
 - **Known problem:** Go Live can end after about 10 s (`sceAvcap2ReadVideo`, seen once). Restart the console, reload the
