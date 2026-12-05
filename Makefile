@@ -222,7 +222,7 @@ $(HOST_BUILD)/%.o: %.c
 	@mkdir -p $(@D)
 	@$(HOST_CC) $(if $(filter .deps/%,$<),-w) $(HOST_CFLAGS) $(if $(filter src/% tests/%,$<),-Werror) -MMD -MP -c $< -o $@
 
-test: $(HOST_BUILD)/png-decode-test $(HOST_BUILD)/sdp-server-test $(HOST_BUILD)/data-logs-test $(HOST_BUILD)/aacp-control-test $(HOST_BUILD)/selftest $(HOST_BUILD)/browser-storage-test $(HOST_BUILD)/client-read-state-test $(HOST_BUILD)/client-core-connection-test $(HOST_BUILD)/client-num-test $(HOST_BUILD)/hub-model-test $(HOST_BUILD)/hub-nav-test $(HOST_BUILD)/gif-frames-test $(HOST_BUILD)/audio-settings-test $(HOST_BUILD)/mic-test $(HOST_BUILD)/usb-scan-test $(HOST_BUILD)/call-audio-test $(HOST_BUILD)/call-people-test $(HOST_BUILD)/video-frame-test $(HOST_BUILD)/video-au-test $(HOST_BUILD)/video-viewer-test \
+test: $(HOST_BUILD)/png-decode-test $(HOST_BUILD)/sdp-server-test $(HOST_BUILD)/data-logs-test $(HOST_BUILD)/aacp-control-test $(HOST_BUILD)/selftest $(HOST_BUILD)/browser-storage-test $(HOST_BUILD)/client-read-state-test $(HOST_BUILD)/client-core-connection-test $(HOST_BUILD)/client-num-test $(HOST_BUILD)/chat-embeds-test $(HOST_BUILD)/hub-model-test $(HOST_BUILD)/hub-nav-test $(HOST_BUILD)/gif-frames-test $(HOST_BUILD)/audio-settings-test $(HOST_BUILD)/mic-test $(HOST_BUILD)/usb-scan-test $(HOST_BUILD)/call-audio-test $(HOST_BUILD)/call-people-test $(HOST_BUILD)/video-frame-test $(HOST_BUILD)/video-au-test $(HOST_BUILD)/video-viewer-test \
 		$(HOST_BUILD)/voice-recovery-test $(HOST_BUILD)/voice-dave-readd-test $(HOST_BUILD)/voice-stress-test $(HOST_BUILD)/audio-pacing-test $(HOST_BUILD)/stream-resume-test $(HOST_BUILD)/voice-wants-test $(HOST_BUILD)/video-live-test $(HOST_BUILD)/call-layout-test $(HOST_BUILD)/video-watch-test $(HOST_BUILD)/video-policy-test $(HOST_BUILD)/video-focus-test $(HOST_BUILD)/video-badge-test $(HOST_BUILD)/ui-batch-test \
 		$(HOST_BUILD)/video-orient-test $(HOST_BUILD)/stream-watch-test $(HOST_BUILD)/chat-video-dates-test $(HOST_BUILD)/hub-perf-test \
 		$(HOST_BUILD)/pcm-clients-test $(HOST_BUILD)/pcm-engine-test $(HOST_BUILD)/controller-prefs-test $(HOST_BUILD)/audio-route-test \
@@ -269,6 +269,7 @@ test: $(HOST_BUILD)/png-decode-test $(HOST_BUILD)/sdp-server-test $(HOST_BUILD)/
 	./$(HOST_BUILD)/client-read-state-test
 	./$(HOST_BUILD)/client-core-connection-test
 	./$(HOST_BUILD)/client-num-test
+	./$(HOST_BUILD)/chat-embeds-test
 	./$(HOST_BUILD)/hub-model-test
 	./$(HOST_BUILD)/hub-nav-test
 	./$(HOST_BUILD)/gif-frames-test
@@ -472,7 +473,15 @@ $(HOST_BUILD)/client-core-connection-test: tests/client_core_connection.cpp app/
 	@mkdir -p $(@D)
 	$(CXX) $(HOST_CXXFLAGS) -std=c++17 -Wall -Wextra -Werror -Iapp/src -o $@ $< $(HOST_LDFLAGS)
 
-$(HOST_BUILD)/client-num-test: tests/client_num.cpp app/src/discord/client.cpp app/src/discord/client.hpp app/src/discord/model.hpp app/src/discord/read_state.hpp
+$(HOST_BUILD)/client-num-test: tests/client_num.cpp app/src/discord/client.cpp app/src/discord/client.hpp app/src/discord/model.hpp app/src/discord/read_state.hpp \
+		app/src/discord/embeds.hpp app/src/discord/inline_image.hpp
+	@mkdir -p $(@D)
+	$(CXX) $(HOST_LDFLAGS) $(HOST_CXXFLAGS) -std=c++20 -Wall -Wextra -Werror -g $(HOST_LEGACY_ASAN) -pthread -ffunction-sections -fdata-sections \
+		-Iapp/src -isystem .deps/src -Wl,--gc-sections -o $@ $<
+
+# Embeds as inline picture cards, and their bridge into the message model (tests/chat_embeds.cpp).
+$(HOST_BUILD)/chat-embeds-test: tests/chat_embeds.cpp app/src/discord/client.cpp app/src/discord/client.hpp app/src/discord/model.hpp \
+		app/src/discord/embeds.hpp app/src/discord/inline_image.hpp
 	@mkdir -p $(@D)
 	$(CXX) $(HOST_LDFLAGS) $(HOST_CXXFLAGS) -std=c++20 -Wall -Wextra -Werror -g $(HOST_LEGACY_ASAN) -pthread -ffunction-sections -fdata-sections \
 		-Iapp/src -isystem .deps/src -Wl,--gc-sections -o $@ $<

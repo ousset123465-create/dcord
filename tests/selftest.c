@@ -1585,9 +1585,12 @@ static void test_chat_embeds(void)
     assert(strstr(cJSON_GetStringValue(cJSON_GetObjectItem(cJSON_GetObjectItem(first, "thumbnail"), "proxy_url")),
                   "images-ext-1"));
     cJSON_Delete(root);
-    // No embeds: an empty array, as before.
-    em = last_embeds("{\"id\":\"61\",\"channel_id\":\"11\",\"content\":\"plain\"}", &root);
+    // An empty list stays an empty list; none at all (a partial update) adds no key.
+    em = last_embeds("{\"id\":\"61\",\"channel_id\":\"11\",\"content\":\"plain\",\"embeds\":[]}", &root);
     assert(cJSON_IsArray(em) && cJSON_GetArraySize(em) == 0);
+    cJSON_Delete(root);
+    em = last_embeds("{\"id\":\"61\",\"channel_id\":\"11\",\"content\":\"plain\"}", &root);
+    assert(!em);
     cJSON_Delete(root);
     // Ten embeds: the first CHAT_EMBEDS_MAX (6) only.
     char many[2048] = "{\"id\":\"62\",\"channel_id\":\"11\",\"content\":\"\",\"embeds\":[";

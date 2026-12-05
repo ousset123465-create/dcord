@@ -101,6 +101,25 @@ inline std::string url_for(const Attachment &a, const Size &drawn)
     return out;
 }
 
+// A picture's two media-proxy copies from its proxy URL and pixel size (0 when unknown): a
+// small PNG preview, and a screen-sized JPEG (at most 1760x860, its own aspect) for the
+// full-screen view, whose width/height also give the inline size its aspect. The proxy answers
+// in WebP unless told otherwise, which stb_image cannot read. Posted attachments and embed
+// pictures (discord/embeds.hpp) both go through here: one image path.
+inline void set_proxy_urls(Attachment &a, const std::string &proxy_url, double w, double h)
+{
+    const std::string join = (proxy_url.find('?') == std::string::npos ? "?" : "&") + std::string("format=");
+    if (w > 0 && h > 0 && w < 1e7 && h < 1e7)
+    {
+        const double scale = std::min({1.0, 1760.0 / w, 860.0 / h});
+        a.full_url = proxy_url + join + "jpeg&width=" + std::to_string(static_cast<int>(w * scale)) +
+                     "&height=" + std::to_string(static_cast<int>(h * scale));
+    }
+    else
+        a.full_url = proxy_url + join + "jpeg&width=1760";
+    a.url = proxy_url + join + "png&width=440&height=248";
+}
+
 // The pictures of a message, in order (the full-screen viewer pages through these).
 inline int image_count(const Message &m)
 {

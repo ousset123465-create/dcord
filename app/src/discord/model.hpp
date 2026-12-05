@@ -224,6 +224,12 @@ struct Attachment
     bool voice = false;
     double duration_s = 0.0;
     std::vector<std::uint8_t> waveform;
+    // A picture from one of the message's embeds (a link preview, GIF, Instagram post...;
+    // discord/embeds.hpp), drawn inline as a card: the site's name and the title over it.
+    bool embed = false;
+    std::string embed_site;  // "Instagram"
+    std::string embed_title; // the post's or page's title, else its author
+    std::string embed_link;  // the page it previews (dedupe: one card per post)
 };
 
 

@@ -46,6 +46,7 @@ static void json_assert_failed(const char *what, int line)
 }
 #define JSON_ASSERT(x) ((x) ? (void)0 : json_assert_failed(#x, __LINE__))
 #include "nlohmann/json.hpp"
+#include "discord/embeds.hpp"
 #include "discord/read_state.hpp"
 
 namespace discord
@@ -629,7 +630,15 @@ Message message_from(const json &m, const std::string &me_id)
             if (st.is_object() && !text(st, "id").empty())
                 out.stickers.push_back({text(st, "id"), text(st, "name"),
                                         clamp_num(num(st, "format_type", 1.0), 1)});
-    if (out.content.empty() && m.contains("embeds") && m["embeds"].is_array() && !m["embeds"].empty())
+    // Embeds with a picture become inline cards (discord/embeds.hpp), added after the posted
+    // attachments below; a text-only embed on a message without text still says what it is.
+    embeds::Result cards = embeds::cards_for(m);
+    if (cards.hide_content && (type == 0 || type == 19))
+        out.content.clear(), out.emojis.clear();
+    if (const std::string why = embeds::skipped_text(cards); !why.empty())
+        hui::sys::log("[CLIENT] message %s: embeds not drawn: %s", out.id.c_str(), why.c_str());
+    if (out.content.empty() && cards.cards.empty() && m.contains("embeds") && m["embeds"].is_array() &&
+        !m["embeds"].empty() && !cards.hide_content)
     {
         const std::string title = text(m["embeds"][0], "title");
         out.content = title.empty() ? std::string("[Embed]") : "[Embed: " + title + "]";
@@ -642,7 +651,7 @@ Message message_from(const json &m, const std::string &me_id)
         const std::string text_of = readable(text(original, "content"), original);
         out.content = "\xE2\x86\xAA Forwarded" + (text_of.empty() ? std::string() : ": " + text_of);
     }
-    if (out.content.empty() && out.attachments.empty() && out.stickers.empty() &&
+    if (out.content.empty() && out.attachments.empty() && out.stickers.empty() && cards.cards.empty() &&
         !(m.contains("attachments") && !m["attachments"].empty()))
         out.content = type != 0 ? "[Discord notice]" : "[A message this app cannot show yet]";
     if (m.contains("author") && m["author"].is_object())
@@ -672,24 +681,8 @@ Message message_from(const json &m, const std::string &me_id)
             if (att.url.empty())
                 att.url = text(a, "url");
             att.image = text(a, "content_type").rfind("image/", 0) == 0;
-            if (att.image)
-            {
-                // A small preview from the media proxy, and a screen-sized copy at the
-                // picture's own aspect (at most 1760x860) for the full-screen view. The proxy
-                // answers in WebP unless told otherwise, which stb_image cannot read: a PNG
-                // preview (sharp text in screenshots), a JPEG full-size copy (a tenth the bytes).
-                const std::string join = (att.url.find('?') == std::string::npos ? "?" : "&") + std::string("format=");
-                const double w = num(a, "width", 0.0), h = num(a, "height", 0.0);
-                if (std::isfinite(w) && std::isfinite(h) && w > 0 && h > 0)
-                {
-                    const double scale = std::min({1.0, 1760.0 / w, 860.0 / h});
-                    att.full_url = att.url + join + "jpeg&width=" + std::to_string(clamp_num(w * scale, 0)) +
-                                   "&height=" + std::to_string(clamp_num(h * scale, 0));
-                }
-                else
-                    att.full_url = att.url + join + "jpeg&width=1760";
-                att.url += join + "png&width=440&height=248";
-            }
+            if (att.image) // a PNG preview (sharp text in screenshots), a JPEG full-size copy (a tenth the bytes)
+                inline_image::set_proxy_urls(att, att.url, num(a, "width", 0.0), num(a, "height", 0.0));
             const double size = num(a, "size", 0.0);
             char sz[32];
             std::snprintf(sz, sizeof sz, size >= 1048576 ? "%.1f MB" : "%.0f KB",
@@ -708,6 +701,11 @@ Message message_from(const json &m, const std::string &me_id)
             }
             out.attachments.push_back(att);
         }
+    for (Attachment &card : cards.cards)
+    {
+        card.art = art_for(card.name, kSceneArt); // its stand-in while the picture loads
+        out.attachments.push_back(std::move(card));
+    }
     if (m.contains("reactions") && m["reactions"].is_array())
         for (const json &r : m["reactions"])
         {
@@ -723,6 +721,41 @@ Message message_from(const json &m, const std::string &me_id)
                 out.reactions.push_back(reaction);
         }
     return out;
+}
+
+// A MESSAGE_UPDATE on a message in the list: an edit, or Discord adding the link previews it
+// fetched a moment after the message was sent (no edited_timestamp then: not "(edited)").
+// Text only when the event has text (a null would blank the message); the embed cards are
+// replaced when the event carries embeds.
+void apply_message_update(Message &m, const json &ev)
+{
+    if (ev.contains("content") && ev["content"].is_string())
+    {
+        m.emojis.clear();
+        m.content = readable(text(ev, "content"), ev, &m.emojis);
+    }
+    if (ev.contains("edited_timestamp") && ev["edited_timestamp"].is_string())
+        m.edited = true;
+    if (!ev.contains("embeds") || !ev["embeds"].is_array())
+        return;
+    embeds::drop_cards(m.attachments);
+    embeds::Result cards = embeds::cards_for(ev);
+    const int type = clamp_num(num(ev, "type", 0.0), 0);
+    if (cards.hide_content && (type == 0 || type == 19))
+        m.content.clear(), m.emojis.clear();
+    if (const std::string why = embeds::skipped_text(cards); !why.empty())
+        hui::sys::log("[CLIENT] message %s: embeds not drawn: %s", m.id.c_str(), why.c_str());
+    for (Attachment &card : cards.cards)
+    {
+        card.art = art_for(card.name, kSceneArt);
+        m.attachments.push_back(std::move(card));
+    }
+    if (m.content.empty() && m.attachments.empty() && m.stickers.empty() && !ev["embeds"].empty() &&
+        !cards.hide_content)
+    {
+        const std::string title = text(ev["embeds"][0], "title");
+        m.content = title.empty() ? std::string("[Embed]") : "[Embed: " + title + "]";
+    }
 }
 
 VoiceState voice_state_of(const std::string &state)
@@ -2790,12 +2823,8 @@ bool Client::poll_events()
         else if (type == "MESSAGE_UPDATE")
         {
             for (Message &m : ms)
-                if (m.id == text(ev, "id") && ev.contains("content"))
-                {
-                    m.emojis.clear();
-                    m.content = readable(text(ev, "content"), ev, &m.emojis);
-                    m.edited = true;
-                }
+                if (m.id == text(ev, "id"))
+                    apply_message_update(m, ev);
         }
         else if (type == "MESSAGE_DELETE")
         {

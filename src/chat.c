@@ -702,6 +702,9 @@ static const char *const chat_embed_keep[] = {"type", "url", "title", "provider"
 
 static void copy_embeds(cJSON *e, cJSON *d)
 {
+    // None in d (a partial MESSAGE_UPDATE): no key, so the app keeps the cards it has.
+    if (!cJSON_IsArray(cJSON_GetObjectItem(d, "embeds")))
+        return;
     cJSON *embeds = cJSON_AddArrayToObject(e, "embeds"), *em;
     const char *id = str(d, "id") ? str(d, "id") : "?";
     int n = 0, total = cJSON_GetArraySize(cJSON_GetObjectItem(d, "embeds"));
