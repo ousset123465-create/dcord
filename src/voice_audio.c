@@ -67,6 +67,7 @@ int sceUserServiceGetForegroundUser(int32_t *user);
 #define EXT_LOW (VAU_RATE * 30 / 1000)  // its queue (ext_out), nominally 40 to 60 ms: below this it is stretched,
 #define EXT_HIGH (VAU_RATE * 80 / 1000) // above this it is squeezed, one sample in 960 (ext_push)
 #define RX_AUDIO_BUDGET 64 // audio datagrams rx() opens per tick: 64 speakers at 50 pps (video is outside it)
+#define OUT_STALE_MS 60 // a tick this far behind its time (the engine was held): its mix is dropped, not queued
 
 // ---- pure pieces ---------------------------------------------------------------
 
@@ -376,6 +377,12 @@ static int64_t mic_last_ms; // when mic data last arrived from the app
 static unsigned st_rx, st_nopeer, st_nokey, st_open_fail, st_decoded, st_mixed, st_out_bytes, st_mic_bytes,
     st_sent, st_seal_fail;
 static unsigned st_budget_hits, st_late_ticks; // rx() left audio for the next tick; the engine ran late
+// How far behind its time this tick runs (engine_main). Ticks missed while the engine was held run back to back;
+// their mixes would reach the output at once and stay in the app's ring (it plays at its own clock and only empties
+// when nobody talks, which in a big call is never): every hold added its length to everyone's delay. Such a tick
+// still takes each speaker's frame (their queues catch up) but sends nothing; the output had its gap already.
+static int64_t engine_behind_ms;
+static unsigned st_stale_mixes;
 // Why a voice could have a hole: packets missing in the sequence and late ones, frames made up by Opus, a
 // speaker's queue that was full, and the headset's queue (ext_mu): times it ran dry, its range at a push, stretches.
 static unsigned st_lost, st_late_pkts, st_concealed, st_fifo_full;
@@ -1324,8 +1331,9 @@ static void stats(int64_t now)
                 "%.1f to %.1f ms, adjusted %u times", st_lost, st_late_pkts, st_concealed, st_fifo_full, dry,
                 lo == UINT_MAX ? 0 : lo / 48.0, hi / 48.0, adjusted);
         if (st_budget_hits || st_late_ticks)
-            LOG("voice audio: 5 s mixer budget hit %u times (%d audio packets per %d ms tick), %u late ticks",
-                st_budget_hits, RX_AUDIO_BUDGET, TICK_MS, st_late_ticks);
+            LOG("voice audio: 5 s mixer budget hit %u times (%d audio packets per %d ms tick), %u late ticks, "
+                "%u late mixes dropped",
+                st_budget_hits, RX_AUDIO_BUDGET, TICK_MS, st_late_ticks, st_stale_mixes);
     }
     if (attached && !st_join_logged && st_at) { // once per connection, at the first 5 s mark after joining
         int users = 0, mapped = 0;
@@ -1340,7 +1348,7 @@ static void stats(int64_t now)
         st_join_logged = 1;
     }
     st_rx = st_nopeer = st_nokey = st_open_fail = st_decoded = st_mixed = st_out_bytes = st_mic_bytes = st_sent = 0;
-    st_seal_fail = st_budget_hits = st_late_ticks = 0;
+    st_seal_fail = st_budget_hits = st_late_ticks = st_stale_mixes = 0;
     st_lost = st_late_pkts = st_concealed = st_fifo_full = 0;
     if (attached && st_mic.frames)
         LOG("voice mic: 5 s raw RMS mean %.1f max %.1f peak %u, clipped %u, gate %u/%u, threshold %.1f gain %d agc %+.1f dB source %s",
@@ -3274,7 +3282,9 @@ static void play(void)
     vau_mix_out(acc, out); // silence also releases the limiter
     static int tail;
     tail = any ? EXT_TAIL_TICKS : tail > 0 ? tail - 1 : 0;
-    if (output_owner & (VAU_EXT_BT | VAU_EXT_REMOTE_PLAY | VAU_EXT_USB)) {
+    if (engine_behind_ms > OUT_STALE_MS)
+        st_stale_mixes += any; // late: dropped (see engine_behind_ms)
+    else if (output_owner & (VAU_EXT_BT | VAU_EXT_REMOTE_PLAY | VAU_EXT_USB)) {
         ext_push(out, any, tail);
         if (any) {
             st_out_bytes += sizeof out;
@@ -3473,10 +3483,12 @@ static void *engine_main(void *arg)
         else if (left < -100) // far behind (suspended): start again from now
             next = now_ms();
         const int late = left < -TICK_MS; // a whole tick behind: counted under mu below
+        const int64_t behind = left < 0 ? -left : 0;
         system_mute_poll(); // IPC stays outside the audio mutex.
         const unsigned call = voice_call_id(); // Read voice intent outside mu (voice teardown takes mu).
         pthread_mutex_lock(&mu);
         st_late_ticks += (unsigned)late;
+        engine_behind_ms = behind;
         tick();
         relay_notice_tick(call, now_ms());
         pthread_mutex_unlock(&mu);

@@ -191,6 +191,7 @@ static result run(int n, const scene *sc)
             // engine_main: next += TICK_MS; left = next - now; > 0 sleeps; < -100 starts from now
             pthread_mutex_lock(&mu);
             const size_t out_before = out_len;
+            engine_behind_ms = (sim_us - next) / 1000; // as engine_main sets it
             const double w0 = wall_us();
             tick();
             tick_us_sum += wall_us() - w0;
