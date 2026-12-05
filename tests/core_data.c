@@ -393,6 +393,45 @@ static void test_chat(void)
     assert(chat_call_people("51", call, sizeof call, people, 4) == 1 && !strcmp(people[0].id, "20"));
     dispatch("VOICE_STATE_UPDATE", "{\"user_id\":\"20\",\"guild_id\":\"900\",\"channel_id\":null}");
     dispatch("VOICE_STATE_UPDATE", "{\"user_id\":\"21\",\"guild_id\":\"900\",\"channel_id\":null}");
+    // ovl38, console report "the call list shows 8 while the call has 15": the core publishes everyone. 20
+    // people in channel 52 (ana and 19 who join after her) -> chat_call_people -> K records as overlay.c's
+    // lists_tick builds them -> lists.bin -> the panel's decoder: 20 K records, in the order they joined.
+    {
+        static chat_person crowd[OVL_MAX_CALL];
+        static ovl_lists out, in;
+        for (int i = 1; i < 20; i++) {
+            char ev[160];
+            snprintf(ev, sizeof ev, "{\"user_id\":\"%d\",\"guild_id\":\"900\",\"channel_id\":\"52\"}", 3000 + i);
+            dispatch("VOICE_STATE_UPDATE", ev);
+        }
+        const int n = chat_call_people("52", call, sizeof call, crowd, OVL_MAX_CALL);
+        memset(&out, 0, sizeof out);
+        snprintf(out.status, sizeof out.status, "ok");
+        for (int i = 0; i < n; i++) { // overlay.c lists_tick, the K part
+            ovl_caller *k = &out.k[out.nk++];
+            snprintf(k->user, sizeof k->user, "%.23s", crowd[i].id);
+            snprintf(k->name, sizeof k->name, "%.47s", crowd[i].name);
+            snprintf(k->flags, sizeof k->flags, "%c", crowd[i].deaf ? 'd' : crowd[i].muted ? 'm' : '-');
+            k->volume = crowd[i].volume;
+            k->muted = crowd[i].local_mute;
+        }
+        static char feed[OVL_LISTS_MAX];
+        const int len = ovl_lists_encode(feed, sizeof feed, &out);
+        assert(len > 0 && ovl_lists_decode(feed, &in));
+        printf("ovl38 call of 20: chat_call_people=%d, K records encoded=%d, decoded=%d (%d bytes)\n", n, out.nk, in.nk, len);
+        assert(n == 20 && in.nk == 20 && !strcmp(in.k[0].user, "10"));
+        for (int i = 1; i < 20; i++) {
+            char id[16];
+            snprintf(id, sizeof id, "%d", 3000 + i);
+            assert(!strcmp(in.k[i].user, id) && in.k[i].volume == 100 && !in.k[i].muted);
+        }
+        for (int i = 1; i < 20; i++) {
+            char ev[160];
+            snprintf(ev, sizeof ev, "{\"user_id\":\"%d\",\"guild_id\":\"900\",\"channel_id\":null}", 3000 + i);
+            dispatch("VOICE_STATE_UPDATE", ev);
+        }
+        assert(chat_call_people("52", call, sizeof call, crowd, OVL_MAX_CALL) == 1);
+    }
     // ovl35, the Voice tab: every voice channel of the server, the empty one too, in Discord's order,
     // and one U record a person (with their mute state) for the panel's expanded rows.
     {

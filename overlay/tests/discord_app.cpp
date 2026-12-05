@@ -1476,6 +1476,42 @@ int main(){
         assert(ncrowd==0&&focus<kTiles&&!w(row_bg[0])->visible&&!w(row_focus)->visible);
         on_gesture(oui::Gesture::ForcedClose,b);
     }
+    // ---- ovl38: a call of 20 seen as the console sees it (report: "the call list shows 8, the call has 15") --
+    // The line (text.bin) always carries the first eight people; lists.bin's K records carry everyone. The
+    // worker hands lists.bin over after the line, so the panel first has eight, then all of them.
+    {
+        reset();used=0;fake_held=0;sends.clear();assert(build(b));
+        std::uint64_t fr=2000;on_tick(fr,b);
+        std::string line="3|c|o|1||0|Twenty|2:00|720p|0.5.5.1.0.3.1.1.1.0.0.1.1|1~~|";
+        std::string feed="L\t1\t0\t900\t500\tok\t3\n";
+        for(int i=0;i<20;i++){char one[96];
+            std::snprintf(one,sizeof one,"K\t%d\t-\t100\t0\t\tCaller %02d\n",200+i,i);feed+=one;
+            if(i<8){std::snprintf(one,sizeof one,"%s%d~~Caller %02d~-",i?",":"",200+i,i);line+=one;}}
+        on_text(line.c_str(),b);on_gesture(oui::Gesture::Chord,b);
+        std::fprintf(stderr,"ovl38 call of 20, line only: %d people listed, header \"%s\"\n",ncrowd,w(head_sub)->visible?w(head_sub)->text:"");
+        // ovl38: eight from a full line is not a complete list: "8+", one overlay.log note, one "lists" request.
+        assert(ncrowd==8&&crowd_line_only&&shows("1\xe2\x80\x93""4 of 8+ people \xc2\xb7 \xe2\x86\x91\xe2\x86\x93 to see all"));
+        assert(sends_of("lists")==1&&std::strstr(logged,"CALL list from the line only: 8 people shown, no K records yet (lists_ok=0 nk=-1)"));
+        on_text(line.c_str(),b);line+=",";on_text(line.c_str(),b);line.pop_back();assert(sends_of("lists")==1); // once a call
+        on_lists(feed.c_str(),b);
+        std::fprintf(stderr,"ovl38 call of 20, after lists.bin: %d people listed, header \"%s\"\n",ncrowd,w(head_sub)->text);
+        assert(ncrowd==20&&shows("1\xe2\x80\x93""4 of 20 people \xc2\xb7 \xe2\x86\x91\xe2\x86\x93 to see all"));
+        // Every one is reachable by the cursor, one Down at a time, with their row on screen under it.
+        for(int k=0;k<12&&focus!=kTiles;k++)on_pad(kUp,0,0,b);
+        int reached=0;
+        for(int i=0;i<20;i++){
+            char name[16];std::snprintf(name,sizeof name,"Caller %02d",i);
+            assert(focus==kTiles+i&&focused_row()==i&&ptop<=i&&i<ptop+kRows);
+            assert(!std::strcmp(w(row_name[i-ptop])->text,name)&&w(row_name[i-ptop])->visible&&w(row_focus)->r.y==kRowY+kRowStep*(i-ptop)-6);
+            ++reached;
+            on_text(line.c_str(),b); // the line keeps coming (eight people): the list and the cursor stay
+            assert(ncrowd==20&&focus==kTiles+i);
+            on_pad(kDown,0,0,b);}
+        assert(focus==0); // past the last person: the tiles
+        on_pad(kUp,0,0,b);assert(focus==kTiles+19&&!std::strcmp(focused_person_user(),"219")); // and back up to the 20th
+        std::fprintf(stderr,"ovl38 call of 20: %d of 20 reached by the cursor\n",reached);
+        on_gesture(oui::Gesture::ForcedClose,b);
+    }
     // ---- ovl38: muting B never un-mutes A (console report: mute A, mute B, A came back unmuted) --------
     // The panel kept one pending slot for the whole call: B's press dropped A's, and the next feed that
     // had not caught up yet (the 200 ms line, rebuilt from the last lists.bin) showed A unmuted again.

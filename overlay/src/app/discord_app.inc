@@ -373,9 +373,16 @@ Caller crowd[OVL_MAX_CALL]; int ncrowd=0;
 int ptop=0;       // the first person row shown
 int tile_last=0;  // the tile the focus left to go up into the people (Down past the last one comes back)
 int stick_y=0;    // the stick's last vertical direction: -1 up, 1 down, 0 at rest
+// ovl38 (console report "8 listed, 15 in the call"): the core, lists.bin and this panel list everyone once
+// K records arrive (tested with 20). Eight is the line's own limit (kLinePeople), so eight listed means
+// the panel has no K records: it then says "8+" (not "8"), notes it once a call in overlay.log, and asks
+// the core for lists.bin ("lists"), instead of looking like a complete list.
+constexpr int kLinePeople=8;
+bool crowd_line_only=false; // crowd is the line's people and the line is full: there may be more
+bool line_only_noted=false; // logged and asked once this call
 void build_crowd(){
-    ncrowd=0;
-    if(st.state!='c'&&st.state!='j')return;
+    ncrowd=0;crowd_line_only=false;
+    if(st.state!='c'&&st.state!='j'){line_only_noted=false;return;}
     if(lists_ok&&vlists.nk>0){
         for(int i=0;i<vlists.nk&&ncrowd<OVL_MAX_CALL;i++){
             const ovl_caller& k=vlists.k[i];Caller& c=crowd[ncrowd++];c=Caller{};
@@ -392,6 +399,16 @@ void build_crowd(){
         }
         return;}
     for(int i=0;i<st.count&&ncrowd<OVL_MAX_CALL;i++){Caller& c=crowd[ncrowd++];c=Caller{};c.p=st.people[i];}
+    crowd_line_only=st.count>=kLinePeople;
+}
+// on_text: a full line and no K records (lists.bin not read, empty, or from a core without them).
+void note_line_only(Builder& b){
+    if(!crowd_line_only||line_only_noted)return;
+    line_only_noted=true;
+    char line[160];
+    std::snprintf(line,sizeof line,"CALL list from the line only: %d people shown, no K records yet (lists_ok=%d nk=%d); asked for lists",
+                  ncrowd,lists_ok?1:0,lists_ok?vlists.nk:-1);
+    b.log(line);b.send("lists");
 }
 // ovl37: a person's actions (Cross on their row): Mute for me, Volume (0..200 %, this console's playback
 // of them, user_audio.h; Discord is not told), and Watch in app when they stream or have a camera on.
@@ -2097,7 +2114,7 @@ void render(Builder& b){
     const float tiles_top=kRowY+kRowStep*n+(n?10:0)+(more?30:0);
     const float pages_end=render_pages(b);
     if(more){ // head_sub is the pages' header line: free on the call page
-        char shown[64];std::snprintf(shown,sizeof shown,"%d\xe2\x80\x93%d of %d people \xc2\xb7 \xe2\x86\x91\xe2\x86\x93 to see all",ptop+1,ptop+n,ncrowd);
+        char shown[64];std::snprintf(shown,sizeof shown,"%d\xe2\x80\x93%d of %d%s people \xc2\xb7 \xe2\x86\x91\xe2\x86\x93 to see all",ptop+1,ptop+n,ncrowd,crowd_line_only?"+":""); // ovl38: "8+" from a full line
         b.set_text(head_sub,shown);b.set_rect(head_sub,{kRowX+8,more_y,kRowW-16,28});show(b,head_sub,true);}
     if(settings)place(b,0,settings_end());
     else if(page>0)place(b,0,pages_end);
@@ -2738,6 +2755,7 @@ void on_text(const char* line,Builder& b){
     {const char* u=focused_person_user();if(u)std::snprintf(focused_user,sizeof focused_user,"%s",u);}
     if(!parse(line,st))return;
     build_crowd();sync_user_audio(false); // ovl38: the line is not lists.bin: the records only apply
+    note_line_only(b);
     if(focused_user[0])refocus_person(focused_user,focused_at); // ovl35: the cursor stays on that person
     overlay::hook_diag::stage(overlay::hook_diag::text_feed,4); // parsed; reconcile UI state
     // Only the actual core echo acknowledges a save, before optimistic values merge.
