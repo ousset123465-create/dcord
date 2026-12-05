@@ -924,8 +924,11 @@ int main(){
      lists_feed(act);vpend[0]=0;
      assert(vlists.nf==3&&vlists.f[2].kind=='h'&&!vlists.f[2].channel[0]&&vlists.np==2);
      padx(0x800);assert(page==kActivityPage&&shows("Friend Activity")&&shows("3 friends in voice \xc2\xb7 Triangle: profile"));
-     assert(shows("Mira")&&shows("Direct call")&&shows("Night Shift \xc2\xb7 In a voice channel")&&shows("Private")&&shows("DM call"));
-     assert(ends(w(mrow[0].avatar)->path,"/av/900_ab.png")&&ends(w(mrow[1].avatar)->path,"avatar_none.png")&&shows("Night Shift \xc2\xb7 General"));
+     // ovl37: the server and the channel on two lines of their own (an older F record: split at " · ").
+     assert(shows("Mira")&&shows("Direct call")&&shows("Night Shift")&&shows("Private voice channel")&&shows("Private")&&shows("DM call"));
+     assert(ends(w(mrow[0].avatar)->path,"/av/900_ab.png")&&ends(w(mrow[1].avatar)->path,"avatar_none.png")&&shows("General"));
+     assert(!std::strcmp(w(mrow[0].text)->text,"Night Shift")&&!std::strcmp(w(mrow[0].loc)->text,"General")&&w(mrow[0].loc)->visible);
+     assert(w(mrow[0].loc)->r.y==kChatY+86&&w(mrow[0].text)->r.y==kChatY+50&&w(mrow[0].text)->size==21);
      assert(!std::strcmp(w(mrow[0].time)->text,"In call")&&ends(w(mrow[0].bg)->path,"msg_row_me.png")&&w(men_focus)->visible);
      assert(!std::strcmp(w(hint_text[3])->text,"Profile")&&w(hint_icon[3])->visible&&ends(w(hint_icon[3])->path,"glyph_triangle.png"));
      sent[0]=0;padx(kCross);assert(!sent[0]&&!w(hint_icon[0])->visible); // Mira is in our call
@@ -935,7 +938,7 @@ int main(){
      // Triangle: the profile card; Circle goes back to the list, on the same friend.
      padx(kUp);padx(kUp);padx(kTriangle);
      assert(!std::strcmp(prof,"900")&&shows("Mira")&&shows("Online \xc2\xb7 Circle: back")&&shows("brb")&&shows("Playing Hades"));
-     assert(shows("Night Shift \xc2\xb7 General")&&!w(men_focus)->visible&&!std::strcmp(w(hint_text[1])->text,"Back"));
+     assert(shows("Server")&&shows("Night Shift")&&shows("Channel")&&shows("General")&&!w(men_focus)->visible&&!std::strcmp(w(hint_text[1])->text,"Back"));
      assert(!std::strcmp(w(hint_text[0])->text,"Chat")&&!std::strcmp(w(hint_text[3])->text,"Call")&&ends(w(hint_icon[3])->path,"glyph_square.png"));
      sent[0]=0;padx(kTriangle);assert(!sent[0]); // Mira is in our call: nothing to join
      padx(kCircle);assert(open&&!prof[0]&&asel==0&&shows("Friend Activity"));
@@ -953,6 +956,34 @@ int main(){
      padx(kTriangle);assert(prof[0]);
      do{step(40);padx(0x400);}while(page!=3);
      assert(!prof[0]&&vmode==0&&!std::strcmp(w(hint_text[3])->text,"Servers"));
+     // ovl37, item 3 acceptance: Discord's longest names (100 characters) are readable whole.
+     {const std::string server="The Extremely Long Server Name Of The International Retro Gaming Community 2026 Edition xx";
+      const std::string chan="General Voice Channel For Late Night Raids And Chill Conversations About Everything Ok yes";
+      std::string fancy;for(int k=0;k<40;k++)fancy+="\xf0\x9d\x93\x9c"; // 40 script M, no space: 160 bytes
+      assert(server.size()>=85&&chan.size()>=85); // near Discord's 100-character limit
+      const std::string longf=act+"F\t903\t111\t224\t\tNova\t"+server.substr(0,60)+"\tg\t"+server+"\t"+chan+"\n"
+                             +"F\t904\t111\t226\t\tOla\tx\tg\t"+fancy+"\tLobby\n";
+      lists_feed(longf);assert(vlists.nf==5&&!std::strcmp(vlists.f[3].server,server.c_str())&&!std::strcmp(vlists.f[3].chan_name,chan.c_str()));
+      assert(!std::strcmp(vlists.f[4].server,fancy.c_str()));
+      padx(0x800);assert(page==kActivityPage);for(int k=0;k<6;k++)padx(kUp);
+      padx(kDown);padx(kDown);padx(kDown);assert(asel==3);
+      // The row: too long for one line each, so "Server · Channel" flows over both lines.
+      const int row=asel-atop;
+      const std::string flowed=std::string(w(mrow[row].text)->text)+" "+w(mrow[row].loc)->text;
+      assert(flowed.rfind(server.substr(0,40),0)==0&&w(mrow[row].text)->size>=14);
+      // The card: the whole server and the whole channel, each over two lines that fit.
+      padx(kTriangle);assert(!std::strcmp(prof,"903"));
+      auto joined=[&](int r){return std::string(w(mrow[r].text)->text)+(w(mrow[r].loc)->text[0]?" ":"")+w(mrow[r].loc)->text;};
+      assert(!std::strcmp(w(mrow[2].name)->text,"Server")&&joined(2)==server&&!std::strcmp(w(mrow[3].name)->text,"Channel")&&joined(3)==chan);
+      for(int r=2;r<4;r++){const float s=w(mrow[r].text)->size;assert(s>=14&&help_width(w(mrow[r].text)->text,s)<=kLineWide&&help_width(w(mrow[r].loc)->text,s)<=kLineWide);
+                           assert(w(mrow[r].text)->r.w==kLineWide&&!w(mrow[r].avatar)->visible&&w(mrow[r].text)->r.x+kLineWide<=kRowX+kRowW);}
+      assert(w(mrow[0].avatar)->visible&&w(mrow[0].text)->r.w==kLineW);
+      assert(!std::strcmp(w(mrow[3].time)->text,"Triangle joins"));
+      padx(kCircle);padx(kDown);padx(kTriangle);assert(!std::strcmp(prof,"904"));
+      // 40 four-byte letters, no space: broken between characters, never inside one, nothing lost.
+      const std::string both=std::string(w(mrow[2].text)->text)+w(mrow[2].loc)->text;
+      assert(both==fancy&&utf8_valid(w(mrow[2].text)->text)&&utf8_valid(w(mrow[2].loc)->text)&&w(mrow[2].loc)->text[0]);
+      padx(kCircle);lists_feed(theo_left);padx(0x400);assert(page==3&&!prof[0]);}
      // ovl35, Friends: every friend in the core's order, the offline ones dimmed and saying so; Cross
      // opens the chat (the Chat tab waits for that DM), Square calls, Triangle shows the profile.
      {std::string roster=theo_left+"P\t905\td\t\t0\t\tNia\t\tIn a meeting\nP\t906\tf\t\t0\t\tOto\t\t\nP\t907\tf\t\t0\t\tPia\t\t\n";

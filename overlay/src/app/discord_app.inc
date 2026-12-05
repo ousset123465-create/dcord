@@ -1183,12 +1183,79 @@ void render_tabs(Builder& b,bool on){
         b.set_rect(tab_badge,r);b.set_rect(tab_count,r);b.set_text(tab_count,n);}
 }
 
+// ovl37 (Friend Activity, the profile card): a row of three lines - the name, then two lines of 21 px
+// text (text and loc), each made smaller (down to 14 px) until it fits. Overlay labels draw one line
+// each (worker style_label: MaxLineCount 1), so a second line is a second label. line_size caches each
+// label's size so the console's font is only rebuilt when it changes.
+constexpr float kLineW=kRowW-112-20,kLineWide=kRowW-48,kLineBig=21,kLineSmall=14; // 14: as the tiles' subtitle
+float line_size[kMsgRows][2]={};
+bool row_wide[kMsgRows]={}; // the profile card's Server and Channel rows: lines from the row's left edge, no icon
+void line_rects(Builder& b,int row,bool wide){
+    if(row_wide[row]==wide)return;
+    row_wide[row]=wide;
+    const float y=kChatY+kChatStep*row,x=wide?kRowX+24:kRowX+112,width=wide?kLineWide:kLineW;
+    b.set_rect(mrow[row].text,{x,y+50,width,34});b.set_rect(mrow[row].loc,{x,y+86,width,34});
+}
+float glyph_w(unsigned char c,float size){
+    return size*(c==' '?0.3f:std::strchr("ilI.,:;'!|",c)?0.35f:std::strchr("mwMW@",c)?1.0f:c>=128?1.0f:0.7f);}
+// text into two lines of at most width px at the returned size: whole words while they fit, a word
+// longer than a line is broken between characters. At the smallest size whatever is left goes on the
+// second line (the label trims it; the profile card has the rest).
+float split_two(const char* text,float width,char* l1,char* l2,std::size_t cap){
+    const float sizes[]={kLineBig,19,17,15,kLineSmall};
+    for(float size:sizes){
+        const unsigned char* p=reinterpret_cast<const unsigned char*>(text?text:"");
+        std::size_t n=std::strlen(reinterpret_cast<const char*>(p)),cut=n,space=0;float w=0;
+        for(std::size_t i=0;i<n;){
+            std::size_t len=1;while(i+len<n&&(p[i+len]&0xc0)==0x80)++len;
+            w+=glyph_w(p[i],size);
+            if(w>width){cut=space?space:i;break;}
+            if(p[i]==' ')space=i;
+            i+=len;}
+        std::size_t rest=cut;while(rest<n&&p[rest]==' ')++rest;
+        const char* tail=reinterpret_cast<const char*>(p)+rest;
+        if(cut==0&&n){cut=n;rest=n;tail="";} // nothing fits (cannot happen with real widths): one line
+        std::snprintf(l1,cap,"%.*s",int(cut<cap?cut:cap-1),reinterpret_cast<const char*>(p));
+        std::snprintf(l2,cap,"%s",tail);
+        if(help_width(l2,size)<=width||size==kLineSmall)return size;
+    }
+    return kLineSmall;
+}
+void set_line(Builder& b,int row,int which,const char* text,float size,const Color& ink){
+    MsgRow& r=mrow[row];void* w=which?r.loc:r.text;
+    if(line_size[row][which]!=size){line_size[row][which]=size;b.set_text_style(w,size,0,ink,0);}
+    b.set_text(w,text);
+}
+// A row's two lines: one text over both (split_two), or two texts each fitted on its own line.
+void row_lines(Builder& b,int row,const char* first,const char* second){
+    if(!second){
+        char l1[512],l2[512];const float size=split_two(first,row_wide[row]?kLineWide:kLineW,l1,l2,sizeof l1);
+        set_line(b,row,0,l1,size,kText);set_line(b,row,1,l2,size,kText);return;}
+    float s1=help_width(first,kLineBig),s2=help_width(second,kLineBig);
+    s1=s1>kLineW?kLineBig*kLineW/s1:kLineBig;s2=s2>kLineW?kLineBig*kLineW/s2:kLineBig;
+    set_line(b,row,0,first,s1<kLineSmall?kLineSmall:float(int(s1)),kText);
+    set_line(b,row,1,second,s2<kLineSmall?kLineSmall:float(int(s2)),kDim);
+}
+
 void layout_rows(Builder& b,int layout){
     if(rows_layout==layout)return;
+    const bool was3=rows_layout==3;
     rows_layout=layout;
     for(int i=0;i<kMsgRows;i++){
         MsgRow& r=mrow[i];row_mine[i]=false;
-        if(layout==1){
+        if(was3&&layout!=3){ // the three-line rows' own sizes go
+            b.set_text_style(r.text,24,0,kText,0);b.set_text_style(r.loc,19,0,kDim,0);
+            line_size[i][0]=line_size[i][1]=0;}
+        row_wide[i]=false;
+        if(layout==3){
+            const float y=kChatY+kChatStep*i;
+            b.set_rect(r.bg,{kRowX,y,kRowW,kChatH});
+            b.set_rect(r.avatar,{kRowX+16,y+23,80,80});
+            b.set_rect(r.name,{kRowX+112,y+6,240,40});
+            b.set_rect(r.time,{kRowX+kRowW-20-130,y+10,130,36});
+            b.set_rect(r.text,{kRowX+112,y+50,kLineW,34});
+            b.set_rect(r.loc,{kRowX+112,y+86,kLineW,34});
+        }else if(layout==1){
             const float y=kChatY+kChatStep*i;
             b.set_rect(r.bg,{kRowX,y,kRowW,kChatH});
             b.set_rect(r.avatar,{kRowX+16,y+23,80,80});
@@ -1375,6 +1442,15 @@ void list_head(Builder& b,const char* title,const char* sub,const char* icon,con
     b.set_rect(head_title,{kRowX+88,kHeadY-2,room,38});
     b.set_rect(head_sub,{kRowX+88,kHeadY+36,room,28});
 }
+// ovl37: where a friend in voice is, as two lines: the server and the channel (a DM call: its name and
+// "Direct call"; a channel this account cannot see: the server, if known, and "Private voice channel").
+void friend_place(const ovl_friend& f,char* server,std::size_t scap,char* chan,std::size_t ccap){
+    if(f.kind=='d'){std::snprintf(server,scap,"%s",f.where[0]?f.where:"Direct call");std::snprintf(chan,ccap,"Direct call");return;}
+    if(f.kind=='h'){std::snprintf(server,scap,"%s",f.server[0]?f.server:"In a voice channel");std::snprintf(chan,ccap,"Private voice channel");return;}
+    if(f.server[0]||f.chan_name[0]){std::snprintf(server,scap,"%s",f.server);std::snprintf(chan,ccap,"%s",f.chan_name);return;}
+    split_place(f.where,server,scap,chan,ccap); // an older core: "Server · Channel" only
+    if(!server[0]&&!chan[0]){std::snprintf(server,scap,"%s",f.where);}
+}
 void activity_head(Builder& b){
     char sub[120];
     const char* status=vlists.status;
@@ -1396,13 +1472,18 @@ int activity_rows(Builder& b){
                          f.kind=='d'?"DM call":f.kind=='h'?"Private":"";
         art(b,r.bg,mark?"msg_row_me":"msg_row");
         set_key_avatar(b,r.avatar,f.avatar);
-        b.set_text(r.name,f.name);b.set_text(r.time,when);b.set_text(r.text,f.where);
+        b.set_text(r.name,f.name);b.set_text(r.time,when);line_rects(b,i,false);
+        char server[208],chan[208];friend_place(f,server,sizeof server,chan,sizeof chan);
+        // ovl37: the server and the channel each on their own line; when one of them cannot fit a line
+        // even at the smallest size, "Server · Channel" flows over both lines (the card has it all).
+        if(help_width(server,kLineSmall)<=kLineW&&help_width(chan,kLineSmall)<=kLineW)row_lines(b,i,server,chan);
+        else{char both[424];std::snprintf(both,sizeof both,"%s%s%s",server,chan[0]?" \xc2\xb7 ":"",chan);row_lines(b,i,both,nullptr);}
     }
     b.set_rect(men_focus,{kRowX,kChatY+kChatStep*(asel-atop),kRowW,kChatH});
     return count;
 }
 // The profile card: who (status, custom status), what they are doing, where they are in voice.
-constexpr int kProfileRows=3;
+constexpr int kProfileRows=4; // ovl37: Status, Activity, then Server and Channel (or Voice: not in voice)
 void profile_head(Builder& b){
     const ovl_person* p=roster_of(prof);const ovl_friend* v=voice_of(prof);
     const char* name=p?p->name:v?v->name:"Friend";
@@ -1412,11 +1493,13 @@ void profile_head(Builder& b){
 }
 int profile_rows(Builder& b){
     const ovl_person* p=roster_of(prof);const ovl_friend* v=voice_of(prof);
-    for(int i=0;i<kProfileRows;i++){
+    const int rows=v?kProfileRows:kProfileRows-1;
+    char server[208]="",chan[208]="";
+    if(v)friend_place(*v,server,sizeof server,chan,sizeof chan);
+    for(int i=0;i<rows;i++){
         MsgRow& r=mrow[i];
-        if(row_mine[i]){row_mine[i]=false;b.set_rect(r.text,{kRowX+112,kChatY+kChatStep*i+66,kRowW-112-20,44});}
         art(b,r.bg,"msg_row");
-        const char* name="";const char* when="";char text[160]="";
+        const char* name="";const char* when="";char text[208]="";
         if(i==0){
             name="Status";when=p?status_word(p->status):"";
             std::snprintf(text,sizeof text,"%s",p&&p->custom[0]?p->custom:p&&p->status!='f'?"No custom status":"Offline");
@@ -1425,15 +1508,22 @@ int profile_rows(Builder& b){
             name="Activity";
             std::snprintf(text,sizeof text,"%s",p&&p->activity[0]?p->activity:"Nothing right now");
             art(b,r.avatar,"golive");
+        }else if(!v){
+            name="Voice";std::snprintf(text,sizeof text,"Not in voice");
+            art(b,r.avatar,"headphones");
+        }else if(i==2){
+            name=v->kind=='d'?"Call":"Server";std::snprintf(text,sizeof text,"%s",server);
+            art(b,r.avatar,"hash_icon");
         }else{
-            name="Voice";
-            when=v&&joinable(*v)?"Triangle joins":v&&vlists.current[0]&&!std::strcmp(v->channel,vlists.current)?"In call":"";
-            std::snprintf(text,sizeof text,"%s",v?v->where:"Not in voice");
+            name=v->kind=='d'?"Where":"Channel";std::snprintf(text,sizeof text,"%s",chan);
+            when=joinable(*v)?"Triangle joins":vlists.current[0]&&!std::strcmp(v->channel,vlists.current)?"In call":"";
             art(b,r.avatar,"headphones");
         }
-        b.set_text(r.name,name);b.set_text(r.time,when);b.set_text(r.text,text);
+        b.set_text(r.name,name);b.set_text(r.time,when);
+        line_rects(b,i,v&&i>=2); // the server's and the channel's names get the row's full width
+        row_lines(b,i,text,nullptr); // ovl37: the whole text over two lines
     }
-    return kProfileRows;
+    return rows;
 }
 // Join a friend's channel (the Activity row, or the profile's Voice row).
 void join_friend(const ovl_friend& f,Builder& b){
@@ -1585,7 +1675,8 @@ float render_pages(Builder& b){
     if(act_on){if(card)profile_head(b);else if(fr_page)friends_head(b);else activity_head(b);}
     // The shared rows.
     int shown_rows=0;
-    if(rows_chat||rows_men||rows_voice||rows_act)layout_rows(b,rows_men?2:1); // Voice, Activity: Chat's geometry
+    const bool three=rows_act&&(card||!fr_page); // ovl37: Activity rows and the profile card: three lines
+    if(rows_chat||rows_men||rows_voice||rows_act)layout_rows(b,rows_men?2:three?3:1); // Voice, Friends: Chat's geometry
     if(rows_chat){
         const int first=chat.n-kMsgRows-scroll>0?chat.n-kMsgRows-scroll:0;
         shown_rows=chat.n-first<kMsgRows?chat.n-first:kMsgRows;
@@ -1621,8 +1712,8 @@ float render_pages(Builder& b){
     for(int i=0;i<kMsgRows;i++){
         MsgRow& r=mrow[i];
         const bool on=i<shown_rows&&(rows_chat||rows_men||rows_voice||rows_act);
-        show(b,r.bg,on);show(b,r.avatar,on);show(b,r.name,on);show(b,r.time,on);show(b,r.text,on);
-        show(b,r.chip,on&&rows_chat&&row_mine[i]);show(b,r.loc,on&&rows_men);
+        show(b,r.bg,on);show(b,r.avatar,on&&!(three&&row_wide[i]));show(b,r.name,on);show(b,r.time,on);show(b,r.text,on);
+        show(b,r.chip,on&&rows_chat&&row_mine[i]);show(b,r.loc,on&&(rows_men||three));
     }
     show(b,men_focus,rows_men||rows_voice||(rows_act&&!card)); // the Voice and Activity tabs' cursor too
     // The empty states.
@@ -2030,6 +2121,8 @@ void reset(){
     for(void*& w:page_word)w=nullptr;
     for(MsgRow& r:mrow)r=MsgRow{};
     rows_layout=0;strip_page=-1;title_mode=1;for(bool& m:row_mine)m=false;
+    for(auto& s:line_size)s[0]=s[1]=0;
+    for(bool& x:row_wide)x=false;
     kb_channel[0]=0;
     open=false;focus=0;stick=0;settings=false;settings_help=false;tab=row=option=0;expanded=false;frame_now=0;alive_at=0;seen[0]=0;
     for(Pending& p:pending)p=Pending{};

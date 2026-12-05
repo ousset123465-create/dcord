@@ -73,9 +73,11 @@ typedef struct {
     char user[24], guild[24], channel[24]; // guild "" (wire "0"): a DM call
     char avatar[64];                       // the overlay's av/ file stem, "" until fetched
     char ahash[40];                        // core only (not on the wire): the avatar hash
-    char name[64], where[80];
+    char name[64], where[168];             // ovl37: where 168 (was 80): "<server> · <channel>" whole
     char kind;                             // 'g', 'd' or 'h' (0 from an older core: g or d by guild)
-    char server[64], chan_name[64];        // "" when not known (a DM call, a hidden channel)
+    // "" when not known (a DM call, a hidden channel). ovl37: 208 bytes (was 64, 48 on the wire), so
+    // Discord's longest names (100 characters) reach the Activity tab whole, unless 3- or 4-byte ones.
+    char server[208], chan_name[208];
 } ovl_friend;
 
 // One person in our call (K, ovl37).

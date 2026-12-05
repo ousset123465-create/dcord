@@ -15,7 +15,7 @@ static int put_text(char *out, int cap, int at, const char *src, int n)
 {
     if (at < 0 || n < 0)
         return -1;
-    char field[512]; // n is at most 63 here
+    char field[512]; // n is at most 200 here
     const int len = (int)utf8_copy(field, sizeof field, src, (size_t)n, 1);
     if (at + len >= cap)
         return -1;
@@ -68,7 +68,7 @@ int ovl_lists_encode(char *out, int cap, const ovl_lists *l)
     if (cap <= 0)
         return 0;
     out[0] = 0;
-    char one[512];
+    char one[1024]; // ovl37: an F record with long names is ~600 bytes
     const int oc = (int)sizeof one;
     int n = put_kind(one, oc, 'L');
     n = put_int(one, oc, n, OVL_LISTS_VERSION);
@@ -166,15 +166,15 @@ int ovl_lists_encode(char *out, int cap, const ovl_lists *l)
         n = put_char(one, oc, n, '\t');
         n = put_text(one, oc, n, f->name, 48);
         n = put_char(one, oc, n, '\t');
-        n = put_text(one, oc, n, f->where, 64);
+        n = put_text(one, oc, n, f->where, 164);
         // ovl35: the kind, the server and the channel's name (older panels stop reading at where).
         const char kinds[2] = {kind, 0};
         n = put_char(one, oc, n, '\t');
         n = put_text(one, oc, n, kinds, 1);
         n = put_char(one, oc, n, '\t');
-        n = put_text(one, oc, n, f->server, 48);
+        n = put_text(one, oc, n, f->server, 200);
         n = put_char(one, oc, n, '\t');
-        n = put_text(one, oc, n, kind == 'h' ? "" : f->chan_name, 48); // a hidden channel's name never goes out
+        n = put_text(one, oc, n, kind == 'h' ? "" : f->chan_name, 200); // a hidden channel's name never goes out
         at = append(out, cap, at, one, n, &full);
     }
     // The friends list (ovl35): last, so a big one is what gets cut, never the rest.

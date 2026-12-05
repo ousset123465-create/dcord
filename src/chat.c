@@ -2019,7 +2019,7 @@ int chat_lists_snapshot(const char *guild_id, ovl_lists *out)
             if (out->nf >= OVL_MAX_FRIENDS || !uid || (me && strcmp(uid, me) == 0) || !idset_has(&friends, uid) ||
                 strlen(uid) >= sizeof out->f[0].user)
                 continue;
-            char where[80] = "", guild[24] = "", server[64] = "", room[64] = "";
+            char where[168] = "", guild[24] = "", server[208] = "", room[208] = ""; // ovl37: whole long names
             char kind = 0;
             cJSON_ArrayForEach(g, cJSON_GetObjectItem(tree, "guilds"))
                 cJSON_ArrayForEach(c, cJSON_GetObjectItem(g, "rooms"))
