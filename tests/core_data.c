@@ -18,6 +18,7 @@
 
 #include "chat.h"
 #include "guild_folders.h"
+#include "overlay_lists.h"
 #include "user_audio.h"
 #include "utf8_safe.h"
 
@@ -186,6 +187,58 @@ static void test_user_audio(void)
     assert(acc[0] == 0 && acc[3] == 0);
     puts("user audio: defaults, 0-200 % gain, mute for me keeps the volume, bad input refused, saved and reloaded, "
          "defaults dropped, mix at 0/50/100/200 % passed");
+}
+
+// ovl38, the console report "mute A, then mute B: A is unmuted again", on the core's side: the overlay's two
+// commands as the core reads them (overlay.c user_audio_command: ovl_parse_user_value, then ua_set), one per
+// person. Each person keeps their own record: B's mute, B's unmute and A's volume never touch the other, and
+// dropping a record in the middle of the table (back at the defaults: the last entry moves into its place)
+// keeps everyone else's values.
+static void apply(const char *command)
+{
+    char user[24];
+    int value = -1;
+    const int mute = strncmp(command, "umute ", 6) == 0;
+    assert(mute || strncmp(command, "uvol ", 5) == 0);
+    assert(ovl_parse_user_value(command + (mute ? 6 : 5), user, sizeof user, &value, mute ? 1 : UA_VOLUME_MAX));
+    assert(ua_set(user, mute ? -1 : value, mute ? value : -1) == 0);
+}
+
+static void test_user_audio_per_person(void)
+{
+    ua_init(NULL);
+    int v, m;
+    apply("umute 1001 1"); // A
+    apply("umute 2002 1"); // B
+    ua_get("1001", &v, &m);
+    printf("core: mute A then B: A muted=%d B muted=", m);
+    assert(m == 1 && ua_gain_q8("1001") == 0);
+    ua_get("2002", &v, &m);
+    printf("%d\n", m);
+    assert(m == 1 && ua_gain_q8("2002") == 0);
+    apply("uvol 3003 150");             // C
+    apply("uvol 1001 50");              // A's volume: A stays muted, B untouched
+    ua_get("1001", &v, &m);
+    assert(v == 50 && m == 1);
+    ua_get("2002", &v, &m);
+    assert(v == 100 && m == 1);
+    apply("umute 2002 0"); // B back at the defaults: dropped from the middle, C moves into its place
+    ua_entry list[8];
+    assert(ua_list(list, 8) == 2);
+    ua_get("1001", &v, &m);
+    assert(v == 50 && m == 1);
+    ua_get("2002", &v, &m);
+    assert(v == 100 && m == 0 && ua_gain_q8("2002") == 256);
+    ua_get("3003", &v, &m);
+    assert(v == 150 && m == 0);
+    apply("umute 2002 1"); // B again: A and C unchanged
+    ua_get("1001", &v, &m);
+    assert(v == 50 && m == 1);
+    ua_get("3003", &v, &m);
+    assert(v == 150 && m == 0);
+    ua_clear();
+    puts("user audio per person: mute A then B keeps both, A's volume and B's unmute leave the others, "
+         "a record dropped mid-table keeps the rest passed");
 }
 
 static void test_folders(void)
@@ -537,6 +590,7 @@ static void test_chat(void)
 int main(void)
 {
     test_user_audio();
+    test_user_audio_per_person();
     test_folders();
     test_chat();
     return 0;

@@ -48,7 +48,9 @@ bool set_hold(void*,int ms){hold_ms=ms;return true;}
 bool capturing=false;
 char sent[64]="";
 bool set_capture(void*,bool on){capturing=on;return true;}
-bool send(void*,const char* t){std::snprintf(sent,sizeof sent,"%s",t);return true;}
+std::vector<std::string> sends; // every command, in order (ovl38: two people's commands stay distinct)
+bool send(void*,const char* t){std::snprintf(sent,sizeof sent,"%s",t);sends.push_back(t);return true;}
+int sends_of(const char* t){int n=0;for(const std::string& s:sends)n+=s==t;return n;}
 char sent_text[9000]="",sent_channel[32]="";int sent_texts=0;
 bool send_text(void*,const char* t,const char* c){std::snprintf(sent_text,sizeof sent_text,"%s",t);std::snprintf(sent_channel,sizeof sent_channel,"%s",c);++sent_texts;return true;}
 float text_width(void*,void* l){return 15.f*float(std::strlen(static_cast<Widget*>(l)->text));} // 15 px a byte
@@ -1449,7 +1451,7 @@ int main(){
         // The core confirms (K: volume 0, muted 1): the row under the sheet says so.
         std::string confirmed=feed;
         {const auto at=confirmed.find("K\t103\t-\t150\t0");assert(at!=std::string::npos);confirmed.replace(at,std::strlen("K\t103\t-\t150\t0"),"K\t103\t-\t0\t1");}
-        on_lists(confirmed.c_str(),b);assert(!upend.user[0]&&crowd[3].volume==0&&crowd[3].muted_me);
+        on_lists(confirmed.c_str(),b);assert(!user_audio_pending("103")&&crowd[3].volume==0&&crowd[3].muted_me);
         on_pad(kCross,0,0,b);assert(!std::strcmp(sent,"uvol 103 100")&&shows("100%")); // Cross on Volume: back to 100 %
         on_pad(kCircle,0,0,b);assert(!psheet&&focus==kTiles+3&&!std::strcmp(w(row_badge[3])->text,"Muted for you"));
         on_lists(feed.c_str(),b);on_pad(kL2,0,0,b);on_pad(kR2,0,0,b);on_pad(kL2,0,0,b);assert(focus==kTiles);
@@ -1472,6 +1474,71 @@ int main(){
         // The call ends: no rows, the focus back on the tiles' last spot.
         on_text("3|-|o|1||0||||0.5.5.1.0.3.1.1.1.0.0.1.1|1~~|",b);
         assert(ncrowd==0&&focus<kTiles&&!w(row_bg[0])->visible&&!w(row_focus)->visible);
+        on_gesture(oui::Gesture::ForcedClose,b);
+    }
+    // ---- ovl38: muting B never un-mutes A (console report: mute A, mute B, A came back unmuted) --------
+    // The panel kept one pending slot for the whole call: B's press dropped A's, and the next feed that
+    // had not caught up yet (the 200 ms line, rebuilt from the last lists.bin) showed A unmuted again.
+    {
+        reset();used=0;fake_held=0;sends.clear();assert(build(b));
+        std::uint64_t fr=1000;on_tick(fr,b);
+        auto people=[](const char* order,const char* muted){ // K records, in the given order of indexes
+            std::string f="L\t1\t0\t900\t500\tok\t3\n";
+            for(const char* o=order;*o;o++){const int i=*o-'0';char one[96];
+                std::snprintf(one,sizeof one,"K\t%d\t-\t100\t%c\t\tPerson %02d\n",100+i,muted[i],i);f+=one;}
+            return f;};
+        int secs=0; // the line changes every second (the timer): each one is a new feed
+        auto line=[&secs](){char t[600];std::snprintf(t,sizeof t,"3|c|o|1||0|Six|1:%02d|720p|0.5.5.1.0.3.1.1.1.0.0.1.1|1~~|100~~Person 00~-,101~~Person 01~-,102~~Person 02~-,103~~Person 03~-,104~~Person 04~-,105~~Person 05~-",secs++%60);return std::string(t);};
+        const std::string none=people("012345","000000");
+        on_text(line().c_str(),b);on_lists(none.c_str(),b);
+        on_gesture(oui::Gesture::Chord,b);assert(open&&page==0&&ncrowd==6);
+        for(int k=0;k<12&&focus!=kTiles+1;k++)on_pad(kUp,0,0,b);
+        assert(focus==kTiles+1&&!std::strcmp(focused_person_user(),"101"));
+        auto muted=[](const char* user){const int at=find_person(user);assert(at>=0);return crowd[at].muted_me;};
+        // A: mute for me.
+        on_pad(kCross,0,0,b);assert(psheet&&!std::strcmp(puser,"101"));
+        on_pad(kCross,0,0,b);assert(!std::strcmp(sent,"umute 101 1")&&muted("101"));
+        on_pad(kCircle,0,0,b);on_pad(kDown,0,0,b);assert(!std::strcmp(focused_person_user(),"102"));
+        // B: mute for me, at once (before any feed came back).
+        on_pad(kCross,0,0,b);on_pad(kCross,0,0,b);assert(!std::strcmp(sent,"umute 102 1"));
+        on_pad(kCircle,0,0,b);
+        assert(sends_of("umute 101 1")==1&&sends_of("umute 102 1")==1); // two commands, one for each person
+        assert(muted("101")&&muted("102"));
+        // The line comes back first (every 200 ms); lists.bin still has the old K records.
+        on_tick(++fr,b);on_text(line().c_str(),b);
+        std::fprintf(stderr,"ovl38 mute A then B, after the line: A muted=%d B muted=%d\n",muted("101"),muted("102"));
+        assert(muted("101")&&muted("102"));
+        // Rows: both read "Muted for you".
+        assert(!std::strcmp(w(row_badge[1-ptop])->text,"Muted for you")&&!std::strcmp(w(row_badge[2-ptop])->text,"Muted for you"));
+        // The core applied only B (cmd.bin is one slot, read every 200 ms: A's command can be overwritten).
+        on_lists(people("012345","001000").c_str(),b);
+        std::fprintf(stderr,"ovl38 mute A then B, B confirmed only: A muted=%d B muted=%d\n",muted("101"),muted("102"));
+        assert(muted("101")&&muted("102"));
+        // The panel asks for A again (same command, a fresh seq) until a K record confirms it.
+        for(int k=0;k<40;k++)on_tick(++fr,b);
+        assert(sends_of("umute 101 1")>=2&&sends_of("umute 102 1")==1);
+        on_lists(people("012345","011000").c_str(),b);assert(muted("101")&&muted("102"));
+        const std::size_t asked=sends.size();
+        for(int k=0;k<300;k++)on_tick(++fr,b);
+        assert(sends.size()==asked); // confirmed: nothing more is sent
+        // Volume and mute of different people are separate records too.
+        on_pad(kUp,0,0,b);on_pad(kCross,0,0,b);assert(!std::strcmp(puser,"101"));on_pad(kDown,0,0,b);on_pad(kRight,0,0,b);
+        assert(!std::strcmp(sent,"uvol 101 110"));on_pad(kCircle,0,0,b);
+        on_pad(kDown,0,0,b);on_pad(kCross,0,0,b);assert(!std::strcmp(puser,"102"));
+        on_pad(kCross,0,0,b);assert(!std::strcmp(sent,"umute 102 0")&&!muted("102")&&muted("101"));on_pad(kCircle,0,0,b);
+        on_text(line().c_str(),b);
+        assert(muted("101")&&!muted("102")&&crowd[find_person("101")].volume==110);
+        // The list is rebuilt in another order (the core's view of the call changed): values stay with the person.
+        on_lists(people("543210","011000").c_str(),b);
+        assert(!std::strcmp(crowd[0].p.id,"105")&&muted("101")&&!muted("102")&&crowd[find_person("101")].volume==110);
+        on_lists(people("543210","010000").c_str(),b);on_text(line().c_str(),b);
+        assert(muted("101")&&!muted("102")&&crowd[find_person("101")].volume==110);
+        // A leaves the call: their record goes. Back with the core's values (here: none), nothing old returns.
+        on_lists(people("02345","000000").c_str(),b);assert(find_person("101")<0&&!user_audio_known("101"));
+        for(int k=0;k<400;k++)on_tick(++fr,b);
+        on_lists(people("012345","000000").c_str(),b);assert(!muted("101")&&crowd[find_person("101")].volume==100);
+        // Leaving the call drops every record.
+        on_text("3|-|o|1||0||||0.5.5.1.0.3.1.1.1.0.0.1.1|1~~|",b);assert(ncrowd==0&&!user_audio_known("102"));
         on_gesture(oui::Gesture::ForcedClose,b);
     }
     // ---- ovl37: a server with 130 voice channels (the cap was 48) ------------------------------------

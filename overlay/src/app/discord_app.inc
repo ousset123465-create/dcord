@@ -400,22 +400,65 @@ bool psheet=false;   // the call page shows a person's actions
 char puser[24]="";   // whose
 int prow=0;          // the focused action
 constexpr int kVolumeStep=10;
-// What was asked and not yet confirmed by a K record (a fast series of presses must not step back).
-struct UserPending { char user[24]=""; int volume=-1,muted=-1; std::uint64_t until=0; } upend;
-constexpr std::uint64_t kUserPendFrames=60*3;
-// fresh: crowd was just rebuilt from the core's feeds, so a value equal to the asked one is the core's
-// confirmation; otherwise (right after a press) crowd already holds our own guess and only takes it.
-void merge_pending(bool fresh){
-    if(!upend.user[0])return;
-    if(frame_now>=upend.until){upend=UserPending{};return;}
-    const bool confirmable=fresh&&lists_ok&&vlists.nk>0;
+// ovl38: Mute for me and Volume, one record per user id (the console report: mute A, then mute B, and A
+// showed unmuted again). ovl37 kept ONE pending slot for the whole call: B's press dropped A's, and the
+// next feed that had not caught up (the 200 ms line, rebuilt from the last lists.bin) showed A as before.
+// Now every person has their own record: the core's last K values (known) and what the panel asked and the
+// core has not confirmed yet (want_*, kept for kUserPendFrames and asked again every kUserResendFrames:
+// cmd.bin is one slot the core reads every 200 ms, so a command can be overwritten by the next one before it
+// is read). Records follow the user id, not the row: a rebuilt or reordered list finds them again. A record
+// goes only when its person is no longer in the call (a lists.bin without them) or we leave the call.
+struct UserAudio {
+    char user[24]="";
+    bool known=false; int volume=100; bool muted=false; // the core's (K record)
+    int want_volume=-1,want_muted=-1;                    // asked, not confirmed yet (-1: nothing)
+    std::uint64_t until=0,next=0;                        // asking stops at until; asked again at next
+};
+UserAudio uaud[OVL_MAX_CALL]; int nuaud=0;
+constexpr std::uint64_t kUserPendFrames=60*3,kUserResendFrames=30;
+UserAudio* user_audio(const char* user,bool add){
+    for(int i=0;i<nuaud;i++)if(!std::strcmp(uaud[i].user,user))return &uaud[i];
+    if(!add||nuaud>=OVL_MAX_CALL||!user[0])return nullptr;
+    UserAudio& u=uaud[nuaud++];u=UserAudio{};std::snprintf(u.user,sizeof u.user,"%s",user);return &u;
+}
+bool user_audio_known(const char* user){return user_audio(user,false)!=nullptr;}
+bool user_audio_pending(const char* user){const UserAudio* u=user_audio(user,false);return u&&(u->want_volume>=0||u->want_muted>=0);}
+// After build_crowd. fresh: lists.bin was just read, so its K records are the core's latest values: they
+// update the records, confirm what was asked, and say who left. Then every row takes its person's record.
+void sync_user_audio(bool fresh){
+    if(st.state!='c'&&st.state!='j'){nuaud=0;return;} // not in a call: nothing to keep
+    if(fresh&&lists_ok){
+        for(int i=0;i<nuaud;){ // gone from the call: their record goes (swap with the last)
+            bool here=false;
+            for(int k=0;k<vlists.nk&&!here;k++)here=!std::strcmp(vlists.k[k].user,uaud[i].user);
+            if(here)++i;else uaud[i]=uaud[--nuaud];}
+        for(int k=0;k<vlists.nk;k++){
+            UserAudio* u=user_audio(vlists.k[k].user,true);
+            if(!u)continue;
+            u->known=true;u->volume=vlists.k[k].volume;u->muted=vlists.k[k].muted!=0;
+            if(u->want_volume==u->volume)u->want_volume=-1;
+            if(u->want_muted==(u->muted?1:0))u->want_muted=-1;}
+    }
+    for(int i=0;i<nuaud;i++){UserAudio& u=uaud[i];if(frame_now>=u.until)u.want_volume=u.want_muted=-1;} // the core's value stands
     for(int i=0;i<ncrowd;i++){
         Caller& c=crowd[i];
-        if(std::strcmp(c.p.id,upend.user))continue;
-        if(upend.volume>=0){if(confirmable&&c.volume==upend.volume)upend.volume=-1;else c.volume=upend.volume;}
-        if(upend.muted>=0){if(confirmable&&c.muted_me==(upend.muted!=0))upend.muted=-1;else c.muted_me=upend.muted!=0;}
+        const UserAudio* u=user_audio(c.p.id,false);
+        if(!u)continue;
+        if(u->known){c.volume=u->volume;c.muted_me=u->muted;}
+        if(u->want_volume>=0)c.volume=u->want_volume;
+        if(u->want_muted>=0)c.muted_me=u->want_muted!=0;
     }
-    if(upend.volume<0&&upend.muted<0)upend=UserPending{};
+}
+// on_tick: one unconfirmed value asked again (the one waiting longest; one command a tick, as cmd.bin holds one).
+void resend_user_audio(Builder& b){
+    UserAudio* due=nullptr;
+    for(int i=0;i<nuaud;i++){UserAudio& u=uaud[i];
+        if((u.want_volume>=0||u.want_muted>=0)&&frame_now<u.until&&frame_now>=u.next&&(!due||u.next<due->next))due=&u;}
+    if(!due)return;
+    char command[48];
+    if(due->want_muted>=0)std::snprintf(command,sizeof command,"umute %s %d",due->user,due->want_muted);
+    else std::snprintf(command,sizeof command,"uvol %s %d",due->user,due->want_volume);
+    b.send(command);due->next=frame_now+kUserResendFrames;
 }
 int find_person(const char* user){for(int i=0;i<ncrowd;i++)if(!std::strcmp(crowd[i].p.id,user))return i;return -1;}
 int person_actions(const Caller& c){return c.p.live||c.p.cam?3:2;}
@@ -2116,7 +2159,7 @@ void reset(){
     for(int m=0;m<kVoiceModes;m++){vsel[m]=vtop[m]=0;vsel_id[m][0]=0;}
     nvexp=nvrows=0;vsel_member[0]=0;for(ServerPick& p:vpicks)p.guild[0]=p.chan[0]=0;
     asel=atop=0;asel_id[0]=prof[0]=0;fsel=ftop=0;fsel_id[0]=fnote[0]=0;fnote_until=0;for(bool& d:row_dim)d=false;
-    ncrowd=ptop=tile_last=stick_y=0;psheet=false;puser[0]=0;prow=0;upend=UserPending{};
+    ncrowd=ptop=tile_last=stick_y=0;psheet=false;puser[0]=0;prow=0;nuaud=0;
     tabs_bg=tab_on=tab_badge=tab_count=head_icon=head_title=head_sub=men_focus=in_field=in_text=in_kb=empty_text=nullptr;
     for(void*& w:page_word)w=nullptr;
     for(MsgRow& r:mrow)r=MsgRow{};
@@ -2665,12 +2708,11 @@ void person_pad(std::uint32_t down,float ly,Builder& b){
     if(volume>=0)std::snprintf(command,sizeof command,"uvol %s %d",c.p.id,volume);
     else std::snprintf(command,sizeof command,"umute %s %d",c.p.id,muted);
     b.send(command);
-    if(std::strcmp(upend.user,c.p.id))upend=UserPending{};
-    std::snprintf(upend.user,sizeof upend.user,"%s",c.p.id);
-    if(volume>=0)upend.volume=volume;
-    if(muted>=0)upend.muted=muted;
-    upend.until=frame_now+kUserPendFrames;
-    merge_pending(false);
+    if(UserAudio* u=user_audio(c.p.id,true)){ // ovl38: this person's record only; nobody else's is touched
+        if(volume>=0)u->want_volume=volume;
+        if(muted>=0)u->want_muted=muted;
+        u->until=frame_now+kUserPendFrames;u->next=frame_now+kUserResendFrames;}
+    sync_user_audio(false);
     render(b);
 }
 
@@ -2695,7 +2737,7 @@ void on_text(const char* line,Builder& b){
     char focused_user[24]="";const int focused_at=focused_row();
     {const char* u=focused_person_user();if(u)std::snprintf(focused_user,sizeof focused_user,"%s",u);}
     if(!parse(line,st))return;
-    build_crowd();merge_pending(true);
+    build_crowd();sync_user_audio(false); // ovl38: the line is not lists.bin: the records only apply
     if(focused_user[0])refocus_person(focused_user,focused_at); // ovl35: the cursor stays on that person
     overlay::hook_diag::stage(overlay::hook_diag::text_feed,4); // parsed; reconcile UI state
     // Only the actual core echo acknowledges a save, before optimistic values merge.
@@ -2770,7 +2812,7 @@ void on_lists(const char* feed,Builder& b){
     {const char* u=focused_person_user();if(u)std::snprintf(focused_user,sizeof focused_user,"%s",u);}
     if(!ovl_lists_decode(feed,&vlists))return;
     lists_ok=true;
-    build_crowd();merge_pending(true); // ovl37: the call's people (K records)
+    build_crowd();sync_user_audio(true); // ovl37: the call's people (K records); ovl38: per-person records
     if(focused_user[0])refocus_person(focused_user,focused_at);
     overlay::hook_diag::stage(overlay::hook_diag::lists_feed,4); // parsed; reconcile selection
     { // Channels (a tree): the same person's row, else their channel's; it keeps its place in the window.
@@ -2832,7 +2874,7 @@ void on_tick(std::uint64_t frame,Builder& b){
         else if(frame_now>=combo_next){
             char command[48];std::snprintf(command,sizeof command,"set %s %d",combo_save==1?"overlay_combo":"overlay_open",combo_save==1?recorded_combo:1);
             b.send(command);combo_next=frame_now+60;}
-    }else send_audio(b);
+    }else{const bool audio_busy=audio_pick.active;send_audio(b);if(!audio_busy)resend_user_audio(b);} // one cmd.bin command a tick
     if(open&&slide_t<kSlide){ // the tab highlight slides to its tab
         const float t=float(++slide_t)/kSlide,e=1-(1-t)*(1-t);
         pill_x=pill_from+(pill_target()-pill_from)*e;
