@@ -304,6 +304,9 @@ std::vector<Row> build_rows(int section, const discord::Snapshot &s, const hui::
                            "Off: no video at all. Thumbnails only: small live cameras in calls. Full: Watch stream "
                            "sharpens up to 640×360. Video pauses while a game or another app is in front.",
                            "video_mode", kVideoMode, s.prefs.video_mode),
+                // Prefs::video_hwdec (docs/HWDECODE-LIVE.md): on by default; any failure falls back to
+                // software decoding by itself, so this is for a console where hardware decode misbehaves.
+                toggle_row("Hardware video decoding", "", "video_hwdec", s.prefs.video_hwdec > 0),
                 // What the PS5 does that Dcord cannot change, and what is experimental: the help pane
                 // explains (src/settings_help.h "audio_limits"). A fact, not a control: no card, no chevron.
                 {Kind::value, "Known limits", "", "PS5 routing, USB, mute"}};

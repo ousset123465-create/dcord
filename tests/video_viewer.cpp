@@ -517,9 +517,46 @@ static void hw_push()
     std::puts("video viewer: push_frame (hardware decoder) plays, drops stale and idle frames, a new watch starts over passed");
 }
 
+// feature/hwdecode-live: the hand-over between the core's software frames and the app's hardware ones.
+// Before rebase(), hardware frames numbered from 1 after software frames (the core's seq) were all
+// stale: no frame for kEndedMs and "Stream ended" - the old "stream ended after 2-3 s" symptom.
+static void hw_handover()
+{
+    discord::VideoViewer v;
+    using S = discord::VideoViewer::State;
+    v.watch("42", 0);
+    auto t = v.begin(0);
+    assert(v.finish(t, discord::VideoViewer::Result::frame, 5000, 10) && v.state() == S::playing);
+    // the bug, as it was: hardware frames 1, 2, ... after software seq 5000 never show
+    for (std::uint64_t s = 1; s <= 90; ++s)
+        assert(!v.push_frame(s, 10 + static_cast<std::int64_t>(s) * 33));
+    v.watch("42", 3000);
+    v.tick(3011);
+    assert(v.state() == S::ended);
+    // the fix: rebase at the hand-over; a software request still in flight is dropped
+    discord::VideoViewer w;
+    w.watch("42", 0);
+    t = w.begin(0);
+    assert(w.finish(t, discord::VideoViewer::Result::frame, 5000, 10));
+    const auto late = w.begin(20); // in flight when the hardware takes over
+    w.rebase(30);
+    assert(!w.in_flight() && w.push_frame(1, 40) && w.push_frame(2, 73) && w.state() == S::playing);
+    assert(!w.finish(late, discord::VideoViewer::Result::frame, 5001, 80) && w.seq() == 2);
+    // and back to software: its seq (5002) shows at once
+    w.rebase(100);
+    t = w.begin(100);
+    assert(w.finish(t, discord::VideoViewer::Result::frame, 5002, 110) && w.state() == S::playing);
+    discord::VideoViewer idle;
+    idle.rebase(0);
+    assert(idle.state() == S::idle);
+    std::puts("video viewer: rebase hands over between software and hardware frames (the 3 s \"Stream ended\" "
+              "reproduced without it) passed");
+}
+
 int main()
 {
     hw_push();
+    hw_handover();
     state_machine();
     watch_action();
     camera_full_screen();

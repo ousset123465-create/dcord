@@ -684,7 +684,9 @@ int main()
     const std::string avatar_dir = std::string(kDataRoot) + "/avatars";
     if (save::ensure_directory(avatar_dir))
         client.set_cache_dir(avatar_dir);
-    // prefs video_hwdec (default 0, deliverables-33): the hardware decoder the client may use.
+    // prefs video_hwdec (default 1, feature/hwdecode-live): the hardware decoder the client uses when its
+    // startup probe is sound (on the decode thread, after the GPU runtime exists; the client, declared after
+    // the display and renderer, tears every decoder down before them).
     client.set_hw_backend_factory(&ps5::make_hw_backend);
     client.start();
     // Debug pref vdec_probe (default 0): the videodec2 stage-1 probe, once, on a thread of its own.

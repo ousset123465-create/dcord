@@ -32,7 +32,8 @@
 
 namespace hui::vdec
 {
-class HwBackend; // discord/vdec_hw.hpp: the app's hardware decoder (prefs video_hwdec)
+class HwBackend;   // discord/vdec_hw.hpp: the app's hardware decoder (prefs video_hwdec)
+class HwHangWatch; // discord/hwdec_live.hpp: the 10 s watch on one decoder call
 }
 
 namespace discord
@@ -58,7 +59,7 @@ struct Image
 class Client
 {
   public:
-    explicit Client(int port = 9041) : port_(port) {}
+    explicit Client(int port = 9041); // client.cpp (it owns a type only declared here)
     ~Client();
     Client(const Client &) = delete;
     Client &operator=(const Client &) = delete;
@@ -172,7 +173,8 @@ class Client
     pthread_t hw_thread_{};
     bool hw_started_ = false;       // the video thread starts it the first time video_hwdec is on
     std::string hw_user_;           // guarded by video_mutex_: whose units the hw thread decodes now
-    bool hw_failed_ = false;        // guarded by video_mutex_: the decoder failed: software for this launch
+    bool hw_failed_ = false;        // guarded by video_mutex_: hardware decode ended: software for this launch
+    std::unique_ptr<hui::vdec::HwHangWatch> hw_hang_; // made in the constructor; the decode thread stamps, the video thread checks
     VideoFrame hw_test_frame_;      // guarded by video_mutex_
     bool hw_test_fresh_ = false;    // guarded by video_mutex_
     std::atomic<int> yuv_pref_{0};  // prefs video_yuv_shader as last parsed

@@ -77,12 +77,17 @@ static pref prefs[] = {
     // app), 1 Thumbnails only (default), 2 Full. video_receive and video_decode above are read
     // DERIVED from it (effective_value); video_decode's stored 1..4 only picks the thread count.
     {"video_mode", 0, 2, VMODE_DEFAULT, VMODE_DEFAULT},
-    // Hardware decode in the app (src/video_au.h, deliverables-33/ARCHITECTURE.md). 0 off (default:
-    // nothing changes, the core decodes in software as before). 1: the core ALSO forwards the decrypted
-    // units of the one user the app subscribes to (GET /api/video_au) and the app decodes them on the
-    // hardware decoder; the core's software decode is untouched. 2: as 1, and the core skips its own
-    // software decode of that user while the app subscribes.
-    {"video_hwdec", 0, 2, 0, 0},
+    // Hardware decode in the app (src/video_au.h, docs/HWDECODE-LIVE.md). 0 off: the core decodes in
+    // software only. 1 (default since feature/hwdecode-live): the core ALSO forwards the decrypted units
+    // of the one user the app subscribes to (GET /api/video_au) and the app decodes them in hardware
+    // when its startup probe is sound; the core's software decode keeps running, so the app falls
+    // back to it at once. 2: as 1, and the core skips its own software decode of that user while
+    // the app subscribes (saves CPU, no instant fallback: opt-in until measured).
+    {"video_hwdec", 0, 2, 1, 1},
+    // 1 once video_hwdec was set on purpose (Settings, or any client). Files written before the
+    // default became 1 hold "video_hwdec 0" that nobody chose: without this flag it is read as the
+    // default instead (prefs_load).
+    {"video_hwdec_chosen", 0, 1, 0, 0},
     // Debug only, with video_hwdec on: the core serves a synthetic stream as user "1" (VFWD_SYNTH_USER)
     // from /data/dcord/hwdec-synth.h264, looped at 30 fps, so the path can be measured without a call.
     {"video_hwdec_synth", 0, 1, 0, 0},
@@ -138,6 +143,9 @@ void prefs_load(const char *data_dir, int32_t user)
             p->value = v;
     }
     fclose(f);
+    pref *hw = find("video_hwdec"), *hw_chosen = find("video_hwdec_chosen");
+    if (hw && hw_chosen && !hw_chosen->value)
+        hw->value = hw->def; // a value saved before the default changed, not a choice
     loaded = 1;
     pthread_mutex_unlock(&lock);
 }
@@ -216,6 +224,8 @@ int prefs_set(const char *key, int value)
     if (!strcmp(key, "video_mode") && p->value != value)
         LOG("prefs: video_mode %s -> %s", vmode_name(p->value), vmode_name(value));
     p->value = value;
+    if (!strcmp(key, "video_hwdec"))
+        find("video_hwdec_chosen")->value = 1;
     audio_keys_sync(p);
     char tmp[240];
     snprintf(tmp, sizeof tmp, "%s.tmp", file);
