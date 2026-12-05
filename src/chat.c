@@ -690,6 +690,49 @@ static void store_event(cJSON *e)
     pthread_cond_broadcast(&event_ready);
 }
 
+// The message's embeds as Discord sent them (link previews, GIFs, Instagram and other cards),
+// as /api/messages history already carries them, so a live message draws the same card as a
+// loaded one. Bounded for the event ring (EVENT_RING events kept as text): at most
+// CHAT_EMBEDS_MAX embeds, and one larger than CHAT_EMBED_BYTES printed is cut down to the
+// parts the app draws (chat_embed_keep). Both are logged, never dropped silently.
+#define CHAT_EMBEDS_MAX 6
+#define CHAT_EMBED_BYTES 8192
+static const char *const chat_embed_keep[] = {"type", "url", "title", "provider", "author", "image",
+                                              "thumbnail", "video", "color"};
+
+static void copy_embeds(cJSON *e, cJSON *d)
+{
+    cJSON *embeds = cJSON_AddArrayToObject(e, "embeds"), *em;
+    const char *id = str(d, "id") ? str(d, "id") : "?";
+    int n = 0, total = cJSON_GetArraySize(cJSON_GetObjectItem(d, "embeds"));
+    cJSON_ArrayForEach(em, cJSON_GetObjectItem(d, "embeds"))
+    {
+        if (n >= CHAT_EMBEDS_MAX) {
+            LOG("[CHAT] message %s: %d embeds, kept the first %d", id, total, CHAT_EMBEDS_MAX);
+            break;
+        }
+        if (!cJSON_IsObject(em))
+            continue;
+        char *s = cJSON_PrintUnformatted(em);
+        size_t len = s ? strlen(s) : 0;
+        free(s);
+        cJSON *keep;
+        if (len <= CHAT_EMBED_BYTES)
+            keep = cJSON_Duplicate(em, 1);
+        else {
+            keep = cJSON_CreateObject();
+            for (size_t k = 0; k < sizeof chat_embed_keep / sizeof *chat_embed_keep; k++) {
+                cJSON *v = cJSON_GetObjectItem(em, chat_embed_keep[k]);
+                if (v)
+                    cJSON_AddItemToObject(keep, chat_embed_keep[k], cJSON_Duplicate(v, 1));
+            }
+            LOG("[CHAT] message %s: embed %d is %zu bytes, kept its title, site and pictures only", id, n, len);
+        }
+        cJSON_AddItemToArray(embeds, keep);
+        n++;
+    }
+}
+
 static void push_event(const char *type, cJSON *d)
 {
     cJSON *e = cJSON_CreateObject();
@@ -723,13 +766,7 @@ static void push_event(const char *type, cJSON *d)
         }
         copy(e, d, "reactions");
         copy(e, d, "message_snapshots");
-        cJSON *embeds = cJSON_AddArrayToObject(e, "embeds"), *em; // titles only: embeds can be large
-        cJSON_ArrayForEach(em, cJSON_GetObjectItem(d, "embeds"))
-        {
-            cJSON *t = cJSON_CreateObject();
-            copy(t, em, "title");
-            cJSON_AddItemToArray(embeds, t);
-        }
+        copy_embeds(e, d);
         cJSON *a = cJSON_GetObjectItem(d, "author");
         if (a)
             cJSON_AddItemToObject(e, "author", trim_user(a));

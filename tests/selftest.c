@@ -1549,6 +1549,73 @@ static void test_reinstall(void)
     assert(unlink(registered) == 0 && rmdir(directory) == 0);
 }
 
+// The newest event's embeds array (chat.c copy_embeds), parsed; the caller deletes the root.
+static cJSON *last_embeds(const char *message, cJSON **root)
+{
+    cJSON *m = cJSON_Parse(message);
+    assert(m);
+    chat_dispatch("MESSAGE_CREATE", m);
+    cJSON_Delete(m);
+    char *e = chat_events_json(0, 0);
+    *root = cJSON_Parse(e);
+    free(e);
+    cJSON *ev = cJSON_GetObjectItem(*root, "events");
+    return cJSON_GetObjectItem(cJSON_GetArrayItem(ev, cJSON_GetArraySize(ev) - 1), "embeds");
+}
+
+// Live messages keep their embeds whole (as history does), within the ring's bounds.
+static void test_chat_embeds(void)
+{
+    cJSON *root;
+    // An Instagram card: kept whole, pictures and provider included.
+    cJSON *em = last_embeds(
+        "{\"id\":\"60\",\"channel_id\":\"11\",\"content\":\"https://www.instagram.com/p/abc/\","
+        "\"embeds\":[{\"type\":\"rich\",\"url\":\"https://www.instagram.com/p/abc/\",\"title\":\"A post\","
+        "\"description\":\"caption\",\"provider\":{\"name\":\"Instagram\"},"
+        "\"thumbnail\":{\"url\":\"https://scontent.cdninstagram.com/v/x.jpg\","
+        "\"proxy_url\":\"https://images-ext-1.discordapp.net/external/h/https/scontent.cdninstagram.com/v/x.jpg\","
+        "\"width\":640,\"height\":640}}],\"author\":{\"id\":\"2\",\"username\":\"bob\"}}",
+        &root);
+    assert(cJSON_GetArraySize(em) == 1);
+    cJSON *first = cJSON_GetArrayItem(em, 0);
+    assert(strcmp(cJSON_GetStringValue(cJSON_GetObjectItem(first, "description")), "caption") == 0);
+    assert(strcmp(cJSON_GetStringValue(cJSON_GetObjectItem(cJSON_GetObjectItem(first, "provider"), "name")),
+                  "Instagram") == 0);
+    assert(cJSON_GetNumberValue(cJSON_GetObjectItem(cJSON_GetObjectItem(first, "thumbnail"), "width")) == 640);
+    assert(strstr(cJSON_GetStringValue(cJSON_GetObjectItem(cJSON_GetObjectItem(first, "thumbnail"), "proxy_url")),
+                  "images-ext-1"));
+    cJSON_Delete(root);
+    // No embeds: an empty array, as before.
+    em = last_embeds("{\"id\":\"61\",\"channel_id\":\"11\",\"content\":\"plain\"}", &root);
+    assert(cJSON_IsArray(em) && cJSON_GetArraySize(em) == 0);
+    cJSON_Delete(root);
+    // Ten embeds: the first CHAT_EMBEDS_MAX (6) only.
+    char many[2048] = "{\"id\":\"62\",\"channel_id\":\"11\",\"content\":\"\",\"embeds\":[";
+    for (int i = 0; i < 10; i++)
+        snprintf(many + strlen(many), sizeof many - strlen(many), "%s{\"type\":\"image\",\"title\":\"t%d\"}",
+                 i ? "," : "", i);
+    strcat(many, "]}");
+    em = last_embeds(many, &root);
+    assert(cJSON_GetArraySize(em) == 6);
+    assert(strcmp(cJSON_GetStringValue(cJSON_GetObjectItem(cJSON_GetArrayItem(em, 5), "title")), "t5") == 0);
+    cJSON_Delete(root);
+    // An oversized embed (a 20 KB description): cut to what the app draws, its picture kept.
+    const size_t cap = 24 * 1024;
+    char *big = malloc(cap);
+    assert(big);
+    int n = snprintf(big, cap, "{\"id\":\"63\",\"channel_id\":\"11\",\"content\":\"x\",\"embeds\":[{\"type\":\"article\","
+                               "\"title\":\"Big\",\"image\":{\"url\":\"https://media.discordapp.net/a.png\"},\"description\":\"");
+    memset(big + n, 'a', 20000);
+    snprintf(big + n + 20000, cap - (size_t)n - 20000, "\"}]}");
+    em = last_embeds(big, &root);
+    free(big);
+    first = cJSON_GetArrayItem(em, 0);
+    assert(cJSON_GetArraySize(em) == 1 && !cJSON_GetObjectItem(first, "description"));
+    assert(strcmp(cJSON_GetStringValue(cJSON_GetObjectItem(first, "title")), "Big") == 0);
+    assert(cJSON_GetObjectItem(cJSON_GetObjectItem(first, "image"), "url"));
+    cJSON_Delete(root);
+}
+
 int main(void)
 {
     test_reinstall();
@@ -1561,6 +1628,7 @@ int main(void)
     test_h264_packetize();
     test_chat();
     test_notify();
+    test_chat_embeds();
     test_ratelimit();
     test_ws_frame();
     test_zstream();
