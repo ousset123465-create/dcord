@@ -80,9 +80,13 @@ int ovl_lists_encode(char *out, int cap, const ovl_lists *l)
     n = put_text(one, oc, n, l->current, 23);
     n = put_char(one, oc, n, '\t');
     n = put_text(one, oc, n, l->status[0] ? l->status : "ok", 63);
-    if (l->friends > 0) { // ovl35: how many friends there are (the P records may stop short)
+    if (l->friends > 0 || l->voice_total > 0) { // ovl35: how many friends there are (the P records may stop short)
         n = put_char(one, oc, n, '\t');
         n = put_int(one, oc, n, l->friends);
+    }
+    if (l->voice_total > 0) { // ovl37: how many voice channels the server has (the V records may stop short)
+        n = put_char(one, oc, n, '\t');
+        n = put_int(one, oc, n, l->voice_total);
     }
     int full = 0;
     int at = append(out, cap, 0, one, n, &full);

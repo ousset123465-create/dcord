@@ -1894,7 +1894,7 @@ int chat_dm_channel(const char *user_id, char *out, size_t cap)
 
 int chat_lists_snapshot(const char *guild_id, ovl_lists *out)
 {
-    out->ng = out->nv = out->nf = out->nm = out->np = out->nk = out->friends = 0;
+    out->ng = out->nv = out->nf = out->nm = out->np = out->nk = out->friends = out->voice_total = 0;
     out->guild[0] = 0;
     pthread_mutex_lock(&lock);
     if (!tree) {
@@ -1946,6 +1946,7 @@ int chat_lists_snapshot(const char *guild_id, ovl_lists *out)
             if (!id || strlen(id) >= sizeof out->v[0].id)
                 continue;
             const long key = room_order(shown, c);
+            out->voice_total++; // ovl37: every one counts, kept or not (the panel says "N of M")
             if (out->nv >= OVL_MAX_CHANNELS) {
                 if (order[out->nv - 1] <= key)
                     continue; // after the last one kept

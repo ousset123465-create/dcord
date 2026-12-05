@@ -398,6 +398,28 @@ static void test_chat(void)
         dispatch("GUILD_DELETE", "{\"id\":\"950\"}");
         dispatch("GUILD_DELETE", "{\"id\":\"960\"}");
     }
+    // ovl37: a server with 230 voice channels (listed in reverse position order): the first
+    // OVL_MAX_CHANNELS (200) in Discord's order are kept, and the header counts all 230.
+    {
+        static char ev[65536];
+        int at = snprintf(ev, sizeof ev, "{\"id\":\"970\",\"owner_id\":\"1\",\"name\":\"Huge\",\"roles\":[],\"channels\":[");
+        for (int i = 229; i >= 0; i--)
+            at += snprintf(ev + at, sizeof ev - (size_t)at, "%s{\"id\":\"%d\",\"type\":2,\"name\":\"Hall %03d\",\"position\":%d}",
+                           i == 229 ? "" : ",", 971000 + i, i, i);
+        snprintf(ev + at, sizeof ev - (size_t)at, "],\"voice_states\":[]}");
+        dispatch("GUILD_CREATE", ev);
+        static ovl_lists lists, back;
+        static char feed[OVL_LISTS_MAX];
+        assert(chat_lists_snapshot("970", &lists) == 1 && lists.voice_total == 230 && lists.nv == OVL_MAX_CHANNELS);
+        for (int i = 0; i < OVL_MAX_CHANNELS; i++) {
+            char name[16];
+            snprintf(name, sizeof name, "Hall %03d", i);
+            assert(!strcmp(lists.v[i].name, name)); // positions 0..199, in order
+        }
+        assert(ovl_lists_encode(feed, sizeof feed, &lists) > 0 && ovl_lists_decode(feed, &back));
+        assert(back.nv == OVL_MAX_CHANNELS && back.voice_total == 230 && !strcmp(back.v[199].name, "Hall 199"));
+        dispatch("GUILD_DELETE", "{\"id\":\"970\"}");
+    }
 
     // Our request is accepted: friends now. Ben's request is withdrawn.
     dispatch("RELATIONSHIP_ADD", "{\"id\":\"12\",\"type\":1,\"user\":{\"id\":\"12\",\"username\":\"cy\"}}");

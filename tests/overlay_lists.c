@@ -197,8 +197,13 @@ static void limits(void)
     assert(ovl_lists_decode("L\t1\t1\t5\t\tok\nU\t\t9\t-\tX\nU\t8\t\t-\tY\nU\t8\t9\tm\tZ\n", &out) && out.nm == 1 &&
            !strcmp(out.m[0].name, "Z") && !strcmp(out.m[0].flags, "m"));
     n = ovl_lists_encode(feed, sizeof feed, &in); // in is unchanged: the next checks start from it
-    n = ovl_lists_encode(feed, 7000, &in); // a smaller buffer: friends, then servers go (48 channels take ~6.1 KB)
-    assert(n > 0 && n < 7000 && ovl_lists_decode(feed, &out));
+    // ovl37: 200 channels (~25.4 KB here) and the server's true count, which the panel shows as "N of M".
+    in.voice_total = 230;
+    n = ovl_lists_encode(feed, sizeof feed, &in);
+    assert(ovl_lists_decode(feed, &out) && out.voice_total == 230 && out.nv == OVL_MAX_CHANNELS && out.friends == 0);
+    assert(ovl_lists_decode("L\t1\t1\t5\t\tok\t3\n", &out) && out.friends == 3 && out.voice_total == 0); // an older core
+    n = ovl_lists_encode(feed, 26000, &in); // a smaller buffer: friends, then servers go
+    assert(n > 0 && n < 26000 && ovl_lists_decode(feed, &out) && out.voice_total == 230);
     assert(out.nv == OVL_MAX_CHANNELS && out.ng > 0 && out.ng < OVL_MAX_GUILDS && out.nf == 0);
     n = ovl_lists_encode(feed, 2000, &in); // smaller still: the first channels only
     assert(n > 0 && n < 2000 && ovl_lists_decode(feed, &out) && out.nv > 0 && out.nv < OVL_MAX_CHANNELS && !out.ng);

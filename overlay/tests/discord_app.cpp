@@ -1443,6 +1443,32 @@ int main(){
         assert(ncrowd==0&&focus<kTiles&&!w(row_bg[0])->visible&&!w(row_focus)->visible);
         on_gesture(oui::Gesture::ForcedClose,b);
     }
+    // ---- ovl37: a server with 130 voice channels (the cap was 48) ------------------------------------
+    {
+        reset();used=0;fake_held=0;assert(build(b));
+        std::uint64_t fr=500;on_tick(fr,b);
+        on_text("3|-|o|1||0||||0.5.5.1.0.3.1.1.1.0.0.1.1|1~~|",b);
+        std::string feed="L\t1\t0\t900\t\tok\t0\t130\nG\t900\t\t0\tBig Server\n";
+        for(int i=0;i<130;i++){char one[96];std::snprintf(one,sizeof one,"V\t%d\t0\t0\t64000\tRoom %03d\t\n",7000+i,i);feed+=one;}
+        on_lists(feed.c_str(),b);assert(vlists.nv==130&&vlists.voice_total==130&&nvrows==130);
+        on_gesture(oui::Gesture::Chord,b);set_page(3,b);for(int i=0;i<10;i++)on_tick(++fr,b);
+        assert(page==3&&shows("Big Server")&&shows("1 of 130 \xc2\xb7 Triangle: who is in")&&shows("Room 000"));
+        for(int i=1;i<130;i++){on_pad(kDown,0,0,b);assert(vsel[0]==i&&vtop[0]<=i&&i<vtop[0]+kMsgRows);}
+        assert(shows("130 of 130 \xc2\xb7 Triangle: who is in")&&shows("Room 129")&&!std::strcmp(w(mrow[3].name)->text,"Room 129"));
+        sent[0]=0;on_pad(kCross,0,0,b);assert(!std::strcmp(sent,"join 900 7129")); // the last one joins
+        for(int i=0;i<40;i++)on_pad(kL2,0,0,b); // L2: four at a time, back to the first
+        assert(vsel[0]==0&&vtop[0]==0&&shows("Room 000"));
+        on_pad(kR2,0,0,b);assert(vsel[0]==4);
+        // More than the feed carries (a 230-channel server: 200 sent): the header says so.
+        std::string big="L\t1\t0\t901\t\tok\t0\t230\nG\t901\t\t0\tHuge\n";
+        for(int i=0;i<210;i++){char one[96];std::snprintf(one,sizeof one,"V\t%d\t0\t0\t64000\tHall %03d\t\n",8000+i,i);big+=one;}
+        on_lists(big.c_str(),b);assert(vlists.nv==OVL_MAX_CHANNELS&&vlists.voice_total==230);
+        assert(shows("Joining\xe2\x80\xa6")); // the join above is still waiting for its outcome
+        for(int k=0;k<31;k++){fr+=60;on_tick(fr,b);on_text("3|-|o|1||0||||0.5.5.1.0.3.1.1.1.0.0.1.1|1~~|",b);} // it never came (the core beats meanwhile)
+        assert(open&&page==3&&!vpend[0]); // the header goes back to the list
+        assert(shows("1 of 200 \xc2\xb7 first 200 of 230 listed"));
+        on_gesture(oui::Gesture::ForcedClose,b);
+    }
     // Bounded removal of this test's own flat temporary cache .
     DIR* dir=opendir(temp_dir);assert(dir);
     for(unsigned i=0;i<256;i++){

@@ -7,9 +7,11 @@
 // lists.bin v1: tab-separated records, each ended by a newline, at most OVL_LISTS_MAX bytes. Text
 // fields have control characters (tab, newline) replaced by spaces and are cut on whole UTF-8
 // characters. Unknown record kinds are skipped by the decoder (later versions may add some).
-//   L <v=1> <rev> <guild_id> <current_channel_id> <status> <friends>   header, first, exactly one
+//   L <v=1> <rev> <guild_id> <current_channel_id> <status> <friends> <voice_total>   header, first, one
 //       status: "ok", "joining", or "error:<why>" (a join failed; shown for a few seconds)
 //       friends (ovl35, optional): how many friends the account has (the P records may be fewer)
+//       voice_total (ovl37, optional): how many voice channels guild_id has; when the V records are
+//       fewer (over OVL_MAX_CHANNELS, or cut for space) the panel says "N of M", never a silent cut
 //   V <id> <users> <limit> <bitrate> <name> <who>                  voice channels of guild_id, in order
 //       limit 0: no limit; who: the names of the people in it, comma-separated, "" when empty
 //   G <id> <icon_hash> <in_voice> <name>                           servers, in the account's order
@@ -43,8 +45,8 @@
 // writer and the reader cannot disagree (12288 before ovl35, 32768 before ovl37).
 #define OVL_LISTS_MAX 65536
 #define OVL_MAX_GUILDS 24
-#define OVL_MAX_CHANNELS 48 // the shown server's voice channels, in Discord's order (32 before ovl35)
-#define OVL_MAX_MEMBERS 96  // U records: the people in them
+#define OVL_MAX_CHANNELS 200 // the shown server's voice channels, in Discord's order (32 before ovl35, 48 in ovl35-36)
+#define OVL_MAX_MEMBERS 160  // U records: the people in them (96 before ovl37)
 #define OVL_MAX_FRIENDS 32  // F records: friends in voice (12 before ovl35)
 #define OVL_MAX_ROSTER 100  // P records: the friends list
 #define OVL_MAX_CALL 99     // K records: the people in our call (ovl37; the text line has eight)
@@ -102,6 +104,7 @@ typedef struct {
     int rev;
     char guild[24], current[24], status[72];
     int friends; // every friend of the account (the roster below may hold fewer)
+    int voice_total; // ovl37: every voice channel of guild (the V records may hold fewer); 0 unknown
     ovl_guild g[OVL_MAX_GUILDS];
     int ng;
     ovl_channel v[OVL_MAX_CHANNELS];
@@ -267,6 +270,8 @@ static inline int ovl_lists_decode(const char *feed, ovl_lists *out)
             ovl_field(&q, end, next.status, sizeof next.status);
             ovl_field(&q, end, f, sizeof f);
             next.friends = ovl_number(f); // 0 from an older core
+            ovl_field(&q, end, f, sizeof f);
+            next.voice_total = ovl_number(f); // ovl37; 0 from an older core
         } else if (kind == 'V' && next.nv < OVL_MAX_CHANNELS) {
             ovl_channel *c = &next.v[next.nv++];
             ovl_field(&q, end, c->id, sizeof c->id);

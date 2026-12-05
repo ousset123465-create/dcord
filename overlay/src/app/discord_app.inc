@@ -1289,7 +1289,9 @@ void voice_head(Builder& b,bool wait){
         if(!vlists.nv)std::snprintf(sub,sizeof sub,"Voice channels");
         else{
             const int at=nvrows?vrows[vsel[0]<nvrows?vsel[0]:nvrows-1].ch:0;
-            std::snprintf(sub,sizeof sub,"%d of %d \xc2\xb7 Triangle: who is in",at+1,vlists.nv);}}
+            // ovl37: a server with more voice channels than the feed carries says so (never a silent cut).
+            if(vlists.voice_total>vlists.nv)std::snprintf(sub,sizeof sub,"%d of %d \xc2\xb7 first %d of %d listed",at+1,vlists.nv,vlists.nv,vlists.voice_total);
+            else std::snprintf(sub,sizeof sub,"%d of %d \xc2\xb7 Triangle: who is in",at+1,vlists.nv);}}
     else std::snprintf(sub,sizeof sub,"Cross shows a server's channels");
     b.set_text(head_title,title);b.set_text(head_sub,sub);
     art(b,head_icon,vmode==1?"hash_icon":"headphones");
@@ -1479,7 +1481,7 @@ void profile_pad(std::uint32_t down,Builder& b){
 void activity_pad(std::uint32_t down,Builder& b){
     if(prof[0]){profile_pad(down,b);return;}
     const int n=vlists.nf;
-    const int move=((down&kDown)?1:0)-((down&kUp)?1:0);
+    const int move=((down&kDown)?1:0)-((down&kUp)?1:0)+((down&kR2)?kMsgRows:0)-((down&kL2)?kMsgRows:0);
     if(move&&n){
         const int to=asel+move<0?0:asel+move>=n?n-1:asel+move;
         if(to!=asel){asel=to;std::snprintf(asel_id,sizeof asel_id,"%s",vlists.f[asel].user);render(b);}}
@@ -1525,7 +1527,7 @@ int friends_rows(Builder& b){
 void friends_pad(std::uint32_t down,Builder& b){
     if(prof[0]){profile_pad(down,b);return;}
     const int n=vlists.np;
-    const int move=((down&kDown)?1:0)-((down&kUp)?1:0);
+    const int move=((down&kDown)?1:0)-((down&kUp)?1:0)+((down&kR2)?kMsgRows:0)-((down&kL2)?kMsgRows:0);
     if(move&&n){
         const int to=fsel+move<0?0:fsel+move>=n?n-1:fsel+move;
         if(to!=fsel){fsel=to;std::snprintf(fsel_id,sizeof fsel_id,"%s",vlists.p[fsel].user);render(b);}}
@@ -2480,7 +2482,7 @@ void voice_pad(std::uint32_t down,Builder& b){
     if(down&kSquare){vmode=(vmode+1)%kVoiceModes;render(b);return;}
     if(voice_tree_pad(down,b))return;
     const int n=vcount();int& sel=vsel[vmode];
-    const int move=((down&kDown)?1:0)-((down&kUp)?1:0);
+    const int move=((down&kDown)?1:0)-((down&kUp)?1:0)+((down&kR2)?kMsgRows:0)-((down&kL2)?kMsgRows:0); // ovl37: L2/R2 a page
     if(move&&n){
         const int to=sel+move<0?0:sel+move>=n?n-1:sel+move;
         if(to!=sel){
