@@ -4,7 +4,7 @@
 // emoji with its variation selector, a skin tone, a ZWJ family or profession, a flag, a keycap,
 // a tag flag, a letter with a combining accent - and what remains is always valid UTF-8. Both
 // ways of erasing are driven: a hardware keyboard's '\b' and Square on the controller. The
-// character counter (full(), Discord's 2000) counts clusters, and a long run of flags or emoji
+// character counter (full(), Discord's 2000) counts code points as the server does, and a long run of flags or emoji
 // erases one at a time.
 #include "../app/src/screens/keyboard.cpp"
 
@@ -165,18 +165,19 @@ int main()
         std::printf("%s %-34s        -> %d presses\n", ok ? "PASS" : "FAIL", "30 toned thumbs, one press each", presses);
         failures += !ok;
     }
-    // The character counter: Discord's limit is 2000 characters; a toned emoji is one.
+    // The character counter: Discord's limit is 2000 code points, as the server counts them;
+    // a toned emoji is two (thumb + tone), so 1000 of them fill the field.
     {
         Rig rig;
         std::string text;
-        for (int i = 0; i < 1999; ++i)
+        for (int i = 0; i < 999; ++i)
             text += "\xF0\x9F\x91\x8D\xF0\x9F\x8F\xBD";
         rig.keys.set_text(text);
-        rig.keys.insert("\xF0\x9F\x91\x8D\xF0\x9F\x8F\xBD"); // the 2000th fits
+        rig.keys.insert("\xF0\x9F\x91\x8D\xF0\x9F\x8F\xBD"); // code points 1999 and 2000 fit
         rig.keys.insert("a");                                  // the 2001st does not
-        const bool ok = rig.keys.text().size() == 2000 * 8;
-        std::printf("%s %-34s        -> %zu bytes (want %d)\n", ok ? "PASS" : "FAIL", "counter counts clusters",
-                    rig.keys.text().size(), 2000 * 8);
+        const bool ok = rig.keys.text().size() == 1000 * 8;
+        std::printf("%s %-34s        -> %zu bytes (want %d)\n", ok ? "PASS" : "FAIL", "counter counts code points",
+                    rig.keys.text().size(), 1000 * 8);
         failures += !ok;
     }
     // At the limit a hardware keyboard's bytes arrive one by one: a letter is taken whole or not at all.

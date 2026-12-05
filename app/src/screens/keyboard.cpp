@@ -95,6 +95,15 @@ bool awaits_continuation(const std::string &text)
     return tail < need;
 }
 
+// Unicode code points: every byte that is not a UTF-8 continuation byte starts one.
+std::size_t code_point_count(const std::string &text)
+{
+    std::size_t n = 0;
+    for (const char c : text)
+        n += (static_cast<unsigned char>(c) & 0xc0) != 0x80;
+    return n;
+}
+
 } // namespace
 
 void Keyboard::open(const std::string &title, const std::string &initial)
@@ -110,8 +119,10 @@ void Keyboard::open(const std::string &title, const std::string &initial)
 
 bool Keyboard::full() const
 {
-    // Characters as a person counts them: an emoji with its tone or joined parts is one.
-    return discord::grapheme_count(text_) >= 2000;
+    // Discord's 2000 counts code points, not what a person sees as one character: a toned
+    // emoji is two, a ZWJ family several. Counted the server's way so a full field is never
+    // refused on send. (Erase still takes a whole cluster at a time.)
+    return code_point_count(text_) >= 2000;
 }
 
 void Keyboard::erase()
