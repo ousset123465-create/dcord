@@ -20,6 +20,7 @@
 #include "broadcast.h"
 #include "controller_voice.h"
 #include "chat.h"
+#include "elf_send.h"
 #include "headset.h"
 #include "prefs.h"
 #include "audio_route.h"
@@ -1603,26 +1604,27 @@ static void send_text(const char *text, const char *target)
 
 static uint64_t launched_at;
 static volatile int reloading;
-// A payload from the app's assets to elfldr.
+// A payload from the app's assets to elfldr, streamed whatever its size (elf_send.h). Until ovl35
+// this read the file into a 1 MiB buffer and sent nothing past it: the 1,065,744-byte ovl35
+// overlay service never loaded ("(0 of 1048576 bytes)").
 static void send_elf(const char *path)
 {
-    FILE *f = fopen(path, "rb");
-    if (!f)
+    const size_t want = elf_send_size(path);
+    if (!want) {
+        LOG("overlay: %s is missing or empty, not sent", path);
         return;
-    static char elf[1 << 20];
-    const size_t n = fread(elf, 1, sizeof elf, f);
-    fclose(f);
+    }
     const int fd = socket(AF_INET, SOCK_STREAM, 0);
     if (fd < 0)
         return;
     struct sockaddr_in to = {.sin_len = sizeof to, .sin_family = AF_INET, .sin_port = htons(9021)}; // elfldr
     to.sin_addr.s_addr = htonl(INADDR_LOOPBACK);
-    size_t sent = 0;
-    if (n > 0 && n < sizeof elf && connect(fd, (struct sockaddr *)&to, sizeof to) == 0)
-        for (ssize_t w; sent < n && (w = send(fd, elf + sent, n - sent, 0)) > 0;)
-            sent += (size_t)w;
+    size_t size = want, sent = 0;
+    int rc = -1;
+    if (connect(fd, (struct sockaddr *)&to, sizeof to) == 0)
+        rc = elf_send_file(path, fd, &size, &sent);
     close(fd);
-    LOG("overlay: sent %s to elfldr (%zu of %zu bytes)", path, sent, n);
+    LOG("overlay: sent %s to elfldr (%zu of %zu bytes)%s", path, sent, size, rc ? " FAILED" : "");
 }
 
 // The overlay service (overlay/, built into the app), when Settings have it on. A second

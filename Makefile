@@ -226,7 +226,7 @@ test: $(HOST_BUILD)/png-decode-test $(HOST_BUILD)/sdp-server-test $(HOST_BUILD)/
 		$(HOST_BUILD)/voice-recovery-test $(HOST_BUILD)/voice-dave-readd-test $(HOST_BUILD)/voice-stress-test $(HOST_BUILD)/audio-pacing-test $(HOST_BUILD)/stream-resume-test $(HOST_BUILD)/voice-wants-test $(HOST_BUILD)/video-live-test $(HOST_BUILD)/call-layout-test $(HOST_BUILD)/video-watch-test $(HOST_BUILD)/video-policy-test $(HOST_BUILD)/video-focus-test $(HOST_BUILD)/video-badge-test $(HOST_BUILD)/ui-batch-test \
 		$(HOST_BUILD)/video-orient-test $(HOST_BUILD)/stream-watch-test $(HOST_BUILD)/chat-video-dates-test $(HOST_BUILD)/hub-perf-test \
 		$(HOST_BUILD)/pcm-clients-test $(HOST_BUILD)/pcm-engine-test $(HOST_BUILD)/controller-prefs-test $(HOST_BUILD)/audio-route-test \
-		$(HOST_BUILD)/usb-owner-test $(HOST_BUILD)/headset-volume-test $(HOST_BUILD)/overlay-lists-test $(HOST_BUILD)/mic-agc-test $(HOST_BUILD)/bt-profile-test $(HOST_BUILD)/resample-test $(HOST_BUILD)/usb-headset-test $(HOST_BUILD)/call-mix-test $(HOST_BUILD)/uac-desc-test \
+		$(HOST_BUILD)/usb-owner-test $(HOST_BUILD)/headset-volume-test $(HOST_BUILD)/overlay-lists-test $(HOST_BUILD)/elf-send-test $(HOST_BUILD)/mic-agc-test $(HOST_BUILD)/bt-profile-test $(HOST_BUILD)/resample-test $(HOST_BUILD)/usb-headset-test $(HOST_BUILD)/call-mix-test $(HOST_BUILD)/uac-desc-test \
 		$(HOST_BUILD)/ds5-usb-test $(HOST_BUILD)/web-test $(HOST_BUILD)/gateway-test $(HOST_BUILD)/net-timeout-test $(HOST_BUILD)/core-exit-test $(HOST_BUILD)/fatal-teardown-test $(HOST_BUILD)/vdec-probe-test $(HOST_BUILD)/vdec-hw-test $(HOST_BUILD)/yuv-video-test $(HOST_BUILD)/core-data-test $(HOST_BUILD)/update-test $(HOST_DAVE_TEST) $(HOST_VDEC_TEST) \
 		$(HOST_BUILD)/golive-opus-test $(HOST_BUILD)/voice-note-test $(HOST_BUILD)/game-audio-test $(HOST_BUILD)/game-audio-tsan-test $(HOST_BUILD)/capture-test $(HOST_BUILD)/capture-io-test capture-test controller-audio-test
 	./$(HOST_BUILD)/png-decode-test
@@ -236,6 +236,7 @@ test: $(HOST_BUILD)/png-decode-test $(HOST_BUILD)/sdp-server-test $(HOST_BUILD)/
 	./$(HOST_BUILD)/pcm-clients-test
 	./$(HOST_BUILD)/headset-volume-test
 	./$(HOST_BUILD)/overlay-lists-test
+	./$(HOST_BUILD)/elf-send-test
 	./$(HOST_BUILD)/mic-agc-test
 	./$(HOST_BUILD)/aacp-control-test
 	./$(HOST_BUILD)/bt-profile-test
@@ -340,6 +341,12 @@ $(HOST_BUILD)/pcm-clients-test: tests/pcm_clients.c src/pcm_clients.h
 $(HOST_BUILD)/headset-volume-test: tests/headset_volume.c src/headset_volume.h
 	@mkdir -p $(@D)
 	$(HOST_CC) $(HOST_SAN_FLAGS) -std=gnu11 -Wall -Wextra -Werror -g $(HOST_LEGACY_ASAN) -o $@ $< -lm $(HOST_LDFLAGS)
+
+# The core's payload upload to elfldr (src/elf_send.h): any size, every byte (ovl36; the old 1 MiB buffer kept
+# the ovl35 overlay from loading). The build also runs it on the real overlay ELFs.
+$(HOST_BUILD)/elf-send-test: tests/elf_send.c src/elf_send.h
+	@mkdir -p $(@D)
+	$(HOST_CC) $(HOST_SAN_FLAGS) -std=gnu11 -Wall -Wextra -Werror -g $(HOST_LEGACY_ASAN) -o $@ tests/elf_send.c -lpthread $(HOST_LDFLAGS)
 
 # The overlay's Voice tab module alone: no core, no dependencies (docs/OVERLAY-CHANNELS.md).
 $(HOST_BUILD)/overlay-lists-test: tests/overlay_lists.c src/overlay_lists.c src/overlay_lists.h
