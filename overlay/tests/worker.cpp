@@ -580,6 +580,28 @@ int main(){
     // Input mode run(): hooks cannot prepare against the fake query, refusal stays clean.
     {scenario=0;reset_runtime();bind();request.mode=Mode::Input;
         State result=run();assert(result==State::Refused);assert(attaches==1&&detaches==1);}
+    // ovl37: every label's text goes through the PS5 system fonts' fallback (src/glyph_cover.h).
+    {
+        const char* ascii="Raid Night 12:00";assert(label_text(ascii)==ascii); // ASCII: untouched, no copy
+        assert(!std::strcmp(label_text("\xf0\x9d\x93\x9c\xf0\x9d\x93\xb2\xf0\x9d\x93\xb4\xf0\x9d\x93\xaa"),"Mika")); // script letters
+        assert(!std::strcmp(label_text("\xf0\x9d\x90\x81\xf0\x9d\x90\xa8\xf0\x9d\x90\xa5\xf0\x9d\x90\x9d 1"),"Bold 1"));
+        assert(!std::strcmp(label_text("\xe2\x84\x82" "ool \xe2\x91\xa0"),"Cool \xe2\x91\xa0")); // double-struck C (not drawn); circled 1 (drawn: kept)
+        assert(glyph_drawn(0x2460)&&!glyph_drawn(0x2102)&&!glyph_drawn(0x1D4DC)&&glyph_drawn(0x25A1)); // from the real cmaps
+        const char* drawn="Caf\xc3\xa9 \xe6\x97\xa5\xe6\x9c\xac \xd0\x93\xd0\xbe \xf0\x9f\x8e\xae \xea\xb0\x80";
+        assert(!std::strcmp(label_text(drawn),drawn)); // accents, CJK, Cyrillic, an emoji, Hangul: as sent
+        const char* family="\xf0\x9f\x91\xa8\xe2\x80\x8d\xf0\x9f\x91\xa9\xef\xb8\x8f";
+        assert(!std::strcmp(label_text(family),family)); // the joiner and the variation selector stay
+        assert(!std::strcmp(label_text("\xd7\xa9\xd7\x9c\xd7\x95\xd7\x9d"),"\xe2\x96\xa1\xe2\x96\xa1\xe2\x96\xa1\xe2\x96\xa1")); // Hebrew: boxes
+        assert(!std::strcmp(label_text("a\xcc\xb7\xcd\x88" "b"),"ab")); // undrawn combining marks go, the letters stay
+        assert(!std::strcmp(label_text("x\xff y"),"x? y"));       // ill-formed first (utf8_safe), then the fonts
+        const unsigned before=glyph_noted;label_text("\xd7\xa9");label_text("\xd7\xa9");assert(glyph_noted<=before+1); // noted once
+        // Never longer than the input, whatever it holds; every output well-formed.
+        std::string mix;for(int i=0;i<300;i++)mix+="\xf0\x9d\x93\x9c\xd7\xa9\xcc\xb7\xe6\x97\xa5";
+        const char* out=label_text(mix.c_str());assert(std::strlen(out)<=mix.size()&&utf8_valid(out));
+        // The panel's own symbols are all in the fonts (the dot, the ellipsis, the dash, arrows, currency).
+        const char* own[]={"\xc2\xb7","\xe2\x80\xa6","\xe2\x80\x93","\xe2\x86\x91","\xe2\x86\x93","\xe2\x80\xb9","\xe2\x80\xba","\xe2\x82\xac","\xc2\xa3","\xe2\x96\xa1"};
+        for(const char* s:own)assert(!std::strcmp(label_text(s),s));
+    }
     std::puts("PASS: fake Mono resolution/signature failures, thread detach, Update pass-through, bounded probes,"
               " GC roots, widget create/rollback/remove lifecycle, handle release, stop-before-create,"
               " pad/share pass-through and gestures; no console calls");

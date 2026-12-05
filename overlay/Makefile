@@ -15,7 +15,7 @@ CC_PS5 := $(SDK)/bin/prospero-clang
 PREFIX_MAP := -ffile-prefix-map=$(abspath ..)=/build
 export LLVM_CONFIG
 HASH_SOURCES := src/core/hook_diagnostics.hpp src/core/worker.cpp src/core/pad_handled.hpp src/core/relay_worker.inc src/core/relay_audio.hpp ../src/voice_relay.h src/core/protocol.hpp src/core/hook.hpp src/core/parent.cpp src/core/log_rotation.hpp \
-             src/app/overlay_ui.hpp src/app/overlay_buttons.hpp ../src/settings_help.h ../src/settings_help_lookup.h ../src/overlay_lists.h ../src/utf8_safe.h src/app/overlay_app.cpp src/app/discord_app.inc src/app/live_pill.hpp vendor/shellui-loader/prologue.hpp
+             src/app/overlay_ui.hpp src/app/overlay_buttons.hpp ../src/settings_help.h ../src/settings_help_lookup.h ../src/overlay_lists.h ../src/utf8_safe.h ../src/glyph_cover.h src/app/overlay_app.cpp src/app/discord_app.inc src/app/live_pill.hpp vendor/shellui-loader/prologue.hpp
 LAB_SOURCES := $(filter-out src/app/discord_app.inc,$(HASH_SOURCES)) src/app/pill_lab.inc src/app/pill_lab_model.hpp
 LAB_BUILD_ID := $(shell cat $(LAB_SOURCES) | sha256sum | cut -c1-16)
 BUILD_ID := $(shell cat $(HASH_SOURCES) | sha256sum | cut -c1-16)

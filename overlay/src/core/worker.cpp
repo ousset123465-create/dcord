@@ -11,6 +11,7 @@
 #include "../app/overlay_app.cpp"
 #include "../../../src/utf8_safe.h" // ovl35: every label's text well-formed before mono_string_new
 #include "../../../src/overlay_lists.h" // ovl37: OVL_LISTS_MAX, lists.bin's size on both sides
+#include "../../../src/glyph_cover.h"   // ovl37: what the PS5 system fonts draw, and the fallback for the rest
 #include <atomic>
 #include <cmath>
 #include <cstdarg>
@@ -423,13 +424,30 @@ void style_label(void* label,float height,int weight=0){
 // ovl35: a label's text as Mono can take it. mono_string_new refuses ill-formed UTF-8 (the label then
 // kept its old text); such text is cleaned by src/utf8_safe.h's rule (a cut character dropped, any
 // other bad byte '?') and the first few are noted. UI thread only (the static buffer).
+// ovl37: then src/glyph_cover.h's fallback for code points the PS5 system fonts cannot draw (a fancy
+// letter becomes its plain one, an undrawn combining mark goes, anything else is a white square), and
+// the first 16 different such code points are noted in overlay-worker.log ("GLYPH U+1D4DC ...").
 std::atomic<unsigned> label_text_cleaned{0};
+unsigned glyph_noted=0;uint32_t glyph_seen[16]{}; // UI thread only
 const char* label_text(const char* text){
-    if(!text||utf8_valid(text))return text;
-    static char clean[8192];
-    utf8_copy(clean,sizeof clean,text,sizeof clean-1,0);
-    if(label_text_cleaned.fetch_add(1,std::memory_order_relaxed)<3)note("UI label text was not UTF-8: cleaned");
-    return clean;
+    if(!text)return text;
+    const char* t=text;
+    if(!utf8_valid(text)){
+        static char clean[8192];
+        utf8_copy(clean,sizeof clean,text,sizeof clean-1,0);
+        if(label_text_cleaned.fetch_add(1,std::memory_order_relaxed)<3)note("UI label text was not UTF-8: cleaned");
+        t=clean;}
+    const unsigned char* p=reinterpret_cast<const unsigned char*>(t);
+    while(*p&&*p<0x80)++p;
+    if(!*p)return t; // ASCII: every font draws it
+    static char shown[8192];glyph_report rep{};
+    glyph_fallback(shown,sizeof shown,t,&rep);
+    if(rep.first&&glyph_noted<16){
+        bool seen=false;for(unsigned i=0;i<glyph_noted;i++)seen|=glyph_seen[i]==rep.first;
+        if(!seen){glyph_seen[glyph_noted++]=rep.first;
+            note("GLYPH U+%04X is in no PS5 system font: label had %u replaced, %u shown as a box, %u marks dropped",
+                 unsigned(rep.first),rep.mapped,rep.boxed,rep.dropped);}}
+    return shown;
 }
 void* engine_add_label(void*,void* parent,const oui::Rect* r,const char* text){
     hook_diag::Scope diagnostic(hook_diag::add_label);
