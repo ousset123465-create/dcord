@@ -10,6 +10,7 @@
 #include "../app/overlay_buttons.hpp"
 #include "../app/overlay_app.cpp"
 #include "../../../src/utf8_safe.h" // ovl35: every label's text well-formed before mono_string_new
+#include "../../../src/overlay_lists.h" // ovl37: OVL_LISTS_MAX, lists.bin's size on both sides
 #include <atomic>
 #include <cmath>
 #include <cstdarg>
@@ -126,7 +127,7 @@ std::uint32_t app_handle=0,root_scene_handle=0,scene_handle=0,scene_root_handle=
 bool removal_requested=false,cleanup_retry_used=false;
 constexpr std::size_t text_limit=2048;      // text.bin, bytes
 constexpr std::size_t chat_limit=16384;     // chat.bin, bytes
-constexpr std::size_t lists_limit=32768;    // lists.bin, bytes (src/overlay_lists.h OVL_LISTS_MAX; 12288 before ovl35)
+constexpr std::size_t lists_limit=OVL_LISTS_MAX; // lists.bin, bytes: the writer's own constant (ovl37; 32768 in ovl35-36)
 char last_text[text_limit]{};                // UI thread only
 char last_chat[chat_limit]{};                // UI thread only
 char last_lists[lists_limit]{};              // UI thread only

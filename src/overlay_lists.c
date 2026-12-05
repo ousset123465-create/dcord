@@ -1,5 +1,5 @@
 // SPDX-License-Identifier: AGPL-3.0-or-later
-// lists.bin v1 (with ovl35's U records), the overlay's join-with-rollback and its command arguments (overlay_lists.h).
+// lists.bin v1 (with ovl35's U and P records, ovl37's K records), the overlay's join-with-rollback and its command arguments (overlay_lists.h).
 // Pure C: no other part of the core, so tests/overlay_lists.c builds it alone.
 #include "overlay_lists.h"
 #include "utf8_safe.h"
@@ -89,6 +89,23 @@ int ovl_lists_encode(char *out, int cap, const ovl_lists *l)
     if (full) {
         out[0] = 0;
         return 0; // not even the header
+    }
+    // ovl37: our call's people, first after the header (what the call page lists).
+    for (int i = 0; !full && i < l->nk && i < OVL_MAX_CALL; i++) {
+        const ovl_caller *k = &l->k[i];
+        n = put_kind(one, oc, 'K');
+        n = put_text(one, oc, n, k->user, 23);
+        n = put_char(one, oc, n, '	');
+        n = put_text(one, oc, n, k->flags[0] ? k->flags : "-", 3);
+        n = put_char(one, oc, n, '	');
+        n = put_int(one, oc, n, k->volume < 0 ? 0 : k->volume > 200 ? 200 : k->volume);
+        n = put_char(one, oc, n, '	');
+        n = put_char(one, oc, n, k->muted ? '1' : '0');
+        n = put_char(one, oc, n, '	');
+        n = put_text(one, oc, n, k->avatar, 63);
+        n = put_char(one, oc, n, '	');
+        n = put_text(one, oc, n, k->name, 47);
+        at = append(out, cap, at, one, n, &full);
     }
     for (int i = 0; !full && i < l->nv && i < OVL_MAX_CHANNELS; i++) {
         const ovl_channel *c = &l->v[i];

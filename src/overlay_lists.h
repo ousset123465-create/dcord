@@ -20,13 +20,17 @@
 //       first six fields only.
 //   U <channel_id> <user_id> <flags> <name>                        ovl35: who is in each V channel, in the
 //       channel's join order. flags: m muted, d deafened, - neither; then L Go Live, C camera (optional)
+//   K <user_id> <flags> <volume> <muted_for_me> <avatar_key> <name>   ovl37: everyone in our call but us,
+//       in the call's join order (the core's text line carries eight at most). flags as U; volume 0..200
+//       (this console's playback of them, user_audio.h; 100 as received), muted_for_me 0 or 1. Only while
+//       in a call. Talking is not here (it changes several times a second): the text line has it.
 //   P <user_id> <status> <flags> <dm_channel|0> <avatar_key> <name> <activity> <custom>   ovl35: every
 //       friend, in the Friends tab's order (the core sorts: online and recently messaged first, then the
 //       rest online, then offline). status: o online, i idle, d do not disturb, f offline. flags: r a
 //       recent DM, c a call going on in our DM, v in voice somewhere (an F record says where).
-// The encoder writes L, then V, U, G, F and P records while they fit: when space runs out the
-// friends list goes first, then the friends in voice, the servers, the people, never the header.
-// Older panels skip U and P (unknown kinds).
+// The encoder writes L, then K, V, U, G, F and P records while they fit: when space runs out the
+// friends list goes first, then the friends in voice, the servers, the people, the channels, never the
+// header or our own call. Older panels skip U, K and P (unknown kinds).
 #pragma once
 #include <stddef.h>
 #include <stdint.h>
@@ -35,12 +39,15 @@
 #include "utf8_safe.h" // ovl35: every decoded field is well-formed UTF-8
 
 #define OVL_LISTS_VERSION 1
-#define OVL_LISTS_MAX 32768 // bytes of lists.bin; the overlay worker reads no more (12288 before ovl35)
+// Bytes of lists.bin. The overlay worker's read limit IS this constant (worker.cpp lists_limit), so the
+// writer and the reader cannot disagree (12288 before ovl35, 32768 before ovl37).
+#define OVL_LISTS_MAX 65536
 #define OVL_MAX_GUILDS 24
 #define OVL_MAX_CHANNELS 48 // the shown server's voice channels, in Discord's order (32 before ovl35)
 #define OVL_MAX_MEMBERS 96  // U records: the people in them
 #define OVL_MAX_FRIENDS 32  // F records: friends in voice (12 before ovl35)
 #define OVL_MAX_ROSTER 100  // P records: the friends list
+#define OVL_MAX_CALL 99     // K records: the people in our call (ovl37; the text line has eight)
 #define OVL_RECENT_DAYS 14  // a DM with a message this recent is "recently contacted"
 #define OVL_JOIN_TIMEOUT_MS 25000 // voice.c gives up a join after 20 s: its reason normally comes first
 
@@ -69,6 +76,17 @@ typedef struct {
     char server[64], chan_name[64];        // "" when not known (a DM call, a hidden channel)
 } ovl_friend;
 
+// One person in our call (K, ovl37).
+typedef struct {
+    char user[24];
+    char flags[4];  // as ovl_member's
+    int volume;     // 0..200 %, this console's playback of them
+    int muted;      // muted for me
+    char avatar[64];
+    char ahash[40]; // core only (not on the wire): the avatar hash
+    char name[48];
+} ovl_caller;
+
 // One friend in the friends list (P).
 typedef struct {
     char user[24];
@@ -94,6 +112,8 @@ typedef struct {
     int nm;
     ovl_person p[OVL_MAX_ROSTER];
     int np;
+    ovl_caller k[OVL_MAX_CALL]; // ovl37: our call (empty when not in one)
+    int nk;
 } ovl_lists;
 
 #ifdef __cplusplus
@@ -291,6 +311,20 @@ static inline int ovl_lists_decode(const char *feed, ovl_lists *out)
             ovl_field(&q, end, m->name, sizeof m->name);
             if (!m->channel[0] || !m->user[0])
                 next.nm--;
+        } else if (kind == 'K' && next.nk < OVL_MAX_CALL) {
+            ovl_caller *x = &next.k[next.nk++];
+            ovl_field(&q, end, x->user, sizeof x->user);
+            ovl_field(&q, end, x->flags, sizeof x->flags);
+            ovl_field(&q, end, f, sizeof f);
+            x->volume = f[0] ? ovl_number(f) : 100;
+            if (x->volume > 200)
+                x->volume = 200;
+            ovl_field(&q, end, f, sizeof f);
+            x->muted = f[0] == '1';
+            ovl_field(&q, end, x->avatar, sizeof x->avatar);
+            ovl_field(&q, end, x->name, sizeof x->name);
+            if (!x->user[0])
+                next.nk--;
         } else if (kind == 'P' && next.np < OVL_MAX_ROSTER) {
             ovl_person *x = &next.p[next.np++];
             ovl_field(&q, end, x->user, sizeof x->user);

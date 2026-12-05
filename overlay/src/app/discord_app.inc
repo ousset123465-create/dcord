@@ -363,6 +363,36 @@ char prof[24]=""; // the friend whose profile shows ("" none)
 constexpr int kFriendsPage=5;
 int fsel=0,ftop=0; char fsel_id[24]="";
 char fnote[72]=""; std::uint64_t fnote_until=0; // "Calling Mira..." and the like, under the title for a few seconds
+// ovl37: the call page lists EVERYONE in the call. The core's line carries eight people at most (it has
+// the talking flags); lists.bin's K records carry all of them (up to OVL_MAX_CALL) with this console's
+// volume and "muted for me". crowd is the K list with the line's talking flags merged in, or the line's
+// people when there are no K records (an older core, lists.bin not read yet). The rows are a window of
+// kRows over it (ptop: the first one shown); every person can take the focus (focus kTiles + index).
+struct Caller { Person p; int volume=100; bool muted_me=false; };
+Caller crowd[OVL_MAX_CALL]; int ncrowd=0;
+int ptop=0;       // the first person row shown
+int tile_last=0;  // the tile the focus left to go up into the people (Down past the last one comes back)
+int stick_y=0;    // the stick's last vertical direction: -1 up, 1 down, 0 at rest
+void build_crowd(){
+    ncrowd=0;
+    if(st.state!='c'&&st.state!='j')return;
+    if(lists_ok&&vlists.nk>0){
+        for(int i=0;i<vlists.nk&&ncrowd<OVL_MAX_CALL;i++){
+            const ovl_caller& k=vlists.k[i];Caller& c=crowd[ncrowd++];c=Caller{};
+            std::snprintf(c.p.id,sizeof c.p.id,"%s",k.user);
+            std::snprintf(c.p.avatar,sizeof c.p.avatar,"%s",k.avatar);
+            std::snprintf(c.p.name,sizeof c.p.name,"%s",k.name);
+            const MediaFlags f=decode_person_flags(k.flags);
+            c.p.flag=f.base=='m'||f.base=='d'?f.base:'-';c.p.live=f.live;c.p.cam=f.cam;
+            c.volume=k.volume;c.muted_me=k.muted!=0;
+            for(int j=0;j<st.count;j++)if(!std::strcmp(st.people[j].id,k.user)){ // the line is newer on talking
+                if(st.people[j].flag=='t')c.p.flag='t';
+                if(!c.p.avatar[0])std::snprintf(c.p.avatar,sizeof c.p.avatar,"%s",st.people[j].avatar);
+                break;}
+        }
+        return;}
+    for(int i=0;i<st.count&&ncrowd<OVL_MAX_CALL;i++){Caller& c=crowd[ncrowd++];c=Caller{};c.p=st.people[i];}
+}
 
 // The panel.
 char timer_shown[16]="\x01"; // the timer's text now
@@ -1645,34 +1675,61 @@ void place_live(Builder& b){
     if(live_mic)b.set_rect(live_mic,layout.mic);
 }
 
-// The call page's focus: the tiles (0..kTiles-1), then the people shown with a stream or a camera
-// (top to bottom). Without any, the cycle is the four tiles as before.
-int media_rows(int* rows){
-    if(st.state!='c'&&st.state!='j')return 0;
-    int n=0;
-    for(int i=0;i<st.count&&i<kRows;i++)if(st.people[i].live||st.people[i].cam){if(rows)rows[n]=i;++n;}
-    return n;
-}
+// The call page's focus: the tiles (0..kTiles-1), or a person of the call, any of them (ovl37: kTiles +
+// their index in crowd; before, only the people with a stream or a camera in the four rows shown).
 int focused_row(){
     if(focus<kTiles)return -1;
-    int rows[kRows];const int n=media_rows(rows);
-    return focus-kTiles<n?rows[focus-kTiles]:-1;
+    const int i=focus-kTiles;
+    return i<ncrowd?i:-1;
 }
-const char* focused_media_user(){const int r=focused_row();return r>=0?st.people[r].id:nullptr;}
-// After a new line: the focus goes back onto the same person wherever their row is now (ovl35). The
-// core keeps the call's order stable, so this only matters when someone joins or leaves above them.
-// Gone, or no longer streaming: back to the first tile, as before.
-void refocus_person(const char* user){
-    int rows[kRows];const int n=media_rows(rows);
-    for(int i=0;i<n;i++)if(!std::strcmp(st.people[rows[i]].id,user)){focus=kTiles+i;return;}
-    if(focus>=kTiles)focus=0;
+const char* focused_person_user(){const int r=focused_row();return r>=0?crowd[r].p.id:nullptr;}
+const char* focused_media_user(){const int r=focused_row();return r>=0&&(crowd[r].p.live||crowd[r].p.cam)?crowd[r].p.id:nullptr;}
+// The four-row window keeps the focused person inside it, and never shows past the last person.
+void person_window(){
+    const int r=focused_row();
+    if(r>=0){if(r<ptop)ptop=r;if(r>=ptop+kRows)ptop=r-kRows+1;}
+    const int last_top=ncrowd>kRows?ncrowd-kRows:0;
+    if(ptop>last_top)ptop=last_top;
+    if(ptop<0)ptop=0;
+}
+// After a new line or list: the focus goes back onto the same person wherever their row is now (ovl35).
+// The core keeps the call's order stable, so this only matters when someone joins or leaves above them.
+// They left: the person now in their place (the list closes up), or the tiles when nobody is left.
+void refocus_person(const char* user,int was){
+    for(int i=0;i<ncrowd;i++)if(!std::strcmp(crowd[i].p.id,user)){focus=kTiles+i;person_window();return;}
+    if(focus>=kTiles)focus=ncrowd?kTiles+(was<ncrowd?was:ncrowd-1):tile_last;
+    person_window();
+}
+// Up and Down on the call page (ovl37): through the people, and below the last one to the tiles. From
+// the tiles, Up goes to the bottom row shown. by: rows (L2/R2: a page of four).
+bool move_person(int by){
+    if(focus<kTiles){
+        if(by>0||!ncrowd)return false;
+        tile_last=focus;
+        const int bottom=(ptop+kRows<ncrowd?ptop+kRows:ncrowd)-1;
+        const int to=bottom+by+1;
+        focus=kTiles+(to<0?0:to);person_window();return true;}
+    int to=focus-kTiles+by;
+    if(to>=ncrowd&&by>1&&focus-kTiles<ncrowd-1)to=ncrowd-1; // a page down stops on the last person
+    else if(to>=ncrowd){focus=tile_last;return true;}     // below the last person: the tiles
+    if(to<0)to=0;
+    if(to==focus-kTiles)return false;
+    focus=kTiles+to;person_window();return true;
+}
+// The note under a person's name: LIVE / CAM, and this console's own playback of them.
+void person_note(const Caller& c,char* out,std::size_t cap){
+    const char* media=media_badge(c.p);
+    char mine[24]="";
+    if(c.muted_me)std::snprintf(mine,sizeof mine,"Muted for you");
+    else if(c.volume!=100)std::snprintf(mine,sizeof mine,"Volume %d%%",c.volume);
+    std::snprintf(out,cap,"%s%s%s",media,media[0]&&mine[0]?" \xc2\xb7 ":"",mine);
 }
 bool overlay_video_on(){return st.set[kOverlayVideo]==1;}
 
 // "Watch in app": nothing plays here. A short note in the row, and an overlay.log line.
 void render(Builder& b);
 void watch_in_app(int r,Builder& b){
-    const Person& p=st.people[r];
+    const Person& p=crowd[r].p;
     std::snprintf(watch_user,sizeof watch_user,"%s",p.id);
     watch_until=b.now_ms()+kWatchMs;if(!watch_until)watch_until=1;
     char line[160];
@@ -1788,38 +1845,42 @@ void render(Builder& b){
             timer_w=0;for(const char* c=st.timer;*c;c++)timer_w+=*c==':'?7:14; // until measured: 25 px digits
             place_timer(b);}}
     show(b,timer_probe,call_page&&in_call);
+    // The people: a window of kRows over everyone in the call (ovl37), the focused one always inside it.
+    if(focus>=kTiles&&(!in_call||focus-kTiles>=ncrowd))focus=in_call&&ncrowd?kTiles+ncrowd-1:tile_last; // that person left
+    person_window();
     for(int i=0;i<kRows;i++){
-        const bool used=in_call&&i<st.count;
+        const int at=ptop+i;
+        const bool used=in_call&&at<ncrowd;
         if(used){
-            const Person& who=st.people[i];
+            const Person& who=crowd[at].p;
             set_avatar(b,row_avatar[i],who);
             b.set_text(row_name[i],who.name);
             art(b,row_icon[i],who.flag=='m'?"mic_off":who.flag=='d'?"headphones_off":"bars");
             b.set_tint(row_icon[i],who.flag=='t'?kCoral:kDim);}
         const bool on=call_page&&used;
         show(b,row_bg[i],on);show(b,row_avatar[i],on);show(b,row_name[i],on);
-        show(b,row_icon[i],on);show(b,row_ring[i],on&&st.people[i].flag=='t');
-        const char* badge=used?media_badge(st.people[i]):"";
+        show(b,row_icon[i],on);show(b,row_ring[i],on&&crowd[at].p.flag=='t');
+        char badge[64]="";
+        if(used)person_note(crowd[at],badge,sizeof badge);
         b.set_text(row_badge[i],badge);
         show(b,row_badge[i],on&&badge[0]);
     }
     // Media status: the focused person's ring, the watch note (in place of the badge), the frame.
-    if(focus>=kTiles+media_rows(nullptr))focus=0; // that person left or stopped
-    const int fr=call_page?focused_row():-1;
-    if(fr>=0)b.set_rect(row_focus,{kRowX-6,kRowY+kRowStep*fr-6,kRowW+12,kRowH+12});
+    const int fr=call_page?focused_row():-1,fv=fr-ptop; // fv: the focused person's row on screen
+    if(fr>=0)b.set_rect(row_focus,{kRowX-6,kRowY+kRowStep*fv-6,kRowW+12,kRowH+12});
     show(b,row_focus,fr>=0);
-    const bool note=fr>=0&&watch_until&&b.now_ms()<watch_until&&!std::strcmp(watch_user,st.people[fr].id);
+    const bool note=fr>=0&&watch_until&&b.now_ms()<watch_until&&!std::strcmp(watch_user,crowd[fr].p.id);
     if(note){
-        b.set_rect(watch_note,{kRowX+150,kRowY+kRowStep*fr+88,kRowW-150-20,34});
-        show(b,row_badge[fr],false);}
+        b.set_rect(watch_note,{kRowX+150,kRowY+kRowStep*fv+88,kRowW-150-20,34});
+        show(b,row_badge[fv],false);}
     show(b,watch_note,note);
-    const bool frame_on=fr>=0&&!kb&&overlay_video_on()&&fpoll.state==Frame::fresh&&!std::strcmp(fpoll.user,st.people[fr].id);
+    const bool frame_on=fr>=0&&!kb&&overlay_video_on()&&fpoll.state==Frame::fresh&&!std::strcmp(fpoll.user,crowd[fr].p.id);
     if(frame_on){
         if(fpoll.mtime!=frame_shown){ // a newer frame: clear first, the same path again does nothing
             char p[160];
             if(frame_path(fpoll.user,p,sizeof p)){b.set_image(frame_img,"");b.set_image(frame_img,p);}
             frame_shown=fpoll.mtime;}
-        b.set_rect(frame_img,{kFrameX,kRowY+kRowStep*fr,kFrameW,kFrameH});}
+        b.set_rect(frame_img,{kFrameX,kRowY+kRowStep*fv,kFrameW,kFrameH});}
     else frame_shown=-1;
     show(b,frame_img,frame_on);
     const bool muted=st.me=='m'||st.me=='d';
@@ -1831,14 +1892,20 @@ void render(Builder& b){
     b.set_text(tile_label[2],st.live[0]?"Stop":"Go Live");
     b.set_text(tile_label[3],"Leave");
     b.set_text(tile_sub,st.live[0]?st.live:st.quality);
-    const int n=in_call?(st.count<kRows?st.count:kRows):0;
-    const float tiles_top=kRowY+kRowStep*n+(n?10:0);
+    const int n=in_call?(ncrowd-ptop<kRows?ncrowd-ptop:kRows):0;
+    // ovl37: more people than rows: which ones show, under the rows ("5-8 of 20 people").
+    const bool more=call_page&&in_call&&ncrowd>kRows;
+    const float more_y=kRowY+kRowStep*n-4;
+    const float tiles_top=kRowY+kRowStep*n+(n?10:0)+(more?30:0);
     const float pages_end=render_pages(b);
+    if(more){ // head_sub is the pages' header line: free on the call page
+        char shown[64];std::snprintf(shown,sizeof shown,"%d\xe2\x80\x93%d of %d people \xc2\xb7 \xe2\x86\x91\xe2\x86\x93 to see all",ptop+1,ptop+n,ncrowd);
+        b.set_text(head_sub,shown);b.set_rect(head_sub,{kRowX+8,more_y,kRowW-16,28});show(b,head_sub,true);}
     if(settings)place(b,0,settings_end());
     else if(page>0)place(b,0,pages_end);
     else if(in_call){
         place(b,tiles_top,tiles_top+kTileH);
-        if(fr>=0){ // "Watch in app" is wider than "Select": Close and Settings move right
+        if(fr>=0&&focused_media_user()){ // "Watch in app" is wider than "Select": Close and Settings move right
             const float hy=tiles_top+kTileH+32+28;
             b.set_rect(hint_text[0],{1392,hy+5,140,40});
             b.set_rect(hint_icon[1],{1545,hy+1,37,37});b.set_rect(hint_text[1],{1590,hy+5,66,40});
@@ -1854,7 +1921,7 @@ void render(Builder& b){
 
     // Hints: Cross, Circle and Options (Chat and Mentions: the action, L1/R1, Close); their words follow the page.
     const bool lists=!settings&&page>0;
-    b.set_text(hint_text[0],settings?"Select":page==3?(vmode==1?"Show":"Join"):page==2?"Open":page==1?"Type":fr>=0?"Watch in app":"Select");
+    b.set_text(hint_text[0],settings?"Select":page==3?(vmode==1?"Show":"Join"):page==2?"Open":page==1?"Type":fr>=0&&focused_media_user()?"Watch in app":"Select");
     art(b,hint_icon[0],!settings&&page==1?"glyph_triangle":"glyph_cross");
     b.set_text(hint_text[1],settings&&!expanded?"Back":"Close");
     const bool help_hint=settings&&!settings_help&&!expanded&&!recording&&selected_help();
@@ -1896,6 +1963,7 @@ void reset(){
     for(int m=0;m<kVoiceModes;m++){vsel[m]=vtop[m]=0;vsel_id[m][0]=0;}
     nvexp=nvrows=0;vsel_member[0]=0;for(ServerPick& p:vpicks)p.guild[0]=p.chan[0]=0;
     asel=atop=0;asel_id[0]=prof[0]=0;fsel=ftop=0;fsel_id[0]=fnote[0]=0;fnote_until=0;for(bool& d:row_dim)d=false;
+    ncrowd=ptop=tile_last=stick_y=0;
     tabs_bg=tab_on=tab_badge=tab_count=head_icon=head_title=head_sub=men_focus=in_field=in_text=in_kb=empty_text=nullptr;
     for(void*& w:page_word)w=nullptr;
     for(MsgRow& r:mrow)r=MsgRow{};
@@ -2274,7 +2342,7 @@ void on_gesture(Gesture gesture,Builder& b){
         if(!open&&st.state=='x')return; // the core is gone: nothing to show or do
         open=!open;
     }
-    focus=0;stick=0;settings=false;settings_help=false;expanded=false;kb=false;page=0; // the draft stays
+    focus=0;stick=stick_y=0;tile_last=0;ptop=0;settings=false;settings_help=false;expanded=false;kb=false;page=0; // the draft stays
     b.set_capture(open);
     render(b);
 }
@@ -2397,14 +2465,22 @@ void on_pad(std::uint32_t down,float lx,float ly,Builder& b){
     if(page==3){voice_pad(down,b);return;}
     if(page==kActivityPage){activity_pad(down,b);return;}
     if(page==kFriendsPage){friends_pad(down,b);return;}
-    const int dir=lx<-kStickMove?-1:lx>kStickMove?1:0;
-    const int step=(dir&&dir!=stick?dir:0)+((down&(kRight|kDown))?1:0)-((down&(kLeft|kUp))?1:0);
+    // The call page (ovl37): Up/Down (D-pad or stick; L2/R2 four at a time) go through everyone in the
+    // call and down to the tiles; Left/Right move along the tiles. Before, Left/Right/Up/Down all
+    // cycled the tiles and only people with a stream or camera in the four rows shown.
+    const int dir=lx<-kStickMove?-1:lx>kStickMove?1:0,diry=ly<-kStickMove?-1:ly>kStickMove?1:0;
+    const int across=(dir&&dir!=stick?dir:0)+((down&kRight)?1:0)-((down&kLeft)?1:0);
+    const int by=(diry&&diry!=stick_y?diry:0)+((down&kDown)?1:0)-((down&kUp)?1:0)+((down&kR2)?kRows:0)-((down&kL2)?kRows:0);
     if(dir||(lx>-kStickRest&&lx<kStickRest))stick=dir;
-    const int cycle=kTiles+media_rows(nullptr); // the tiles, then the people streaming or on camera
-    if(step){focus=((focus+step)%cycle+cycle)%cycle;render(b);}
-    if((down&kCross)&&(st.state=='c'||st.state=='j')){
+    if(diry||(ly>-kStickRest&&ly<kStickRest))stick_y=diry;
+    const bool in=st.state=='c'||st.state=='j';
+    bool moved=false;
+    if(by&&in)moved=move_person(by);
+    else if(across&&focus<kTiles){focus=((focus+across)%kTiles+kTiles)%kTiles;tile_last=focus;moved=true;}
+    if(moved)render(b);
+    if((down&kCross)&&in){
         const int r=focused_row();
-        if(r>=0)watch_in_app(r,b);           // status only: never plays anything here
+        if(r>=0){if(focused_media_user())watch_in_app(r,b);} // status only: never plays anything here
         else if(focus<kTiles)b.send(kCommands[focus]);}
 }
 
@@ -2426,9 +2502,11 @@ void on_text(const char* line,Builder& b){
     if(same&&!combo_save&&st.state!='x'){alive_at=frame_now;return;}
     const int hold=st.set[5];
     overlay::hook_diag::stage(overlay::hook_diag::text_feed,3); // state parse
-    char focused_user[24]="";{const char* u=focused_media_user();if(u)std::snprintf(focused_user,sizeof focused_user,"%s",u);}
+    char focused_user[24]="";const int focused_at=focused_row();
+    {const char* u=focused_person_user();if(u)std::snprintf(focused_user,sizeof focused_user,"%s",u);}
     if(!parse(line,st))return;
-    if(focused_user[0])refocus_person(focused_user); // ovl35: the cursor stays on that person
+    build_crowd();
+    if(focused_user[0])refocus_person(focused_user,focused_at); // ovl35: the cursor stays on that person
     overlay::hook_diag::stage(overlay::hook_diag::text_feed,4); // parsed; reconcile UI state
     // Only the actual core echo acknowledges a save, before optimistic values merge.
     if(combo_save==1&&st.set[kOpenCombo]==recorded_combo){combo_save=2;combo_next=0;}
@@ -2498,8 +2576,12 @@ void on_chat(const char* feed,Builder& b){
 // A new lists feed (lists.bin): the selections stay on the same channel, server or friend.
 void on_lists(const char* feed,Builder& b){
     overlay::hook_diag::stage(overlay::hook_diag::lists_feed,3); // lists parse
+    char focused_user[24]="";const int focused_at=focused_row();
+    {const char* u=focused_person_user();if(u)std::snprintf(focused_user,sizeof focused_user,"%s",u);}
     if(!ovl_lists_decode(feed,&vlists))return;
     lists_ok=true;
+    build_crowd(); // ovl37: the call's people (K records)
+    if(focused_user[0])refocus_person(focused_user,focused_at);
     overlay::hook_diag::stage(overlay::hook_diag::lists_feed,4); // parsed; reconcile selection
     { // Channels (a tree): the same person's row, else their channel's; it keeps its place in the window.
         const int offset=vsel[0]-vtop[0];
@@ -2538,7 +2620,7 @@ void on_lists(const char* feed,Builder& b){
     // The join's outcome: in that channel, or failed (the header says why; the core went back).
     if(vpend[0]&&((vlists.current[0]&&!std::strcmp(vlists.current,vpend))||!std::strncmp(vlists.status,"error:",6)))vpend[0]=0;
     overlay::hook_diag::stage(overlay::hook_diag::lists_feed,5); // widget updates
-    if(open&&page>=3)render(b);
+    if(open&&(page>=3||page==0))render(b); // ovl37: the call page lists the K records too
     overlay::hook_diag::stage(overlay::hook_diag::lists_feed,6); // widget updates returned
 }
 

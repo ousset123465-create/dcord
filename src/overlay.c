@@ -643,7 +643,7 @@ static int extra_count;
 // The friends in voice and the top of the friends list (lists_tick): their avatars. The rest of the
 // friends list shows the default picture (a few hundred downloads for one tab would crowd the queue).
 #define ROSTER_AVATARS 24
-#define LISTS_AVATARS (OVL_MAX_FRIENDS + ROSTER_AVATARS)
+#define LISTS_AVATARS (OVL_MAX_CALL + OVL_MAX_FRIENDS + ROSTER_AVATARS) // ovl37: our call's people first
 static chat_person lists_want[LISTS_AVATARS];
 static int lists_count;
 
@@ -1410,10 +1410,36 @@ static void lists_tick(void)
     snap.rev = lists_rev;
     snprintf(snap.current, sizeof snap.current, "%s", current);
     snprintf(snap.status, sizeof snap.status, "%s", status);
+    // ovl37: everyone in our call (K records; the text line carries eight at most), with this console's
+    // volume and "muted for me" for each (user_audio.h, read by chat_call_people).
+    static chat_person callers[OVL_MAX_CALL]; // ~17 KB: off the stack
+    static chat_person want[LISTS_AVATARS];
+    int nwant = 0;
+    snap.nk = 0;
+    if (in_call(&c)) {
+        char room[64];
+        const int n = chat_call_people(c.channel, room, sizeof room, callers, OVL_MAX_CALL);
+        for (int i = 0; i < n; i++) {
+            ovl_caller *k = &snap.k[snap.nk++];
+            memset(k, 0, sizeof *k);
+            snprintf(k->user, sizeof k->user, "%s", callers[i].id);
+            snprintf(k->name, sizeof k->name, "%s", callers[i].name);
+            snprintf(k->flags, sizeof k->flags, "%c%s%s", callers[i].deaf ? 'd' : callers[i].muted ? 'm' : '-',
+                     callers[i].live ? "L" : "", callers[i].cam ? "C" : "");
+            k->volume = callers[i].volume;
+            k->muted = callers[i].local_mute;
+            char key[64], path[160];
+            struct stat sb;
+            avatar_key(&callers[i], key, sizeof key);
+            snprintf(path, sizeof path, OVERLAY_DIR "/av/%s.png", key);
+            const int have = stat(path, &sb) == 0;
+            snprintf(k->avatar, sizeof k->avatar, "%s", have ? key : "");
+            if (!have && nwant < LISTS_AVATARS)
+                want[nwant++] = callers[i];
+        }
+    }
     // The friends' avatars: shown once fetched, wanted until then (the friends in voice, then the
     // first ROSTER_AVATARS of the friends list; further down, whatever is already on disk).
-    chat_person want[LISTS_AVATARS];
-    int nwant = 0;
     for (int i = 0; i < snap.nf + snap.np; i++) {
         const int voice = i < snap.nf;
         chat_person who = {0};

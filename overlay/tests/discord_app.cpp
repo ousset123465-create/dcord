@@ -214,7 +214,22 @@ int main(){
     assert(w(row_ring[0])->visible&&!w(row_ring[1])->visible);
     assert(ends(w(row_icon[1])->path,"mic_off.png")&&ends(w(row_icon[2])->path,"headphones_off.png"));
     assert(shows("Mute")&&shows("Deafen")&&shows("Go Live")&&shows("720p \xc2\xb7 30 fps")&&shows("Leave"));
-    assert(w(tile_focus)->r.x==1347-6&&w(tile[0])->r.y==184+143*4+10&&w(dock_end)->r.y==1036-40&&w(dock_mid)->r.h==1036-34-80);
+    // ovl37: five people, four rows: the line under them says which show (30 px more panel).
+    assert(shows("1\xe2\x80\x93""4 of 5 people \xc2\xb7 \xe2\x86\x91\xe2\x86\x93 to see all")&&w(head_sub)->r.y==184+143*4-4);
+    assert(w(tile_focus)->r.x==1347-6&&w(tile[0])->r.y==184+143*4+10+30&&w(dock_end)->r.y==1066-40&&w(dock_mid)->r.h==1066-34-80);
+    on_pad(kUp,0,0,b);assert(focus==kTiles+3&&w(row_focus)->visible&&w(row_focus)->r.y==kRowY+kRowStep*3-6); // Up: Sam, the bottom row
+    on_pad(kDown,0,0,b);assert(focus==kTiles+4&&ptop==1&&shows("Nova")&&!shows("Mira")&&w(row_focus)->r.y==kRowY+kRowStep*3-6); // Nova scrolls in
+    assert(shows("2\xe2\x80\x93""5 of 5 people \xc2\xb7 \xe2\x86\x91\xe2\x86\x93 to see all"));
+    on_pad(kDown,0,0,b);assert(focus==0&&w(tile_focus)->visible&&!w(row_focus)->visible); // below the last: the tiles
+    on_pad(kUp,0,0,b);on_pad(kUp,0,0,b);on_pad(kUp,0,0,b);on_pad(kUp,0,0,b);on_pad(kUp,0,0,b);
+    assert(focus==kTiles&&ptop==0&&shows("Mira")&&w(row_focus)->r.y==kRowY-6); // up to the first, the window follows
+    on_pad(kUp,0,0,b);assert(focus==kTiles); // and stays there
+    on_pad(0,0,0.9f,b);on_pad(0,0,0.9f,b);assert(focus==kTiles+1); // the stick down: one step while held
+    on_pad(0,0,0,b);on_pad(kR2,0,0,b);assert(focus==kTiles+4); // R2: four at a time (clamped to the last)
+    on_pad(kL2,0,0,b);assert(focus==kTiles);on_pad(kR2,0,0,b);on_pad(kR2,0,0,b);assert(focus==0); // past the last: the tiles
+    sent[0]=0;on_pad(kUp,0,0,b);on_pad(kCross,0,0,b);assert(!sent[0]); // Nova (no stream or camera): nothing to send
+    on_pad(kDown,0,0,b);assert(focus==0);
+    assert(w(tile_focus)->r.x==1347-6&&w(tile[0])->r.y==184+143*4+10+30&&w(dock_end)->r.y==1066-40&&w(dock_mid)->r.h==1066-34-80);
     on_pad(0x80,0,0,b);assert(!std::strcmp(sent,"mute"));
     on_pad(0x4,0,0,b);on_pad(0x80,0,0,b);assert(!std::strcmp(sent,"deafen")&&w(tile_focus)->r.x==1347+132-6);
     on_pad(0,0.9f,0,b);on_pad(0,0.9f,0,b);on_pad(0x80,0.9f,0,b);assert(!std::strcmp(sent,"golive")); // held: one step
@@ -618,7 +633,8 @@ int main(){
     padx(0x800);assert(page==2); // quick new presses always switch (no gate)
     for(int p=3;p<kPages;p++){padx(0x800);assert(page==p);}
     padx(0x800);assert(page==0);
-    padx(0x8|kPadRepeat);assert(page==0&&focus==1);padx(0x2);assert(focus==0); // repeats still move the focus
+    padx(0x4|kPadRepeat);assert(page==0&&focus==1);padx(0x1);assert(focus==0); // repeats still move the focus
+    padx(0x2|kPadRepeat);assert(focus==kTiles);padx(0x8);assert(focus==0); // ovl37: up to Mira, down to the tiles
     // Not while the settings are open: L1/R1 are the settings' tabs there.
     step(40);padx(0x100);assert(settings&&!strip_on());
     padx(0x800);assert(page==0&&tab==1);padx(0x40);assert(!settings&&page==0&&strip_on()&&tab==1);
@@ -1286,6 +1302,9 @@ int main(){
         assert(!w(row_badge[2])->visible&&w(row_icon[2])->visible&&ends(w(row_icon[2])->path,"mic_off.png")); // the mute mark as before
         assert(shows("Select")&&!shows("Watch in app")&&!w(row_focus)->visible&&w(tile_focus)->visible);
         for(int i=0;i<4;i++)on_pad(kRight,0,0,b);
+        assert(focus==0&&!w(row_focus)->visible); // ovl37: Left/Right stay on the tiles
+        on_pad(kUp,0,0,b);assert(focus==6&&focused_row()==2&&shows("Select")); // Ana, the bottom row: no media, still focusable
+        on_pad(kUp,0,0,b);on_pad(kUp,0,0,b);
         assert(focus==4&&focused_row()==0&&shows("Watch in app")&&w(row_focus)->visible&&!w(tile_focus)->visible);
         sent[0]=0;logs=0;
         on_pad(kCross,0,0,b);
@@ -1294,14 +1313,15 @@ int main(){
         assert(shows("Open Discord to watch")&&!w(row_badge[0])->visible);
         fake_now+=kWatchMs;on_tick(++fr_no,b);
         assert(!shows("Open Discord to watch")&&w(row_badge[0])->visible);
-        on_pad(kRight,0,0,b);assert(focus==5&&focused_row()==1&&shows("Watch in app"));
+        on_pad(kDown,0,0,b);assert(focus==5&&focused_row()==1&&shows("Watch in app"));
         on_pad(kCross,0,0,b);assert(std::strstr(logged,"user=12 live=0 cam=1")&&!sent[0]);
         // Pref off (default): focused on a camera for a while, the frame file is never looked at.
         for(int i=0;i<10;i++){fake_now+=1000;on_tick(++fr_no,b);}
         assert(fake_stats==0&&!w(frame_img)->visible);
-        on_pad(kRight,0,0,b);assert(focus==0&&shows("Select")); // past the last person: the Mute tile
+        on_pad(kDown,0,0,b);assert(focus==6&&shows("Select"));
+        on_pad(kDown,0,0,b);assert(focus==0&&shows("Select")); // past the last person: the Mute tile
         on_pad(kCross,0,0,b);assert(!std::strcmp(sent,"mute"));
-        on_pad(kLeft,0,0,b);assert(focus==5); // and back the other way
+        on_pad(kUp,0,0,b);on_pad(kUp,0,0,b);assert(focus==5); // and back the other way
         // ovl35: the cursor stays on Kenji whoever talks, and follows him when his row moves.
         for(int k=0;k<6;k++){
             on_text(k%2?"3|c|o|1||0|Raid|1:00|720p|0.5.5.1.0.3.1.1.1.0.0.1.1|1~~|11~~Mira~-L,12~~Kenji~tC,13~~Ana~t"
@@ -1323,17 +1343,67 @@ int main(){
         assert(w(frame_img)->r.w==kFrameW&&w(frame_img)->r.h==kFrameH&&w(frame_img)->r.x+kFrameW<kDockX);
         fake_wall+=4;fake_now+=1000;on_tick(++fr_no,b);
         assert(fake_stats==3&&!w(frame_img)->visible&&w(row_badge[1])->visible); // stale: the badge again
-        // Kenji turns his camera off: the focus falls back to the tiles and nothing is polled.
+        // Kenji turns his camera off: the focus stays on him (ovl37: everyone is focusable), nothing is polled.
         on_text("3|c|o|1||0|Raid|1:00|720p|0.5.5.1.0.3.1.1.1.0.0.1.1.10.0.0.0.100.1|1~~|11~~Mira~tL,12~~Kenji~-,13~~Ana~m",b);
-        assert(focus==0&&!w(row_focus)->visible&&!w(row_badge[1])->visible);
+        assert(focus==5&&w(row_focus)->visible&&!w(row_badge[1])->visible&&!focused_media_user());
         const unsigned before=fake_stats;
         for(int i=0;i<5;i++){fake_now+=1000;on_tick(++fr_no,b);}
         assert(fake_stats==before&&!w(frame_img)->visible);
         // An old core (one-character flags): the four tiles only, as before.
         on_text("3|c|o|1||0|Raid|1:00|720p|0.5.5.1.0.3.1.1.1.0.0.1.1|1~~|11~~Mira~t,12~~Kenji~-",b);
         for(int i=0;i<4;i++)on_pad(kRight,0,0,b);
-        assert(focus==0&&!w(row_badge[0])->visible&&!w(row_badge[1])->visible);
+        assert(focus==5&&!w(row_badge[0])->visible&&!w(row_badge[1])->visible);
         frame_stat=real_frame_stat;frame_wall=real_wall_s;
+        on_gesture(oui::Gesture::ForcedClose,b);
+    }
+    // ---- ovl37: a call of 20 (K records in lists.bin; the line carries eight) -------------------------
+    // Acceptance: with 20 participants every row can be focused and acted on.
+    {
+        reset();used=0;fake_held=0;assert(build(b));
+        assert(used==222&&used<=224); // no new widget
+        std::string line="3|c|o|1||0|Big|1:00|720p|0.5.5.1.0.3.1.1.1.0.0.1.1|1~~|";
+        std::string feed="L\t1\t0\t900\t500\tok\t3\n";
+        for(int i=0;i<20;i++){
+            char one[160];
+            std::snprintf(one,sizeof one,"K\t%d\t%s\t%d\t%d\t%s\tPerson %02d\n",100+i,i==7?"mC":i==12?"-L":"-",i==3?150:100,i==5?1:0,i==2?"102_aa":"",i);
+            feed+=one;
+            if(i<8){std::snprintf(one,sizeof one,"%s%d~~Person %02d~%c",i?",":"",100+i,i,i==1?'t':'-');line+=one;}
+        }
+        on_text(line.c_str(),b);
+        assert(ncrowd==8); // no lists.bin yet: the line's eight
+        on_lists(feed.c_str(),b);
+        assert(lists_ok&&vlists.nk==20&&ncrowd==20&&crowd[1].p.flag=='t'&&crowd[7].p.flag=='m'&&crowd[7].p.cam&&crowd[12].p.live);
+        assert(crowd[3].volume==150&&crowd[5].muted_me&&!std::strcmp(crowd[2].p.avatar,"102_aa"));
+        on_gesture(oui::Gesture::Chord,b);assert(open&&page==0&&focus==0);
+        assert(shows("Person 00")&&shows("Person 03")&&!shows("Person 04")&&w(row_ring[1])->visible); // talking from the line
+        assert(shows("1\xe2\x80\x93""4 of 20 people \xc2\xb7 \xe2\x86\x91\xe2\x86\x93 to see all")&&shows("Volume 150%"));
+        on_pad(kUp,0,0,b);on_pad(kUp,0,0,b);on_pad(kUp,0,0,b);on_pad(kUp,0,0,b);assert(focus==kTiles);
+        for(int i=0;i<20;i++){ // every person takes the focus, and their row is on screen under it
+            assert(focus==kTiles+i&&focused_row()==i&&ptop<=i&&i<ptop+kRows);
+            char name[16];std::snprintf(name,sizeof name,"Person %02d",i);
+            assert(!std::strcmp(w(row_name[i-ptop])->text,name)&&w(row_name[i-ptop])->visible);
+            assert(w(row_focus)->visible&&w(row_focus)->r.y==kRowY+kRowStep*(i-ptop)-6);
+            if(i==5)assert(!std::strcmp(w(row_badge[i-ptop])->text,"Muted for you"));
+            if(i==7)assert(!std::strcmp(w(row_badge[i-ptop])->text,"CAM"));
+            if(i==12){logs=0;sent[0]=0;on_pad(kCross,0,0,b);assert(logs==1&&std::strstr(logged,"user=112 live=1"));}
+            on_pad(kDown,0,0,b);
+        }
+        assert(focus==0&&ptop==16&&shows("17\xe2\x80\x93""20 of 20 people \xc2\xb7 \xe2\x86\x91\xe2\x86\x93 to see all"));
+        on_pad(kUp,0,0,b);assert(focus==kTiles+19);
+        for(int i=0;i<5;i++)on_pad(kL2,0,0,b);
+        assert(focus==kTiles&&ptop==0);
+        // Someone above the focus leaves: the focus stays on the same person.
+        on_pad(kR2,0,0,b);on_pad(kR2,0,0,b);assert(focus==kTiles+8);
+        std::string fewer="L\t1\t0\t900\t500\tok\t3\n";
+        for(int i=1;i<20;i++){char one[96];std::snprintf(one,sizeof one,"K\t%d\t-\t100\t0\t\tPerson %02d\n",100+i,i);fewer+=one;}
+        on_lists(fewer.c_str(),b);assert(ncrowd==19&&focus==kTiles+7&&!std::strcmp(focused_person_user(),"108"));
+        // The focused person leaves: the one now in their place.
+        std::string gone="L\t1\t0\t900\t500\tok\t3\n";
+        for(int i=1;i<20;i++)if(i!=8){char one[96];std::snprintf(one,sizeof one,"K\t%d\t-\t100\t0\t\tPerson %02d\n",100+i,i);gone+=one;}
+        on_lists(gone.c_str(),b);assert(ncrowd==18&&focus==kTiles+7&&!std::strcmp(focused_person_user(),"109"));
+        // The call ends: no rows, the focus back on the tiles' last spot.
+        on_text("3|-|o|1||0||||0.5.5.1.0.3.1.1.1.0.0.1.1|1~~|",b);
+        assert(ncrowd==0&&focus<kTiles&&!w(row_bg[0])->visible&&!w(row_focus)->visible);
         on_gesture(oui::Gesture::ForcedClose,b);
     }
     // Bounded removal of this test's own flat temporary cache .

@@ -1894,7 +1894,7 @@ int chat_dm_channel(const char *user_id, char *out, size_t cap)
 
 int chat_lists_snapshot(const char *guild_id, ovl_lists *out)
 {
-    out->ng = out->nv = out->nf = out->nm = out->np = out->friends = 0;
+    out->ng = out->nv = out->nf = out->nm = out->np = out->nk = out->friends = 0;
     out->guild[0] = 0;
     pthread_mutex_lock(&lock);
     if (!tree) {

@@ -380,8 +380,54 @@ static void utf8_rules(void)
     assert(!strcmp(out.g[0].name, "Caf??") && !strcmp(out.v[0].name, "\xe6\x97\xa5"));
 }
 
+// ovl37: K records, the people of our call. First after the header: a full feed still carries them,
+// and a big friends list or channel list cannot push them out.
+static void call_records(void)
+{
+    memset(&in, 0, sizeof in);
+    in.nk = OVL_MAX_CALL;
+    for (int i = 0; i < OVL_MAX_CALL; i++) {
+        ovl_caller *k = &in.k[i];
+        snprintf(k->user, sizeof k->user, "%d", 1000000 + i);
+        snprintf(k->flags, sizeof k->flags, "%s", i % 3 == 0 ? "mL" : i % 3 == 1 ? "dC" : "-");
+        k->volume = i == 1 ? 250 : i * 2; // 250: clamped to 200
+        k->muted = i % 2;
+        memset(k->avatar, 'a', 63);
+        memset(k->name, 'n', 47);
+        snprintf(k->ahash, sizeof k->ahash, "secret"); // core only: never on the wire
+    }
+    in.np = OVL_MAX_ROSTER;
+    for (int i = 0; i < OVL_MAX_ROSTER; i++) {
+        snprintf(in.p[i].user, sizeof in.p[i].user, "%d", 5000 + i);
+        memset(in.p[i].name, 'p', 47);
+        memset(in.p[i].activity, 'q', 63);
+        memset(in.p[i].custom, 'r', 63);
+    }
+    int n = ovl_lists_encode(feed, sizeof feed, &in);
+    assert(n > 0 && n < OVL_LISTS_MAX && !strstr(feed, "secret") && ovl_lists_decode(feed, &out));
+    assert(out.nk == OVL_MAX_CALL && out.np == OVL_MAX_ROSTER); // 99 people and 100 friends fit in 64 KB
+    for (int i = 0; i < OVL_MAX_CALL; i++) {
+        assert(!strcmp(out.k[i].user, in.k[i].user) && !strcmp(out.k[i].flags, in.k[i].flags));
+        assert(out.k[i].volume == (i == 1 ? 200 : i * 2) && out.k[i].muted == i % 2);
+        assert(strlen(out.k[i].avatar) == 63 && strlen(out.k[i].name) == 47 && !out.k[i].ahash[0]);
+    }
+    n = ovl_lists_encode(feed, 16000, &in); // tight (99 people take ~13.4 KB): the call stays whole, the friends list is what goes
+    assert(n > 0 && n < 16000 && ovl_lists_decode(feed, &out) && out.nk == OVL_MAX_CALL && out.np < OVL_MAX_ROSTER);
+    // Decoder: no user dropped, no volume reads 100 (an older writer), junk muted reads 0, over the cap ignored.
+    assert(ovl_lists_decode("L\t1\t1\t\t\tok\nK\t\t-\t50\t1\t\tX\nK\t7\tm\t\tx\tav\tSeven\n", &out) && out.nk == 1 &&
+           out.k[0].volume == 100 && !out.k[0].muted && !strcmp(out.k[0].name, "Seven") && !strcmp(out.k[0].avatar, "av"));
+    static char many[OVL_LISTS_MAX * 2];
+    int at = snprintf(many, sizeof many, "L\t1\t1\t\t\tok\n");
+    for (int i = 0; i < OVL_MAX_CALL + 5; i++)
+        at += snprintf(many + at, sizeof many - (size_t)at, "K\t%d\t-\t100\t0\t\tP\n", i + 1);
+    assert(ovl_lists_decode(many, &out) && out.nk == OVL_MAX_CALL);
+    // An older panel's view (no K): the channels and servers after them still decode.
+    assert(ovl_lists_decode("L\t1\t1\t5\t\tok\nK\t7\t-\t100\t0\t\tSeven\nV\t8\t0\t0\t0\tRoom\t\n", &out) && out.nv == 1 && out.nk == 1);
+}
+
 int main(void)
 {
+    call_records();
     round_trip();
     friends_records();
     utf8_rules();
@@ -389,7 +435,7 @@ int main(void)
     commands();
     join_machine();
     gain();
-    puts("overlay lists: lists.bin v1 round trip and limits, commands, join rollback (error, timeout, "
+    puts("overlay lists: K records (99 people, volume, muted for me), lists.bin v1 round trip and limits, commands, join rollback (error, timeout, "
          "cancel, restore) and Discord volume gain 0/100 passed");
     return 0;
 }
