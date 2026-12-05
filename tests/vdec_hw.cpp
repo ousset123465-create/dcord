@@ -2,7 +2,7 @@
 // Host test for the app's hardware decode path (app/src/discord/vdec_hw.hpp, deliverables-33):
 //  A. HwFeeder with a fake pipeline-depth-1 backend: first Decode gives no picture, each later one the
 //     previous unit's, the end-of-stream Flush the last; pictures paired with their units; P units
-//     before a key, gaps, restarts (drain + reset), a larger stream (drain + reopen), a decode error
+//     before a key, gaps, restarts (drain + close + recreate, never a mid-stream Reset), a larger stream (drain + reopen), a decode error
 //     (wait for a key, ask for one), a unit over the AU slot, a fault (failed, nothing more called).
 //  B. HwDecoder over a stubbed libSceVideodec2 (the stage-4 call sequence): AU slot i % 3 of 4 MiB,
 //     the frame slot advancing on accepted only, no Flush between units, pictures read from the frame
@@ -195,17 +195,18 @@ static void test_feeder_edges()
     r = rec(6, VFWD_FLAG_KEY);
     f.feed(r, kAu, sink); // decodes; the decoder still holds 3 -> out comes 3
     assert(got.back() == 3);
-    // A restart (new generation) with a larger stream: drain (the held 6 comes out), reset, reopen at 1920x1088.
+    // A restart (new generation) with a larger stream: drain (the held 6 comes out), close, recreate at
+    // 1920x1088. No mid-stream Reset (it can wedge the decoder): a fresh CreateDecoder + Reset instead.
     r = rec(7, VFWD_FLAG_KEY | VFWD_FLAG_RESTART, 2, 16, 1920, 1080);
     f.feed(r, kAu, sink);
-    assert(got.back() == 6 && b.did("reset") && b.did("open 1920x1088") && f.stats().reopens == 1);
+    assert(got.back() == 6 && !b.did("reset") && b.did("close") && b.did("open 1920x1088") && f.stats().reopens == 1);
     r = rec(8, 0, 2);
     f.feed(r, kAu, sink);
     assert(got.back() == 7);
-    // A smaller stream later keeps the larger decoder.
+    // A smaller stream after a restart: recreated at its own (smaller) config, memory given back.
     r = rec(9, VFWD_FLAG_KEY | VFWD_FLAG_RESTART, 3, 16, 640, 360);
     f.feed(r, kAu, sink);
-    assert(b.count("open") == 2);
+    assert(b.count("open") == 3 && b.ops[b.ops.size() - 2] == "open 1280x720");
     // A unit too big for the AU slot: an error, the chain waits for a key, a key is asked for.
     r = rec(10, 0, 3, VFWD_MAX_AU + 1);
     static std::uint8_t big[VFWD_MAX_AU + 1];
@@ -219,7 +220,7 @@ static void test_feeder_edges()
     b.fail_decode_at = b.decodes;
     r = rec(12, VFWD_FLAG_KEY, 3);
     f.feed(r, kAu, sink);
-    assert(f.stats().decode_errors == 2 && f.take_want_key());
+    assert(f.stats().decode_errors == 2 && f.stats().last_error == static_cast<int>(0x811d0205) && f.take_want_key());
     r = rec(13, VFWD_FLAG_KEY, 3);
     f.feed(r, kAu, sink);
     assert(!f.failed());
@@ -228,19 +229,19 @@ static void test_feeder_edges()
     r = rec(13, VFWD_FLAG_KEY, 3);
     f.feed(r, kAu, sink);
     assert(b.count("decode") == before && f.follow().duplicates == 1);
-    // A Reset the library refuses: closed, reopened at the next key.
+    // Another restart: recreated again, and Reset is still never called mid-stream.
     b.reset_rc = static_cast<int>(0x811d0101);
     r = rec(14, VFWD_FLAG_KEY | VFWD_FLAG_RESTART, 4, 16, 640, 360);
     f.feed(r, kAu, sink);
-    assert(b.did("close") && b.count("open") == 3 && !f.failed());
+    assert(b.count("open") == 4 && b.count("reset") == 0 && !f.failed());
     // Portrait is not supported in hardware: failed (the caller falls back to software).
     FakeBackend b2;
     vdec::HwFeeder f2(b2, fake_clock);
     r = rec(1, VFWD_FLAG_KEY, 1, 16, 720, 1280);
     f2.feed(r, kAu, sink);
     assert(f2.failed() && b2.ops.empty());
-    CASE("feeder: P before key, gap, restart drains + resets, larger stream reopens, too big, rc error, duplicate, "
-         "refused Reset reopens, portrait refused");
+    CASE("feeder: P before key, gap, restart drains + recreates (no mid-stream Reset), too big, rc error, duplicate, "
+         "portrait refused");
 }
 
 static void test_feeder_fault()
@@ -571,8 +572,18 @@ static void test_decoder_sequence()
         assert(std::vector<std::string>(lib.ops.begin(), lib.ops.begin() + start.size()) == start);
         // stage 4's 720p numbers, 16K-rounded; AU slots of 4 MiB
         assert(d.flexible_bytes() == 15155200 && lib.regions[1].prot == 3);
-        assert(lib.regions[2].prot == 0x32 && lib.regions[4].prot == 0x32 && lib.regions[5].prot == 0x33 &&
-               lib.regions[0].prot == 0x33 && lib.regions[3].prot == 0x33);
+        // every direct region 0x33 (compute, gpu, cpu_gpu, frames, AU pool); flexible 0x03
+        for (int k : {0, 2, 3, 4, 5})
+            assert(lib.regions[k].prot == 0x33);
+        // each bring-up stage logged before it is entered
+        for (const char *step : {"step=begin", "step=sysmodule", "step=resolve", "step=query_compute", "step=alloc_queue",
+                                 "step=query_decoder", "step=allocate", "step=create_decoder", "step=reset"})
+        {
+            bool seen = false;
+            for (const std::string &l : lib.lines)
+                seen |= l.find(step) != std::string::npos;
+            assert(seen);
+        }
         const std::uint64_t direct = 4816896 + 14663680 + 6324224 + 3 * 1392640 + 3 * 4194304;
         assert(d.direct_bytes() == direct);
         std::printf("   720p config: direct %llu B (%.1f MiB), flexible %llu B (%.1f MiB)\n",

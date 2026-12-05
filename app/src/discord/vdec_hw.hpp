@@ -71,6 +71,15 @@ inline constexpr int kHwTooBig = -1001;  // the unit does not fit an AU slot (or
 inline constexpr int kHwBadPicture = -1002; // a picture outside the frame slot it was given
 inline constexpr int kHwNotOpen = -1003;
 
+// Every direct region of the live decoder (compute, gpu, cpu_gpu, frame pool, AU pool) is mapped 0x33
+// (CPU r/w + GPU all): the frame pool is READ by the CPU (fill_frame), and 0x33 is what the one
+// console-proven public player (EVO-PLAYER-PS5, GPL-3.0) ships for all five. Stage 4 (ovl32) ran gpu
+// and frames at 0x32 (kProtGpuFrame): 0x33 is a superset, still to be confirmed on the console
+// ("hwdec open ... rc=0" then pictures). The flexible cpu workspace stays 0x03.
+inline constexpr int kProtHwDirect = 0x33;
+static_assert(kProtCpuGpu == kProtHwDirect && kProtAuPool == kProtHwDirect, "one protection for every direct region");
+inline constexpr int kHwDrainMax = 64; // Flush calls in one drain, at most (pipeline depth 1 needs 1-2)
+
 class HwBackend
 {
   public:
@@ -153,16 +162,23 @@ class HwDecoder final : public HwBackend
         if (dead_)
             return fail(why, "close failed", kHwDead);
         const std::uint64_t t0 = hw_now_us();
+        // Each bring-up stage is logged BEFORE it is entered: a wrong config can fault the process
+        // instead of returning an error, and the last "step=" line then names the stage.
+        emitf("hwdec open step=begin max=%ux%u", max_w, max_h);
         if (!loaded_)
         {
+            emitf("hwdec open step=sysmodule");
             const int rc = p_.load_sysmodule(kSysmoduleVideodec2);
             if (rc != 0)
                 return fail(why, "sysmodule load", rc);
             loaded_ = true;
         }
+        if (!resolved_)
+            emitf("hwdec open step=resolve");
         if (!resolved_ && !resolve(why))
             return kHwNotOpen;
         std::int64_t rc = 0;
+        emitf("hwdec open step=query_compute");
         // compute queue
         ComputeMemoryInfo cm{};
         cm.size = sizeof cm;
@@ -170,10 +186,11 @@ class HwDecoder final : public HwBackend
             return fail(why, "query_compute faulted", kHwDead);
         if (rc != 0 || cm.cpu_gpu_size == 0 || cm.cpu_gpu_size > kSaneLimit)
             return undo(why, "query_compute", static_cast<int>(rc ? rc : -1));
-        if (!allocate(kRCompute, false, align16k(cm.cpu_gpu_size), kProtCpuGpu))
+        if (!allocate(kRCompute, false, align16k(cm.cpu_gpu_size), kProtHwDirect))
             return undo(why, "alloc compute", -1);
         cm.cpu_gpu_size = regions_[kRCompute].size;
         cm.cpu_gpu = regions_[kRCompute].addr;
+        emitf("hwdec open step=alloc_queue compute=%llu", static_cast<unsigned long long>(cm.cpu_gpu_size));
         ComputeConfigInfo cc{};
         cc.size = sizeof cc;
         if (!call("alloc_queue", true, [&] { return fn<AllocateQueueFn>(kAllocQueue)(&cc, &cm, &queue_); }, &rc))
@@ -198,6 +215,8 @@ class HwDecoder final : public HwBackend
         config.optimize_progressive = 1;
         DecoderMemoryInfo mem{};
         mem.size = sizeof mem;
+        emitf("hwdec open step=query_decoder codec=%d profile=%d level=%d", config.codec_type, config.profile,
+              config.max_level);
         if (!call("query_decoder", true, [&] { return fn<QueryDecoderFn>(kQueryDecoder)(&config, &mem); }, &rc))
             return fail(why, "query_decoder faulted", kHwDead);
         if (rc != 0 || !mem.cpu_size || mem.cpu_size > kSaneLimit || !mem.gpu_size || mem.gpu_size > kSaneLimit ||
@@ -205,12 +224,16 @@ class HwDecoder final : public HwBackend
             mem.frame_alignment > kAlign16K)
             return undo(why, "query_decoder", static_cast<int>(rc ? rc : -1));
         f16_ = align16k(mem.max_frame_size);
+        emitf("hwdec open step=allocate cpu=%llu gpu=%llu cpu_gpu=%llu max_frame=%llu align=%llu",
+              static_cast<unsigned long long>(mem.cpu_size), static_cast<unsigned long long>(mem.gpu_size),
+              static_cast<unsigned long long>(mem.cpu_gpu_size), static_cast<unsigned long long>(mem.max_frame_size),
+              static_cast<unsigned long long>(mem.frame_alignment));
         const std::uint64_t cg16 = align16k(mem.cpu_gpu_size);
         if (!allocate(kRCpu, true, align16k(mem.cpu_size), kProtFlexible) ||
-            !allocate(kRGpu, false, align16k(mem.gpu_size), kProtGpuFrame) ||
-            (cg16 && !allocate(kRCpuGpu, false, cg16, kProtCpuGpu)) ||
-            !allocate(kRFrames, false, f16_ * kSlots, kProtGpuFrame) ||
-            !allocate(kRAu, false, kAuSlotBytes * kSlots, kProtAuPool))
+            !allocate(kRGpu, false, align16k(mem.gpu_size), kProtHwDirect) ||
+            (cg16 && !allocate(kRCpuGpu, false, cg16, kProtHwDirect)) ||
+            !allocate(kRFrames, false, f16_ * kSlots, kProtHwDirect) ||
+            !allocate(kRAu, false, kAuSlotBytes * kSlots, kProtHwDirect))
             return dead_ ? fail(why, "allocation faulted", kHwDead) : undo(why, "allocation", -1);
         mem.cpu = regions_[kRCpu].addr;
         mem.gpu = regions_[kRGpu].addr;
@@ -220,12 +243,14 @@ class HwDecoder final : public HwBackend
             mem.cpu_gpu = regions_[kRCpuGpu].addr;
             mem.cpu_gpu_size = cg16;
         }
+        emitf("hwdec open step=create_decoder");
         if (!call("create_decoder", true, [&] { return fn<CreateDecoderFn>(kCreate)(&config, &mem, &decoder_); },
                   &rc))
             return fail(why, "create_decoder faulted", kHwDead);
         if (rc != 0)
             return undo(why, "create_decoder", static_cast<int>(rc));
         have_decoder_ = true;
+        emitf("hwdec open step=reset");
         if (!call("reset", true, [&] { return fn<ResetFn>(kReset)(decoder_); }, &rc))
             return fail(why, "reset faulted", kHwDead);
         if (rc != 0)
@@ -326,6 +351,27 @@ class HwDecoder final : public HwBackend
         if (had)
             emitf("hwdec close clean=%d held_regions=%d", !have_decoder_ && !have_queue_ && !alloc_count_ ? 1 : 0,
                   alloc_count_);
+    }
+
+    // The cheap startup probe: the sysmodule loads and all nine calls resolve inside the app's own
+    // libSceVideodec2 text. Nothing is allocated and no decoder is created. 0, or an error with *why.
+    int probe(std::string *why)
+    {
+        if (dead_)
+            return fail(why, "dead", kHwDead);
+        if (!loaded_)
+        {
+            emitf("hwdec probe step=sysmodule");
+            const int rc = p_.load_sysmodule(kSysmoduleVideodec2);
+            if (rc != 0)
+                return fail(why, "sysmodule load", rc);
+            loaded_ = true;
+        }
+        if (!resolved_)
+            emitf("hwdec probe step=resolve");
+        if (!resolved_ && !resolve(why))
+            return kHwNotOpen;
+        return 0;
     }
 
     // The sysmodule, after close (the app's exit does it otherwise).
@@ -614,6 +660,7 @@ struct HwFeedStats
 {
     unsigned records = 0, decodes = 0, pictures = 0, from_flush = 0, picture_errors = 0;
     unsigned decode_errors = 0, too_big = 0, opens = 0, reopens = 0, resets = 0, drains = 0;
+    int last_error = 0; // the last decode error's rc (the library's, or kHw*)
     std::uint64_t decode_us_sum = 0;
     unsigned decode_us_max = 0;
     std::vector<unsigned> decode_us; // since the last take_window()
@@ -639,17 +686,13 @@ class HwFeeder
             if (b_.is_open())
             {
                 drain(sink);
+                // A new stream: recreate (close, then CreateDecoder + Reset at its first keyframe), never
+                // a mid-stream Reset, which can wedge the decoder (EVO-PLAYER-PS5's finding on 4K).
                 if ((act & VFWD_DO_RESET) && !failed_)
                 {
                     ++stats_.resets;
-                    const int r = b_.reset();
-                    if (r == kHwDead)
-                        return set_failed("reset faulted");
-                    if (r != 0) // the library refused: a fresh decoder at the next keyframe instead
-                    {
-                        b_.close();
-                        ++stats_.reopens;
-                    }
+                    b_.close();
+                    ++stats_.reopens;
                 }
             }
             pending_.clear();
@@ -694,6 +737,7 @@ class HwFeeder
         if (rc < 0)
         {
             ++stats_.decode_errors;
+            stats_.last_error = rc;
             stats_.too_big += rc == kHwTooBig;
             follow_.need_key = 1; // the reference chain is broken: wait for the next keyframe
             want_key_ = true;
@@ -713,7 +757,7 @@ class HwFeeder
         if (failed_ || !b_.is_open())
             return;
         ++stats_.drains;
-        for (int i = 0; i < 4; ++i) // pipeline depth 1: one picture, then empty; bounded anyway
+        for (int i = 0; i < kHwDrainMax; ++i) // pipeline depth 1: one picture, then empty; bounded anyway
         {
             HwPicture pic;
             const int rc = b_.flush(&pic);
