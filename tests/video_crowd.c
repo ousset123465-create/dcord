@@ -19,6 +19,7 @@
 #include "video_policy.h"
 #include "video_upload.h"
 #include "video_keyreq.h"
+#include "video_recover.h"
 
 #define UI_FRAME_US 16667.0
 #define MAX_CAMS 24
@@ -359,7 +360,7 @@ static void test_layers(void)
 typedef struct {
     int cams, scroll_ms, join_ms;
     int loss_peer, loss_from, loss_to;   // camera index, 30 % of its frames lost in [from, to)
-    int slow_peer, slow_from, slow_to;   // its decode takes 30 ms a frame
+    int slow_peer, slow_from, slow_to;   // its decode takes 80 ms a frame
     int wedge_peer, wedge_at;            // its decoder gives no picture until closed
     int pacer, recover;                  // the new rules
 } sim_cfg;
@@ -375,6 +376,8 @@ typedef struct {
     int64_t since, last_pli, key_at, last_pic, view_at, first_pic;
     unsigned frame;
     int frame_broken;
+    vrec_load load;
+    vrec_stream watch;
 } sim_st;
 typedef struct {
     short s;
@@ -397,6 +400,8 @@ static sim_out run_core(sim_cfg c)
     memset(st, 0, sizeof st);
     vkr_pacer pacer;
     vkr_init(&pacer);
+    vrec_load total;
+    memset(&total, 0, sizeof total);
     static int pli_at[SIM_MS], key_pkts_at[SIM_MS];
     memset(pli_at, 0, sizeof pli_at);
     memset(key_pkts_at, 0, sizeof key_pkts_at);
@@ -437,6 +442,7 @@ static sim_out run_core(sim_cfg c)
                         memset(&st[i], 0, sizeof st[i]);
                         st[i].on = 1, st[i].cam = want_cam[k], st[i].need_key = 1, st[i].want = 1, st[i].since = t;
                         st[i].last_pli = -1, st[i].key_at = -1, st[i].view_at = t, st[i].first_pic = -1;
+                        vrec_init(&st[i].watch);
                         have = 1;
                     }
             }
@@ -444,6 +450,7 @@ static sim_out run_core(sim_cfg c)
                 sim_st *w = &st[VLIVE_BUDGET];
                 w->on = 1, w->cam = 1000, w->need_key = 1, w->want = 1, w->since = 0, w->last_pli = -1, w->key_at = -1;
                 w->first_pic = -1;
+                vrec_init(&w->watch);
             }
         }
         // Senders: a frame every 33 ms (phase per camera); a keyframe if one was asked for.
@@ -511,6 +518,7 @@ static sim_out run_core(sim_cfg c)
             if (!p.key && !x->skip) {
                 int skip = 0;
                 if (c.recover) {
+                    skip = vrec_should_skip((unsigned)qn, SIM_BACKLOG, vrec_load_now(&x->load, t), vrec_load_now(&total, t), active);
                 } else
                     skip = qn > SIM_BACKLOG; // every stream, whatever its share
                 if (skip) {
@@ -527,15 +535,25 @@ static sim_out run_core(sim_cfg c)
             }
             double cost = p.key ? 5.0 : 1.0;
             if (x->cam == c.slow_peer && t >= c.slow_from && t < c.slow_to)
-                cost = 30.0;
+                cost = 80.0;
             busy += cost;
+            vrec_load_add(&x->load, t, cost * 1000.0);
+            vrec_load_add(&total, t, cost * 1000.0);
             if (x->cam == c.wedge_peer && t >= c.wedge_at && !x->wedged && !x->unwedged)
                 x->wedged = 1;
             if (x->wedged) { // no picture comes out
                 if (c.recover) {
+                    const int act = vrec_unit(&x->watch, t);
+                    if (act == VREC_RESYNC) // a resync alone does not clear this wedge (the worst case)
+                        x->need_key = 1, o.resyncs++;
+                    else if (act == VREC_REOPEN)
+                        x->wedged = 0, x->need_key = 1, o.reopens++, x->unwedged = 1;
+                    if (act != VREC_OK)
+                        WANT(x);
                 }
                 continue;
             }
+            vrec_picture(&x->watch, t);
             if (x->first_pic < 0) {
                 x->first_pic = t;
                 if (p.s < VLIVE_BUDGET && x->view_at > 0 && t - x->view_at > o.first_pic_ms)
@@ -624,12 +642,67 @@ static void test_keyreq(void)
     assert(a.first_pic_ms > 0 && a.first_pic_ms <= 300);
 }
 
+static void test_recover(void)
+{
+    printf("(d) one peer's trouble: skip only streams over their share of decode time; stall watch %d ms, reopen on "
+           "the %dnd stall in %d s\n", VREC_STALL_MS, VREC_REOPEN_AFTER, VREC_WINDOW_MS / 1000);
+    {   // Unit: the share rule and the watch.
+        assert(!vrec_should_skip(100, 512, 900, 1000, 4));
+        assert(vrec_should_skip(0, 512, VREC_HOG_US, VREC_HOG_US * 1.2, 4) && !vrec_should_skip(0, 512, VREC_HOG_US, VREC_HOG_US, 1));
+        assert(vrec_should_skip(600, 512, 900, 1000, 4) && !vrec_should_skip(600, 512, 30, 1000, 4));
+        assert(vrec_should_skip(600, 512, 250, 1000, 4)); // even load: everyone, as before
+        vrec_load l = {0, 0};
+        vrec_load_add(&l, 0, 1000);
+        assert(fabs(vrec_load_now(&l, VREC_HALF_LIFE_MS) - 500) < 1);
+        vrec_stream w;
+        vrec_init(&w);
+        int acts[3] = {0}, n = 0;
+        for (int t = 0; t < 6000 && n < 2; t += 33) {
+            const int a = vrec_unit(&w, t);
+            if (a)
+                acts[n++] = a;
+        }
+        assert(acts[0] == VREC_RESYNC && acts[1] == VREC_REOPEN && w.resyncs == 1 && w.reopens == 1);
+        vrec_picture(&w, 7000);
+        assert(vrec_unit(&w, 7033) == VREC_OK);
+    }
+    // 12 cameras (the page with camera 1 in view, the watched stream on), keyframe pacing on in both.
+    struct {
+        const char *what;
+        sim_cfg c;
+    } sc[] = {
+        {"loss burst: camera 1 loses 30 % of its frames from 4 s to 6 s", {12, 0, 5000, 1, 4000, 6000, -1, 0, 0, -1, 0, 0, 0}},
+        {"slow decoder: camera 1 takes 80 ms a frame from 4 s to 7 s", {12, 0, 5000, -1, 0, 0, 1, 4000, 7000, -1, 0, 0, 0}},
+        {"stalled decoder: camera 1 gives no picture from 4 s", {12, 0, 5000, -1, 0, 0, -1, 0, 0, 1, 4000, 0, 0}},
+    };
+    for (size_t i = 0; i < sizeof sc / sizeof sc[0]; i++) {
+        sim_cfg c = sc[i].c;
+        const sim_out b = run_core(c); // the old code: no pacing, the global backlog rule, no watch
+        c.pacer = c.recover = 1;
+        const sim_out a = run_core(c);
+        printf("  12 cameras, %s:\n", sc[i].what);
+        print_core("before", b);
+        print_core("after", a);
+        // The other tiles never starve: no skipped frame, no freeze past 3 frame times. A slow decoder
+        // holds the one video thread while it decodes (80 ms a call here): until the hog rule sees it
+        // (two calls) the others wait on it, so that case is bounded at 200 ms and below the old one.
+        assert(a.innocent_skips == 0);
+        assert(c.slow_peer >= 0 ? a.innocent_gap_ms <= 200.0 && a.innocent_gap_ms < b.innocent_gap_ms
+                                : a.innocent_gap_ms <= 100.0);
+        // The troubled camera comes back without a rejoin, within 2 s of its trouble ending
+        // (the stall: two watches of VREC_STALL_MS and their keyframe round trips).
+        assert(a.culprit_back_ms >= 0.0 && a.culprit_back_ms <= (c.wedge_peer >= 0 ? 2.0 * VREC_STALL_MS + 1000 : 2000.0));
+        assert(a.q_peak <= SIM_Q && a.overflow <= b.overflow);
+    }
+}
+
 int main(void)
 {
     setvbuf(stdout, NULL, _IONBF, 0);
     test_uploads();
     test_layers();
     test_keyreq();
+    test_recover();
     printf("video crowd: all passed\n");
     return 0;
 }

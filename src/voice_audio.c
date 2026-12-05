@@ -38,6 +38,7 @@
 #include "video_decode.h"
 #include "video_policy.h"
 #include "video_keyreq.h"
+#include "video_recover.h"
 #include "video_frame.h"
 #include "stream_watch.h"
 #include <stdatomic.h>
@@ -1573,7 +1574,11 @@ typedef struct {
     int hw_seq_known;   // video_hwdec: the RTP sequence number after the last forwarded unit is known
     uint16_t hw_next_seq;
     int64_t pli_since;  // when it started wanting a keyframe (video_keyreq.h orders by it), 0 not
+    vrec_load load;     // its recent decode time (video_recover.h): who skips on a backlog
+    vrec_stream watch;  // units without a picture: resync, then reopen (no rejoin needed)
+    int watch_on;       // watch initialised (the struct starts zeroed)
 } video_stream;
+static vrec_load video_load_total; // the video thread only: every stream's decode time
 
 // ---- DAVE decrypt of a reassembled unit (voice_video.h) --------------------------------
 
@@ -2284,21 +2289,29 @@ static void video_decode_unit(video_stream *s, const char *who, const vrtp_frame
             return;
         }
         s->dec_refused = 0;
+        vrec_init(&s->watch);
+        s->watch_on = 1;
     }
+    if (!s->watch_on)
+        vrec_init(&s->watch), s->watch_on = 1;
+    const int64_t t_ms = now_ms();
     // Overload: the receive queue backs up while we decode. P units cannot be skipped one by
-    // one, so skip to the next keyframe and ask for one (vrtp rate-limits the PLI).
+    // one, so skip to the next keyframe and ask for one (the PLI is paced, video_keyreq.h). Only
+    // the streams taking their share of the decode time or more skip (video_recover.h): one slow
+    // camera no longer freezes every tile and asks every sender for a keyframe at once.
     if (f->keyframe) {
         s->skip_to_key = 0;
     } else if (!s->skip_to_key) {
         pthread_mutex_lock(&vq_mu);
         const unsigned backlog = vq_count;
         pthread_mutex_unlock(&vq_mu);
-        if (backlog > VDEC_BACKLOG) {
+        const double own = vrec_load_now(&s->load, t_ms), total = vrec_load_now(&video_load_total, t_ms);
+        if (vrec_should_skip(backlog, VDEC_BACKLOG, own, total, vdec_open_count())) {
             s->skip_to_key = 1;
             vdec_resync(s->dec, "overload: receive queue backlog");
             s->rx.want_pli = 1;
-            LOG("video decode: ssrc %u behind (%u datagrams queued): skipping to the next keyframe", s->rx.ssrc,
-                backlog);
+            LOG("video decode: ssrc %u behind (%u datagrams queued, %.0f%% of the decode time): skipping to the next "
+                "keyframe", s->rx.ssrc, backlog, total > 0.0 ? own * 100.0 / total : 100.0);
         }
     }
     if (s->skip_to_key) {
@@ -2306,9 +2319,31 @@ static void video_decode_unit(video_stream *s, const char *who, const vrtp_frame
         return;
     }
     vdec_picture pic;
+    const uint64_t d0 = vfwd_mono_us();
     const int r = vdec_decode(s->dec, au, n, (int64_t)f->ts, &pic);
+    const double d_us = (double)(vfwd_mono_us() - d0);
+    vrec_load_add(&s->load, t_ms, d_us);
+    vrec_load_add(&video_load_total, t_ms, d_us);
     if (r == VDEC_ERROR || r == VDEC_DROPPED)
         s->rx.want_pli = 1; // the decoder waits for a keyframe
+    // A decoder that takes units and gives no picture (video_recover.h): resync and ask for a keyframe;
+    // the second time in VREC_WINDOW_MS close it (it reopens on the next keyframe). No rejoin.
+    // Waiting for a keyframe (VDEC_DROPPED) is not a stall: the PLI covers it.
+    const int act = r == VDEC_FRAME     ? (vrec_picture(&s->watch, t_ms), VREC_OK)
+                    : r == VDEC_DROPPED ? VREC_OK
+                                        : vrec_unit(&s->watch, t_ms);
+    if (act == VREC_RESYNC) {
+        LOG("video decode: ssrc %u no picture for %d ms: resync, keyframe asked", s->rx.ssrc, VREC_STALL_MS);
+        vdec_resync(s->dec, "stalled: no picture");
+        s->skip_to_key = 1;
+        s->rx.want_pli = 1;
+        return;
+    }
+    if (act == VREC_REOPEN) {
+        video_decoder_release(s, "stalled again: reopened on the next keyframe");
+        s->rx.want_pli = 1;
+        return;
+    }
     if (r == VDEC_FRAME) {
         vdec_ring *ring = &vslots[s->slot].ring;
         uint8_t *buf = vdec_ring_begin(ring, pic.size);
