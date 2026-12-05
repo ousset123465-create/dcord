@@ -67,6 +67,8 @@ int sceUserServiceGetForegroundUser(int32_t *user);
 #define EXT_LOW (VAU_RATE * 30 / 1000)  // its queue (ext_out), nominally 40 to 60 ms: below this it is stretched,
 #define EXT_HIGH (VAU_RATE * 80 / 1000) // above this it is squeezed, one sample in 960 (ext_push)
 #define RX_AUDIO_BUDGET 64 // audio datagrams rx() opens per tick: 64 speakers at 50 pps (video is outside it)
+#define TRIM_POPS 12 // a speaker's queue that never fell below TRIM_KEEP frames in this many pops (240 ms) is cut
+#define TRIM_KEEP 1  // to this: one frame of margin is all the jitter of those pops needed
 #define OUT_STALE_MS 60 // a tick this far behind its time (the engine was held): its mix is dropped, not queued
 
 // ---- pure pieces ---------------------------------------------------------------
@@ -272,6 +274,7 @@ typedef struct {
     uint16_t seq;  // the RTP sequence number decoded last
     int seq_ok;    // seq is set
     int concealed; // frames made up since then because the queue was dry (peer_pop)
+    int qmin, qwin; // the fewest frames left queued after a pop in this window, and its pops so far (peer_trim)
 } peer;
 
 typedef struct {
@@ -385,7 +388,7 @@ static int64_t engine_behind_ms;
 static unsigned st_stale_mixes;
 // Why a voice could have a hole: packets missing in the sequence and late ones, frames made up by Opus, a
 // speaker's queue that was full, and the headset's queue (ext_mu): times it ran dry, its range at a push, stretches.
-static unsigned st_lost, st_late_pkts, st_concealed, st_fifo_full;
+static unsigned st_lost, st_late_pkts, st_concealed, st_fifo_full, st_trimmed;
 static struct { unsigned dry, min, max, adjusted; int running; } st_ext = {.min = UINT_MAX};
 static uint32_t st_fail_ssrc;                  // the last sender whose audio would not open
 static char st_fail_user[VAU_ID];
@@ -1326,9 +1329,9 @@ static void stats(int64_t now)
         st_ext.dry = st_ext.max = st_ext.adjusted = 0;
         st_ext.min = UINT_MAX;
         pthread_mutex_unlock(&ext_mu);
-        if (st_lost || st_late_pkts || st_concealed || st_fifo_full || hi || dry)
-            LOG("voice audio: 5 s lost %u late %u concealed %u queue full %u; headset queue ran dry %u times, "
-                "%.1f to %.1f ms, adjusted %u times", st_lost, st_late_pkts, st_concealed, st_fifo_full, dry,
+        if (st_lost || st_late_pkts || st_concealed || st_fifo_full || st_trimmed || hi || dry)
+            LOG("voice audio: 5 s lost %u late %u concealed %u queue full %u trimmed %u; headset queue ran dry %u times, "
+                "%.1f to %.1f ms, adjusted %u times", st_lost, st_late_pkts, st_concealed, st_fifo_full, st_trimmed, dry,
                 lo == UINT_MAX ? 0 : lo / 48.0, hi / 48.0, adjusted);
         if (st_budget_hits || st_late_ticks)
             LOG("voice audio: 5 s mixer budget hit %u times (%d audio packets per %d ms tick), %u late ticks, "
@@ -1349,7 +1352,7 @@ static void stats(int64_t now)
     }
     st_rx = st_nopeer = st_nokey = st_open_fail = st_decoded = st_mixed = st_out_bytes = st_mic_bytes = st_sent = 0;
     st_seal_fail = st_budget_hits = st_late_ticks = st_stale_mixes = 0;
-    st_lost = st_late_pkts = st_concealed = st_fifo_full = 0;
+    st_lost = st_late_pkts = st_concealed = st_fifo_full = st_trimmed = 0;
     if (attached && st_mic.frames)
         LOG("voice mic: 5 s raw RMS mean %.1f max %.1f peak %u, clipped %u, gate %u/%u, threshold %.1f gain %d agc %+.1f dB source %s",
             st_mic.rms_sum / st_mic.frames, st_mic.rms_max, st_mic.peak, st_mic.clipped,
@@ -3134,6 +3137,36 @@ static int peer_pop(peer *p, int16_t *stereo)
     return vau_fifo_pop(&p->fifo, stereo);
 }
 
+// A speaker's queue only grows: a late packet after a made-up frame (peer_pop), a burst after the engine was held
+// more than 100 ms (engine_main starts again from now, the burst stays) each leave a frame more, kept until that
+// speaker pauses. When a speaker's queue held more than TRIM_KEEP frames after every pop for TRIM_POPS pops, the
+// frames above that were never needed against jitter: the oldest of them go (late audio dropped, not played late).
+static void peer_trim(peer *p)
+{
+    if (!p->fifo.primed) {
+        p->qwin = 0;
+        return;
+    }
+    if (!p->qwin || p->fifo.count < p->qmin)
+        p->qmin = p->fifo.count;
+    if (++p->qwin < TRIM_POPS)
+        return;
+    if (p->qmin > TRIM_KEEP) {
+        // The first frame cut is what follows the one just played: fading it into the frame that now comes next
+        // leaves no step in the voice (a splice would click).
+        const int cut = p->qmin - TRIM_KEEP;
+        const int16_t *from = p->fifo.pcm[p->fifo.head];
+        int16_t *to = p->fifo.pcm[(p->fifo.head + cut) % VAU_FIFO];
+        for (int i = 0; i < VAU_FRAME; i++)
+            for (int ch = 0; ch < 2; ch++)
+                to[2 * i + ch] = (int16_t)((from[2 * i + ch] * (VAU_FRAME - i) + to[2 * i + ch] * i) / VAU_FRAME);
+        p->fifo.head = (p->fifo.head + cut) % VAU_FIFO;
+        p->fifo.count -= cut;
+        st_trimmed += (unsigned)cut;
+    }
+    p->qwin = 0;
+}
+
 // Every UDP datagram waiting: transport open, decrypt, decode, queue for the mixer.
 static void rx(void)
 {
@@ -3260,6 +3293,7 @@ static void play(void)
     // user's frame is still popped, so their queue does not back up while muted.
     for (int i = 0; i < MAX_PEERS; i++)
         if (peers[i].used && peer_pop(&peers[i], f)) {
+            peer_trim(&peers[i]);
             const int gain = ua_gain_q8(peers[i].user);
             if (gain > 0) {
                 ua_mix_add(acc, f, 2 * VAU_FRAME, gain);
