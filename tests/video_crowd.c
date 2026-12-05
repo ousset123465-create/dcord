@@ -16,6 +16,7 @@
 #include <string.h>
 
 #include "video_live.h"
+#include "video_policy.h"
 #include "video_upload.h"
 
 #define UI_FRAME_US 16667.0
@@ -264,10 +265,86 @@ static void test_uploads(void)
     assert(after.over_budget == 0 && after.fps_min * 1.2 >= after.fps_max);
 }
 
+// ---- (b) what each camera costs: layer, decode, upload --------------------------------------------
+// The call's N cameras on a 2x2 page (large tiles: role FULL) plus one watched stream. Each sender
+// offers three simulcast layers (quality 25/50/100, about 150/500/1500 kbit/s). Before: the ladder's
+// cap per role (vmode_role_cap); after: vmode_role_cap_crowd. A tile's ladder is assumed to have
+// climbed to its cap (the stable case). Decode cost: 2.5 ms per 640x360 frame (the console's
+// hardware figure), scaled by pixels; upload: (a)'s model. Off-page cameras: op 15 quality 0.
+static const int layer_q[3] = {25, 50, 100};
+static const int layer_kbps[3] = {150, 500, 1500};
+
+typedef struct {
+    int tile_tier, layer, decoders, off_page_zero;
+    double kbps, decode_ms_s, upload_ms_s;
+} cost_out;
+
+static cost_out camera_costs(int mode, int cams, int crowd_rule)
+{
+    cost_out o;
+    memset(&o, 0, sizeof o);
+    const int live = cams < VLIVE_BUDGET ? cams : VLIVE_BUDGET;
+    const int cap = crowd_rule ? vmode_role_cap_crowd(mode, VROLE_FULL, cams) : vmode_role_cap(mode, VROLE_FULL);
+    const int start = crowd_rule ? vmode_start_tier_crowd(mode, VROLE_FULL, cams) : vmode_start_tier(mode, VROLE_FULL);
+    assert(start <= cap);
+    o.tile_tier = cap;
+    int single = 0;
+    o.layer = vq_pick_layer(layer_q, NULL, 3, cap, &single);
+    const vq_tier *t = &vq_tier_table[cap];
+    const double px = (double)t->w * t->h;
+    o.decoders = live;
+    o.kbps = live * layer_kbps[o.layer];
+    o.decode_ms_s = live * t->fps * 2.5 * px / (640.0 * 360.0);
+    o.upload_ms_s = live * t->fps * VUP_SEED_NS_PER_BYTE * px * 4 / 1e6;
+    // The watched stream is the same before and after (its own ladder): not counted.
+    o.off_page_zero = cams - live; // voice.c video_wants_tick stops every camera off the list by name
+    return o;
+}
+
+static void test_layers(void)
+{
+    printf("(b) crowded call (>= %d cameras): tiles held at T0, the lowest simulcast layer\n", VCROWD_CAMERAS);
+    const int cams[] = {2, 4, 6, 8, 10, 12, 16};
+    for (int mode = VMODE_THUMBS; mode <= VMODE_FULL; mode++)
+        for (size_t i = 0; i < sizeof cams / sizeof cams[0]; i++) {
+            const cost_out b = camera_costs(mode, cams[i], 0), a = camera_costs(mode, cams[i], 1);
+            printf("  mode %-15s cams=%2d decoders %d, off-page at q0 %2d | before T%d layer q%-3d %5.0f kbit/s decode %5.1f ms/s "
+                   "upload %6.1f ms/s | after T%d layer q%-3d %5.0f kbit/s decode %5.1f ms/s upload %6.1f ms/s\n",
+                   vmode_name(mode), cams[i], a.decoders, a.off_page_zero, b.tile_tier, layer_q[b.layer], b.kbps,
+                   b.decode_ms_s, b.upload_ms_s, a.tile_tier, layer_q[a.layer], a.kbps, a.decode_ms_s, a.upload_ms_s);
+            assert(a.decoders <= VLIVE_BUDGET && a.off_page_zero == cams[i] - a.decoders);
+            if (cams[i] >= VCROWD_CAMERAS) // the lowest layer, never more work than before
+                assert(a.tile_tier == 0 && a.layer == 0 && a.decode_ms_s <= b.decode_ms_s && a.upload_ms_s <= b.upload_ms_s);
+            else // a small call is unchanged
+                assert(a.tile_tier == b.tile_tier && a.layer == b.layer);
+        }
+    // The watched stream keeps its ladder in a crowd; Off stays off.
+    assert(vmode_role_cap_crowd(VMODE_FULL, VROLE_WATCH, 16) == VQ_TIERS - 1);
+    assert(vmode_role_cap_crowd(VMODE_OFF, VROLE_FULL, 16) < 0);
+    assert(vmode_role_cap_crowd(VMODE_FULL, VROLE_THUMB, 16) == 0);
+    // A ladder in a crowd never climbs past T0, however long it is good.
+    vq_ladder l;
+    vq_ladder_start(&l, vmode_start_tier_crowd(VMODE_FULL, VROLE_FULL, 12), vmode_role_cap_crowd(VMODE_FULL, VROLE_FULL, 12));
+    vq_sample smp = {0, 0, 0, 0, 0, 0, 0};
+    for (int s = 0; s < 30; s++) {
+        smp.decrypted += 5, smp.decode_timed += 5, smp.decode_us_total += 5000, smp.app_consumed += 5;
+        vq_ladder_step(&l, &smp, s * 1000);
+    }
+    assert(l.tier == 0);
+    // Per UI frame, a/b together: 12 cameras, tiles at T0 with the budget, against T3 tiles without.
+    up_cfg before = {12, 1, 1, 640, 360, 66, 2000, 5000, 1.0}, after = {12, 1, 0, 160, 90, 200, 2000, 5000, 1.0};
+    const up_out ob = run_uploads(before), oa = run_uploads(after);
+    printf("  12 cameras, Full mode, per UI frame: before (T3 tiles, no budget) tiles max %.2f ms, UI frame p99 %.2f ms, "
+           "%.1f fps | after (a)+(b) tiles max %.2f ms, UI frame p99 %.2f ms, %.1f fps\n",
+           ob.tile_max_us / 1000.0, ob.ui_p99_ms, ob.ui_fps, oa.tile_max_us / 1000.0, oa.ui_p99_ms, oa.ui_fps);
+    assert(oa.tile_max_us <= VUP_BUDGET_US);
+}
+
 int main(void)
 {
     setvbuf(stdout, NULL, _IONBF, 0);
     test_uploads();
+    test_layers();
     printf("video crowd: all passed\n");
     return 0;
 }

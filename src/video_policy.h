@@ -111,6 +111,24 @@ static inline int vmode_start_tier(int mode, int role)
     return want > cap ? cap : want;
 }
 
+// A crowded call (deliverables 1360): with VCROWD_CAMERAS or more cameras on, every camera but the
+// watched one is held at T0, so op 15 asks for the sender's lowest simulcast layer (vq_pick_layer:
+// the lowest whose quality reaches T0's) and the tiles decode and upload 160x90 at 5 fps. Before,
+// a 2x2 page's large tiles laddered up to T1 (Thumbnails only) or T3 (Full) each, and 4 of them at
+// T3 with the watched stream did not fit the console's decode or upload time. The watched stream
+// keeps its own ladder; under VCROWD_CAMERAS nothing changes.
+#define VCROWD_CAMERAS 8
+static inline int vmode_role_cap_crowd(int mode, int role, int cameras)
+{
+    const int cap = vmode_role_cap(mode, role);
+    return cap > 0 && role != VROLE_WATCH && cameras >= VCROWD_CAMERAS ? 0 : cap;
+}
+static inline int vmode_start_tier_crowd(int mode, int role, int cameras)
+{
+    const int start = vmode_start_tier(mode, role), cap = vmode_role_cap_crowd(mode, role, cameras);
+    return start > cap ? cap : start;
+}
+
 #define VQ_UP_STABLE_MS 3000         // good this long: one tier up
 #define VQ_UP_AFTER_DOWN_MS 5000     // ... this long after any step down (no oscillation)
 #define VQ_BUDGET_PERCENT 40         // decode_ms_avg under this share of the frame interval

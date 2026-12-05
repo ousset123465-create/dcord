@@ -131,6 +131,9 @@ void vau_video_focus_beat(int focused);
 void vau_video_set_live(const char *list);
 // 1 when a list is known and user is on it, 0 known and not on it, -1 no list.
 int vau_video_live(const char *user_id);
+// How many cameras are on in the call (the voice thread, every op 15 check): from VCROWD_CAMERAS
+// (video_policy.h) every camera but the watched one is held at T0, the lowest simulcast layer.
+void vau_video_set_cameras(int n);
 // The app's view of a user, from GET /api/video_frame: role VROLE_THUMB, _FULL or _WATCH, and the
 // app's cumulative frames shown and frames dropped as stale for that user. Any thread.
 void vau_video_note_view(const char *user_id, int role, unsigned consumed, unsigned stale);

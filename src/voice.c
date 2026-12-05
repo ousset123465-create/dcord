@@ -1299,7 +1299,11 @@ static int video_wants_tick(vthread *t, int64_t now)
     t->wants_at = now;
     pthread_mutex_lock(&lock);
     const int up = att_owner == t; // the session description came (attach_audio): op 15 may go
+    int cameras_on = 0;
+    for (int i = 0; i < n_vpeers; i++)
+        cameras_on += vpeers[i].has_op12 && voice_video_user_on(&vpeers[i].u);
     pthread_mutex_unlock(&lock);
+    vau_video_set_cameras(cameras_on); // a crowded call holds tiles at T0 (video_policy.h VCROWD_CAMERAS)
     if (!up)
         return 0;
     vau_video_set_mode(vmode_clamp(prefs_get("video_mode")));

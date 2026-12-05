@@ -1793,6 +1793,17 @@ void vau_video_set_live(const char *list)
         atomic_fetch_add(&video_quality_gen, 1); // op 15: the new ones on, the others off
 }
 
+static _Atomic int video_cameras; // cameras on in the call (vau_video_set_cameras)
+void vau_video_set_cameras(int n)
+{
+    const int was = atomic_exchange(&video_cameras, n);
+    if ((was >= VCROWD_CAMERAS) != (n >= VCROWD_CAMERAS)) {
+        LOG("video: %d cameras on: %s", n,
+            n >= VCROWD_CAMERAS ? "crowded, tiles held at T0 (lowest layer)" : "tiles ladder as before");
+        atomic_fetch_add(&video_quality_gen, 1);
+    }
+}
+
 int vau_video_live(const char *user_id)
 {
     pthread_mutex_lock(&vq_mu);
@@ -1932,6 +1943,7 @@ int vau_video_get_quality(const char *user_id, vau_video_quality *q)
 static void video_ladder_tick(video_stream *vs, int nvs, int64_t now)
 {
     const int mode = vau_video_mode();
+    const int cameras = atomic_load(&video_cameras);
     for (int i = 0; i < nvs; i++) {
         video_stream *s = &vs[i];
         if (!s->used || !s->dec)
@@ -1950,19 +1962,19 @@ static void video_ladder_tick(video_stream *vs, int nvs, int64_t now)
         vq_ladder l = v->ladder;
         const int on = v->ladder_on, was_role = v->role;
         pthread_mutex_unlock(&vq_mu);
-        const int cap = vmode_role_cap(mode, role);
+        const int cap = vmode_role_cap_crowd(mode, role, cameras); // a crowded call: T0 but the watched
         if (cap < 0)
             continue; // Off: video_decode_unit closes the decoder on its next unit
         const int from = l.tier;
         int moved = 0;
         if (!on) {
-            vq_ladder_start(&l, vmode_start_tier(mode, role), cap);
+            vq_ladder_start(&l, vmode_start_tier_crowd(mode, role, cameras), cap);
             LOG("video quality: ssrc %u user %s starts at T%d (%s, cap T%d, %d layer%s)", s->rx.ssrc, v->user, l.tier,
                 role == VROLE_WATCH ? "watched" : role == VROLE_FULL ? "large tile" : "thumbnail", cap, layers, layers == 1 ? "" : "s");
             moved = 1;
         } else if (role != was_role) { // a tile became the watched stream, or back
             vq_ladder_set_cap(&l, cap);
-            const int start = vmode_start_tier(mode, role);
+            const int start = vmode_start_tier_crowd(mode, role, cameras);
             if (role != VROLE_THUMB && l.tier < start)
                 l.tier = start, l.changes++;
             l.good_since = -1;
