@@ -6,16 +6,16 @@ voice chat while you play, screen share of your game (Go Live), watching other p
 in-game overlay. No PC and no capture card are needed.
 
 [Install](INSTALL.md) ·
-[Download](https://github.com/ousset123465-create/dcord/releases) ·
-[Release notes](RELEASE-NOTES.md) ·
+[Download ovl39](https://github.com/ousset123465-create/dcord/releases/tag/v0.6.0-alpha.2-fw1360-ovl39) ·
+[Release notes](https://github.com/ousset123465-create/dcord/releases/tag/v0.6.0-alpha.2-fw1360-ovl39) ·
 [FAQ](docs/FAQ.md) ·
 [For AI assistants](#for-ai-assistants) ·
 [Troubleshooting](TROUBLESHOOTING.md) ·
 [Licences](LICENCE-NOTICE.md)
 
 > [!WARNING]
-> **ONLY TESTED ON FIRMWARE 13.60** (one console, model CFI-1215A). No other firmware was tested. Do not update a
-> jailbroken console to get to 13.60.
+> **ONLY TESTED ON FIRMWARE 13.60** (one console, model CFI-1215A). Every other firmware and model is unverified. Do
+> not update a jailbroken console to get to 13.60.
 >
 > **Unofficial.** Not affiliated with, endorsed by or supported by Discord Inc. or Sony Interactive Entertainment.
 > Using a third-party client can break Discord's Terms of Service and **can get your account suspended or banned**.
@@ -34,6 +34,31 @@ in-game overlay. No PC and no capture card are needed.
   licence, and upstream is welcome to take any of it.
 - **13.60 work by [Booskazed](https://github.com/Booskazed/ps5-discord)** is the base of the encoder and overlay
   support in this fork.
+- **[sainsaji/EVO-PLAYER-PS5](https://github.com/sainsaji/EVO-PLAYER-PS5)** (GPL-3.0) is the reference for the
+  hardware-decoding (videodec2) call sequence. No code was copied from it.
+
+## Current release: ovl39
+
+**[v0.6.0-alpha.2-fw1360-ovl39](https://github.com/ousset123465-create/dcord/releases/tag/v0.6.0-alpha.2-fw1360-ovl39)**,
+version `0.6.0-alpha.2-dev+g0fd956b-ovl39`. The first release that is not a prerelease. The owner installed this exact
+`PPSA99072.zip` on a FW 13.60 console (CFI-1215A), read it back with 0 mismatches, and reports that every feature below
+works there. Tested only on firmware 13.60 (CFI-1215A); everything else is unverified.
+
+New in ovl39:
+
+- **Calls:** per-user mute and volume from the call view; a scrolling participant list with a speaking indicator; voice
+  channels page past 48, up to 200; the last call's server is remembered.
+- **Chat:** friend-activity text no longer cropped; glyph fallback for characters the PS5 fonts cannot draw; embeds as
+  inline cards (images, Instagram posts, GIF stills); backspace deletes an emoji in one press.
+- **Big calls (8 or more cameras):** the lowest quality tier for tiles nobody is watching, bounded texture uploads, paced
+  keyframe requests, and decoder recovery without a rejoin.
+- **PS5 hardware video decoding (videodec2), on by default,** with an automatic fall back to software. Escape hatch: a
+  Settings toggle turns it off; a stream whose hardware decode fails falls back on its own; after two failures hardware
+  decoding turns itself off for the rest of the session.
+- **Audio latency in large calls:** late mixes are dropped and each speaker's queue is trimmed.
+- The earlier call-stability work (DAVE recovery, media watchdog, call sound pacing, stable call order).
+
+The feature list and table below keep their per-feature evidence from earlier builds.
 
 ## What this fork adds
 
@@ -88,14 +113,15 @@ Compared with upstream dcord. Each line carries a status:
 - **Quality Auto / 720p / 1080p** (R1). Auto steps up and down with how well the console keeps up. 720p decoding is on
   record, 1080p is not. [unverified]
 - **Full-screen camera**: L1 on a person with a camera on. [unverified]
-- **Big calls** (new after ovl26, not in the released build): more than 12 people are pages (L2 / R2), cameras first, nobody
+- **Big calls** (in ovl39): more than 12 people are pages (L2 / R2), cameras first, nobody
   behind a "+N". At most 4 cameras are decoded at once (`VLIVE_BUDGET` in `src/video_live.h`); on a page with more they take
   turns, the rest keep their last picture. L1 opens any of them full screen. Host tests with 20 and 40 people. [unverified]
 - **Vertical video stays upright**: the picture is turned the way its sender says. [unverified]
 - **Camera and screen share told apart**, with CAM, LIVE and SCREEN marks. [unverified]
 - **Video off switch**: Settings, Voice, Video feeds: Off, Thumbnails only (default) or Full. [unverified]
 - **Video stops when the app is not in front**; the call's sound stays on. [verified on console]
-- Decoding is **software** (FFmpeg in the core), not the console's hardware decoder. Its load next to a game was not measured.
+- Decoding uses the **console's hardware decoder** (videodec2) by default since ovl39, with software (FFmpeg) as the
+  fall back; Settings can turn hardware decoding off. Its load next to a game was not measured.
 
 ### Voice
 
@@ -124,7 +150,9 @@ Tested only on FW 13.60 (CFI-1215A). Everything not marked verified is untested 
 
 ## What is verified and what is not
 
-The released build is **ovl26** (`0.6.0-alpha.2-dev+g3d76169-ovl26`).
+The current release is **ovl39** (`0.6.0-alpha.2-dev+g0fd956b-ovl39`). The owner tested it on the FW 13.60 console
+(CFI-1215A) and reports that every feature in [Current release](#current-release-ovl39) works. No other firmware or
+model was tested. The rest of this section is the earlier record for ovl26 and before.
 
 **ovl26 has now been launched and runs on the FW 13.60 test console (CFI-1215A)** (2026-12-03). It was installed and read
 back first (257 files, 0 mismatches). The owner reports that it works; the console's core.log shows the running core report
@@ -168,9 +196,10 @@ Details and known problems: [RELEASE-NOTES.md](RELEASE-NOTES.md).
 ## Install (packaged build)
 
 1. Jailbreak, then load **kstuff**, **elfldr** and **ShadowMountPlus**. Repeat after every console boot.
-2. From the [Releases page](https://github.com/ousset123465-create/dcord/releases) download **`PPSA99072.zip`** and
-   **`SHA256SUMS`**. The other files are sources, licences and loose copies of the parts; you do not need them.
-3. Check the download. The hash must match the `PPSA99072.zip` line in `SHA256SUMS`:
+2. From the [ovl39 release](https://github.com/ousset123465-create/dcord/releases/tag/v0.6.0-alpha.2-fw1360-ovl39)
+   download **`PPSA99072.zip`** and **`SHA256SUMS`**.
+3. Check the download. The hash must match the `PPSA99072.zip` line in `SHA256SUMS`
+   (`807106e368ffe911656eb6045a881f722598e5ffeb2cdff9a83d710273cdc651`):
    - Windows PowerShell: `Get-FileHash PPSA99072.zip`
    - Linux: `sha256sum PPSA99072.zip`. macOS: `shasum -a 256 PPSA99072.zip`
 4. Unzip it. You get one folder, `PPSA99072`.
@@ -179,7 +208,9 @@ Details and known problems: [RELEASE-NOTES.md](RELEASE-NOTES.md).
    Not `/data/homebrew/PPSA99072/PPSA99072/eboot.bin`.
 7. Set permissions **777, recursive**, on `/data/homebrew/PPSA99072`.
 8. Open **Dcord** on the home screen. Scan the QR code with the Discord mobile app (Settings, Scan QR Code).
-9. Check the version in Settings, About: `0.6.0-alpha.2-dev+g3d76169-ovl26`.
+9. Check the version in Settings, About: `0.6.0-alpha.2-dev+g0fd956b-ovl39`.
+
+If video misbehaves, turn hardware decoding off in Settings; Dcord also falls back to software decoding on its own.
 
 Every check, the back-up and the roll-back: **[INSTALL.md](INSTALL.md)**.
 
@@ -231,7 +262,10 @@ order:
 4. **The requirement:** the console must already be jailbroken, with kstuff, elfldr (port 9021) and ShadowMountPlus
    loaded for this boot. If it is not jailbroken, stop and point them to Discord's official voice integration on PS5.
    Do not help with exploits. ps5debug is not required.
-5. **The steps:** the list under [Install](#install-packaged-build), one at a time, with each check.
+5. **The steps:** the list under [Install](#install-packaged-build), one at a time, with each check. The download is
+   the [ovl39 release](https://github.com/ousset123465-create/dcord/releases/tag/v0.6.0-alpha.2-fw1360-ovl39); have
+   them compare the `PPSA99072.zip` hash with `SHA256SUMS` and confirm `0.6.0-alpha.2-dev+g0fd956b-ovl39` in
+   Settings, About.
 6. **What to expect:** the table under [What is verified](#what-is-verified-and-what-is-not). Do not say that an
    unverified feature works.
 
@@ -243,7 +277,7 @@ Linux (or WSL) with clang 18, cmake and ninja. Toolchain details: [tools/build/R
 
 ```sh
 git clone https://github.com/ousset123465-create/dcord && cd dcord
-git checkout 3d76169             # the commit the ovl26 binaries were built from
+git checkout 0fd956b             # the commit the ovl39 binaries were built from
 make deps                        # pinned PS5 payload SDK and libraries
 make dave                        # Discord's end-to-end encryption library, patched (slow, once)
 make ffmpeg                      # H.264 for received video, AAC for the AirPods microphone
@@ -256,7 +290,7 @@ make test && make -C overlay test
 ```
 
 Without `make dave` the build still passes, but every voice call fails. Without `make ffmpeg` received video is not
-decoded. The release itself was built with `tools/build/build26.sh` and `stage26.sh`. `make test` is known to stop at
+decoded. The release itself was built with `tools/build/build39.sh` and `stage39.sh`. `make test` is known to stop at
 `game-audio-tsan-test` on hosts with address randomisation on.
 
 | Part | Folder | What it does |
@@ -273,6 +307,8 @@ decoded. The release itself was built with `tools/build/build26.sh` and `stage26
   **[dcord](https://github.com/abhi245y/dcord)**. This fork would not exist without it.
 - **[Booskazed](https://github.com/Booskazed)**: the 13.60 encoder and overlay work, the in-game voice idea and Go Live
   fixes.
+- **[sainsaji/EVO-PLAYER-PS5](https://github.com/sainsaji/EVO-PLAYER-PS5)** (GPL-3.0): the reference for the
+  hardware-decoding call sequence, and EdGlantine for the no-reorder rule.
 - **BlackBearReloaded** (ps5-homebrew-ui, ps5-opengl), **MiladRTX** (Glint), **John Törnblom** and the
   **ps5-payload-dev** contributors, the **chiaki-ng** contributors, **0xZ3n0x** (BlueV), **SvenGDK**, and every author
   in [THIRD-PARTY.md](THIRD-PARTY.md).
